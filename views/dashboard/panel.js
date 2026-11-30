@@ -2174,6 +2174,9 @@
         const notes = element('div', 'management-controls');
         if (key.pending_creations) notes.appendChild(element('span', 'chip chip--paused', `${key.pending_creations} 待确认`));
         if (key.can_remove) notes.appendChild(element('span', 'chip chip--neutral', '可移除'));
+        else if (!key.bound_sessions && !key.pending_creations) {
+          notes.appendChild(element('span', 'chip chip--neutral', '云端未确认清空'));
+        }
         if (notes.children.length) controls.appendChild(notes);
         item.appendChild(controls);
       }
@@ -2619,6 +2622,7 @@
     text($('cloud-summary'), '正在只读核对云端…');
     const ok = await manage('cloud', {action: 'cloud_check'}, showCloudCheck,
       {button: $('cloud-check'), labelNode: $('cloud-check-label'), busyLabel: '核对中…'});
+    if (ok) void refresh(true);
     if (!ok && $('cloud-summary') && $('cloud-summary').textContent === '正在只读核对云端…') {
       text($('cloud-summary'), '核对未完成，请稍后重试。');
     }

@@ -167,6 +167,7 @@ class CloudCheck:
             [row for row in findings if row is not None],
             [key for key, _, complete, _ in inventories if not complete],
             incomplete_reasons,
+            {key for key, boxes, complete, _ in inventories if complete and not boxes},
         )
 
     async def repair(self, finding):

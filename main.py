@@ -82,6 +82,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._group_rules, self._default_scope_epoch = self._usage.load_groups(self._default_scope())
             self._known_groups = dict.fromkeys(self._usage.load_known_groups())
             self._active_groups = defaultdict(int)
+            self._pending_runtime = {}
             self._capacity = RuntimeCapacity(
                 occupied=(
                     session_id for session_id, meta in self.sandbox_sessions.items()

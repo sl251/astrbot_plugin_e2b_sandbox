@@ -76,7 +76,7 @@
   "monthly_budget_usd": {
     "type": "float",
     "description": "每月预估预算上限（美元）",
-    "hint": "0 不限制；需先在上方选择费用规格或填写自定义费率。",
+    "hint": "0 不限制；选择“不估算费用”时预算停用，已填写的金额会保留。",
     "condition": {
       "show_quota_settings": true
     },

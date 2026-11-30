@@ -103,6 +103,7 @@ class WebPanel:
         self._cloud_lock = asyncio.Lock()
         self._findings = {}
         self._findings_until = 0
+        self._cloud_empty_keys = set()
         # 保存当前实例绑定的方法引用，确保卸载时不会误删重载后新实例或其他插件注册的路由
         self._routes = (
             (SNAPSHOT_ROUTE, self._snapshot_view, ["GET"], "E2B 沙箱管理：脱敏本地快照"),
@@ -326,7 +327,7 @@ class WebPanel:
         for session_id, meta in records:
             if not isinstance(session_id, str) or not isinstance(meta, dict):
                 continue
-            group = session_id.split("#user:", 1)[0].split("#scope:", 1)[0]
+            group = plugin._session_group(session_id, meta)
             if self._valid_group(group):
                 known_groups.add(group)
             state = meta.get("status")
@@ -394,7 +395,8 @@ class WebPanel:
             "bound_sessions": bound[identifier],
             "pending_creations": pending[identifier],
             "retired": identifier in pool.retired,
-            "can_remove": identifier in pool.retired and not bound[identifier] and not pending[identifier],
+            "can_remove": (identifier in pool.retired and not bound[identifier] and not pending[identifier]
+                           and identifier in self._cloud_empty_keys and now < self._findings_until),
             "available": pool._can_allocate(identifier, now),
         } for identifier in order]
         capacity = getattr(plugin, "_capacity", None)
@@ -646,12 +648,14 @@ class WebPanel:
 
     async def _run_cloud_check(self):
         self._findings.clear()
+        self._cloud_empty_keys.clear()
+        pool = self.plugin._key_pool
+        candidates = pool.retired - {meta.get("key_id") for meta in self.plugin.sandbox_sessions.values()}
         try:
-            findings, incomplete, incomplete_reasons = await asyncio.wait_for(self._cloud.scan(), timeout=24)
+            findings, incomplete, incomplete_reasons, empty_keys = await asyncio.wait_for(self._cloud.scan(), timeout=24)
         except asyncio.TimeoutError:
             raise PanelError("cloud_timeout", "云端核对超时，请稍后重试。", 504) from None
         rows = []
-        pool = self.plugin._key_pool
         labels = {key: f"Key #{index + 1}" for index, key in enumerate(pool._order)}
         alias_getter = getattr(pool, "alias", None)
         aliases = {
@@ -670,6 +674,7 @@ class WebPanel:
                          "key_alias": aliases.get(key, ""), "sandbox_id": public_id, "cloud_state": state,
                          "finding_ref": ref})
         self._findings_until = time.monotonic() + 300
+        self._cloud_empty_keys = candidates & empty_keys
         return {
             "findings": rows,
             "incomplete_keys": [labels[key] for key in incomplete],
@@ -707,6 +712,9 @@ class WebPanel:
             key = next((key for key in pool._order if self._key_ref(key) == ref), None)
             if key is None:
                 raise PanelError("key_missing", "该 Key 已不存在，请刷新面板。", 404)
+            if self._cloud_lock.locked():
+                raise PanelError("cloud_busy", "已有云端核对或处理正在进行，请稍后再试。")
+            self._cloud_empty_keys.discard(key)
             usage.set_retired(key, retired)
             if retired:
                 pool.retired.add(key)

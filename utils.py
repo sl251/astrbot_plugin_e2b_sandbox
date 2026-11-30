@@ -48,13 +48,8 @@ def resolve_billing_rate(config):
     if raw_preset in BILLING_PRESETS and raw_preset != "off":
         return raw_preset, BILLING_PRESETS[raw_preset]
     if raw_preset == "custom":
-        return ("custom", custom_rate) if custom_rate > 0 else ("off", 0.0)
+        return "custom", custom_rate
     if raw_preset == "off":
-        # 兼容从旧版升级的用户：旧配置曾在根级写过 estimated_hourly_usd，而新字段 billing_preset 刚填充为默认 off
-        if isinstance(config, dict) and "estimated_hourly_usd" in config:
-            legacy_rate = _positive_float(config.get("estimated_hourly_usd"))
-            if legacy_rate > 0:
-                return "custom", legacy_rate
         return "off", 0.0
     if custom_rate > 0:
         return "custom", custom_rate

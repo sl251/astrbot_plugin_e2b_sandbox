@@ -42,7 +42,7 @@ class SessionStoreMixin:
             for session_id, meta in loaded.items():
                 if not isinstance(session_id, str) or not isinstance(meta, dict):
                     raise ValueError("Invalid session record.")
-                for name in ("sandbox_id", "key_id", "request_id", "template", "status"):
+                for name in ("sandbox_id", "key_id", "request_id", "template", "status", "group_id", "usage_user"):
                     if name in meta and not isinstance(meta[name], str):
                         raise ValueError("Invalid session identity or status.")
                 if not (meta.get("sandbox_id") or meta.get("request_id")):
@@ -165,6 +165,8 @@ class SessionStoreMixin:
         request_id: str = "",
         key_id: str = "",
         require_persist: bool = False,
+        group_id: str = "",
+        usage_user: str = "",
     ):
         previous = self.sandbox_sessions.get(session_id, {})
         self.sandbox_sessions[session_id] = {
@@ -177,6 +179,9 @@ class SessionStoreMixin:
             # 旧版记录未保存创建时间；恢复重连不是新建，保持为 0（未知）而不伪造最近时间
             "created_at": previous.get("created_at", 0) if previous else time.time(),
         }
+        for name, value in (("group_id", group_id), ("usage_user", usage_user)):
+            if value or previous.get(name):
+                self.sandbox_sessions[session_id][name] = value or previous[name]
         if self._save_sandbox_sessions() is False and require_persist:
             # 此时尚未向云端发出激活请求，回滚内存记录并保持磁盘原文件不变
             if previous:
@@ -265,7 +270,9 @@ class SessionStoreMixin:
             return ""
         message = getattr(event, "message_obj", None)
         raw = getattr(message, "raw_message", None)
-        group = getattr(message, "group_id", None) or (raw.get("group_id") if isinstance(raw, dict) else "")
+        get_group_id = getattr(event, "get_group_id", None)
+        group = get_group_id() if callable(get_group_id) else None
+        group = group or getattr(message, "group_id", None) or (raw.get("group_id") if isinstance(raw, dict) else "")
         platform, separator, _ = base.partition(":")
         if group and separator:
             return f"{platform}:GroupMessage:{group}"
@@ -291,17 +298,25 @@ class SessionStoreMixin:
             epoch = max(epoch, getattr(self, "_default_scope_epoch", 0))
         return scope, epoch
 
+    def _session_group(self, session_id, meta):
+        if meta.get("group_id"):
+            return meta["group_id"]
+        if ":GroupMessage:" not in session_id:
+            return ""
+        return session_id.split("#user:", 1)[0].split("#scope:", 1)[0]
+
     def _is_legacy_group_session(self, session_id: str) -> bool:
         """判断已有群聊沙箱记录是否属于切换隔离或停用前的旧作用域。"""
         if ":GroupMessage:" not in str(session_id or ""):
             return False
         has_user = "#user:" in session_id
         without_user = session_id.split("#user:", 1)[0]
-        group, sep, scope_part = without_user.partition("#scope:")
+        _, sep, scope_part = without_user.partition("#scope:")
         try:
             session_epoch = int(scope_part) if sep else 0
         except ValueError:
             session_epoch = -1
+        group = self._session_group(session_id, self.sandbox_sessions.get(session_id, {}))
         eff_scope, eff_epoch = self._effective_group_scope(group)
         if eff_scope == "disabled":
             return True
@@ -310,10 +325,10 @@ class SessionStoreMixin:
         return (eff_scope == "group_member" and not has_user) or (eff_scope == "session" and has_user)
 
     def _get_session_id(self, event: AstrMessageEvent):
-        base = self._base_origin(event)
-        if not self._is_group_event(event, base):
-            return base
-        scope, epoch = self._effective_group_scope(self._group_identity(event))
+        base = self._group_identity(event)
+        if not base:
+            return self._base_origin(event)
+        scope, epoch = self._effective_group_scope(base)
         if epoch:
             base = f"{base}#scope:{epoch}"
         if scope == "group_member":
@@ -334,3 +349,6 @@ class SessionStoreMixin:
         user = self._get_user_id(event)
         return (self._usage.ref("user", f"{platform}:{str(user).strip()}" if user else ""),
                 self._usage.ref("group", self._group_identity(event)))
+
+    def _session_usage_subjects(self, session_id, meta):
+        return meta.get("usage_user", ""), self._usage.ref("group", self._session_group(session_id, meta))

@@ -14,6 +14,7 @@ import time
 import types
 import unittest
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -214,7 +215,7 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.manage("set_key", key_ref=key["key_ref"], retired=True)).status_code, 200)
         owner, unused = self.panel.snapshot()["keys"]
         self.assertFalse(owner["can_remove"])
-        self.assertTrue(unused["can_remove"])
+        self.assertFalse(unused["can_remove"])
         self.plugin.sandbox_sessions["pending"] = {"key_id": self.plugin._key_pool._order[1], "request_id": "pending"}
         try:
             self.assertFalse(self.panel.snapshot()["keys"][1]["can_remove"])
@@ -230,7 +231,18 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await other.terminate()
         await self.plugin.kill_session_sandbox(event)
+        orphan = FakeSandbox("retired-orphan", {"plugin": main.PLUGIN_NAME,
+                            "installation": self.plugin._usage.installation_id, "request_id": "a" * 32})
+        FakeSDK.boxes[orphan.sandbox_id] = orphan
+        check = await self.manage("cloud_check")
+        self.assertFalse(self.panel.snapshot()["keys"][0]["can_remove"])
+        finding = next(row for row in check.content["data"]["findings"] if row["kind"] == "orphan")
+        self.assertEqual((await self.manage("cloud_repair", finding_ref=finding["finding_ref"], confirm=True)).status_code, 200)
+        self.assertFalse(self.panel.snapshot()["keys"][0]["can_remove"])
+        await self.manage("cloud_check")
         self.assertTrue(self.panel.snapshot()["keys"][0]["can_remove"])
+        self.panel._findings_until = 0
+        self.assertFalse(self.panel.snapshot()["keys"][0]["can_remove"])
 
     async def test_retiring_key_while_creation_waits_skips_that_key(self):
         pool = self.plugin._key_pool
@@ -263,6 +275,109 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeSDK.connect_count, 0)
         await self.plugin.kill_session_sandbox(event)
         self.assertEqual(FakeSDK.kill_count, 1)
+
+    async def test_resume_accounting_failure_restores_paused_record(self):
+        event = Event("resume-accounting")
+        session, box = await self.existing(event.unified_msg_origin, status="paused")
+        previous = dict(self.plugin.sandbox_sessions[session])
+        saves = []
+        with (patch.object(self.plugin, "_save_sandbox_sessions",
+                           side_effect=lambda: saves.append(dict(self.plugin.sandbox_sessions[session])) or True),
+              patch.object(self.plugin._usage, "commit_admit", side_effect=RuntimeError("database is locked"))):
+            self.assertIn("database is locked", await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(self.plugin.sandbox_sessions[session], previous)
+        self.assertEqual([row["status"] for row in saves], ["starting", "paused"])
+        self.assertEqual(saves[-1], previous)
+        self.assertNotIn(session, self.plugin._capacity.occupied)
+        self.assertFalse(self.plugin._pending_runtime)
+        self.assertEqual(FakeSDK.connect_count, 0)
+        self.assertIn(box.sandbox_id, await self.plugin.resume_session_sandbox(event))
+
+    async def test_group_scope_with_host_unique_session(self):
+        group = "test:GroupMessage:8848"
+        first, second = Event("alice"), Event("bob")
+        for event in (first, second):
+            event.unified_msg_origin = f"test:GroupMessage:{event.user}_8848"
+            event.message_obj.group_id = "8848"
+        old_session, old_box = await self.existing(first.unified_msg_origin, status="paused")
+        await self.manage("set_group", group=group, scope="session", admission="inherit")
+        self.assertEqual(self.plugin._get_session_id(first), self.plugin._get_session_id(second))
+        self.assertNotIn(old_box.sandbox_id, await self.plugin.create_session_sandbox(second))
+        self.assertEqual(self.plugin.sandbox_sessions[old_session]["status"], "paused")
+        await self.manage("set_group", group=group, scope="group_member", admission="inherit")
+        self.assertNotEqual(self.plugin._get_session_id(first), self.plugin._get_session_id(second))
+        await self.plugin.create_session_sandbox(first)
+        snapshot = self.panel.snapshot()
+        self.assertIn(group, snapshot["known_groups"])
+        member = next(row for row in snapshot["sessions"] if row["session_label"] == self.plugin._get_session_id(first))
+        self.assertFalse(member["legacy_scope"])
+
+    async def test_runtime_budget_caps_cloud_timeout_and_reserves_inflight_creation(self):
+        self.plugin.config["global_daily_runtime"] = 5
+        FakeSDK.create_gate = asyncio.Event()
+        create = FakeSDK.create
+        timeouts = []
+        started = asyncio.Event()
+
+        async def capture_create(timeout=None, lifecycle=None, **kwargs):
+            timeouts.append(timeout)
+            started.set()
+            return await create(timeout=timeout, lifecycle=lifecycle, **kwargs)
+
+        now = datetime(2026, 11, 5, 15, tzinfo=timezone.utc).timestamp()
+        with patch.object(FakeSDK, "create", capture_create), patch.object(time, "time", return_value=now):
+            first = asyncio.create_task(self.plugin.create_session_sandbox(Event("first")))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                result = await self.plugin.create_session_sandbox(Event("second"))
+                self.assertIn("运行时长已达上限", result)
+                self.assertEqual(timeouts, [5])
+            finally:
+                FakeSDK.create_gate.set()
+                await first
+
+    async def test_resume_caps_cloud_timeout_even_when_local_pause_is_stale(self):
+        event = Event("externally-resumed")
+        _, box = await self.existing(event.unified_msg_origin, status="paused")
+        box.state = State.RUNNING
+        box.set_timeout = AsyncMock()
+        self.plugin.config["global_daily_runtime"] = 5
+        now = datetime(2026, 11, 5, 15, tzinfo=timezone.utc).timestamp()
+        with (patch.object(FakeSDK, "connect", wraps=FakeSDK.connect) as connect,
+              patch.object(time, "time", return_value=now)):
+            self.assertIn(box.sandbox_id, await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(connect.call_args.kwargs["timeout"], 5)
+        box.set_timeout.assert_awaited_once_with(5)
+
+    async def test_execution_history_excludes_upload_from_code_time(self):
+        async def upload(*args):
+            await asyncio.sleep(0.05)
+            return []
+
+        with patch.object(self.plugin, "_stage_pending_files", side_effect=upload):
+            await self.plugin.run_python_code(Event("timing"), "print('ok')")
+        start, elapsed, code_start, code_elapsed = self.plugin._usage.db.execute(
+            "SELECT started, duration, code_started, code_duration FROM history WHERE result = 'success'"
+        ).fetchone()
+        self.assertGreaterEqual(code_start - start, 0.04)
+        self.assertGreaterEqual(elapsed - code_elapsed, 0.04)
+
+    async def test_cloud_running_reconciliation_counts_group_and_pauses_at_limit(self):
+        event = Event("owner")
+        event.unified_msg_origin = "test:GroupMessage:8848"
+        session, box = await self.existing(event.unified_msg_origin, status="paused")
+        self.plugin.config.update(group_daily_runtime=10, idle_pause_seconds=60)
+        now = datetime(2026, 11, 5, 15, tzinfo=timezone.utc).timestamp()
+        box.state = State.RUNNING
+        box.end_at = datetime.fromtimestamp(now + 600, timezone.utc)
+        with patch.object(time, "time", return_value=now):
+            self.plugin.sandbox_sessions[session]["last_active"] = now
+            await self.plugin.get_session_sandbox_status(event)
+        with patch.object(time, "time", return_value=now + 12):
+            self.assertIn("群聊运行时长已达上限", self.plugin._usage.check_admit(*self.plugin._usage_subjects(event)))
+            await self.plugin._maintain_sessions()
+        self.assertEqual(box.state, State.PAUSED)
+        self.assertNotIn(session, self.plugin._capacity.occupied)
 
     async def test_group_rule_switch_does_not_restore_previous_scope_or_access(self):
         self.plugin.config.update(enable_user_whitelist=True, user_whitelist=["user"])
@@ -1716,7 +1831,7 @@ const fakeWin = {
   E2BPanelBridge: {
     PanelClientError,
     createClient: () => ({
-      getSnapshot: async () => snapshotPayloads[Math.min(snapIdx++, snapshotPayloads.length - 1)],
+      getSnapshot: async () => snapshotPayloads[Math.min(Math.max(0, snapIdx++ - 1), snapshotPayloads.length - 1)],
       act: (body) => {
         actions.push(body);
         if (body.action === 'cloud_check') {
@@ -1782,6 +1897,7 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
     incomplete_details: [],
   });
   await new Promise((r) => setTimeout(r, 20));
+  assert.equal(snapIdx, 2); // 核对完成后刷新本地快照，更新 Key 的移除提示。
   assert.equal(els.get('cloud-drawer').hidden, false);
   const repairBtn = els.get('cloud-findings').children[0].children[1].children[0];
   repairBtn.dispatch('click');

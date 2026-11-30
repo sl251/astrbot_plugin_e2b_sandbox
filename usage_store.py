@@ -6,7 +6,8 @@ import math
 import secrets
 import sqlite3
 import time
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 
 from .utils import config_get, resolve_billing_rate
 
@@ -68,6 +69,11 @@ class UsageStore:
                     reused INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS history_started ON history(started);
+                CREATE TABLE IF NOT EXISTS runtime_spans (
+                    session TEXT NOT NULL, started REAL NOT NULL, ended REAL NOT NULL,
+                    PRIMARY KEY (session, ended)
+                );
+                CREATE INDEX IF NOT EXISTS runtime_spans_ended ON runtime_spans(ended);
                 CREATE TABLE IF NOT EXISTS running (
                     session TEXT PRIMARY KEY, started REAL NOT NULL, deadline REAL NOT NULL,
                     user TEXT NOT NULL, chat_group TEXT NOT NULL
@@ -78,8 +84,7 @@ class UsageStore:
                     PRIMARY KEY (day, kind, id)
                 );
                 CREATE TABLE IF NOT EXISTS hourly (
-                    hour INTEGER PRIMARY KEY,
-                    seconds REAL NOT NULL DEFAULT 0
+                    hour INTEGER PRIMARY KEY, seconds REAL NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS last_call (
                     kind TEXT NOT NULL, id TEXT NOT NULL, at REAL NOT NULL,
@@ -91,6 +96,12 @@ class UsageStore:
                 INSERT OR IGNORE INTO lifetime VALUES (1, 0);
             """)
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in self.db.execute("PRAGMA table_info(history)")}
+                for column in ("code_started", "code_duration"):
+                    if column not in columns:
+                        self.db.execute(f"ALTER TABLE history ADD COLUMN {column} REAL")
+                self.db.execute("CREATE INDEX IF NOT EXISTS history_code_end ON history(code_started + code_duration)")
                 self.db.execute("INSERT OR IGNORE INTO settings VALUES ('salt', ?)", (secrets.token_hex(32),))
             self.salt = bytes.fromhex(self.setting("salt"))
         except BaseException:
@@ -190,6 +201,7 @@ class UsageStore:
             self._checkpoint(now)
             self.db.execute("DELETE FROM history WHERE started < ?", (now - DAY * self.history_retention_days,))
             self.db.execute("DELETE FROM daily WHERE day < ?", (int(now // DAY) - 32,))
+            self.db.execute("DELETE FROM runtime_spans WHERE ended <= ?", (now - 8 * DAY,))
             self.db.execute("DELETE FROM hourly WHERE hour < ?", (int(now // HOUR) - 8 * 24,))
             self.db.execute("DELETE FROM last_call WHERE at < ?", (now - max(DAY, longest_cooldown),))
 
@@ -208,26 +220,26 @@ class UsageStore:
                             INSERT INTO daily (day, kind, id, seconds) VALUES (?, ?, ?, ?)
                             ON CONFLICT (day, kind, id) DO UPDATE SET seconds = seconds + excluded.seconds
                         """, [(day, kind, value, seconds) for kind, value in self._subjects(user, group)])
-                # 按小时拆分近 8 天计费时长，用于计算运行与空载时间比
-                for hour in range(int(max(start, now - 8 * DAY) // HOUR), int(end // HOUR) + 1):
-                    seconds = min(end, (hour + 1) * HOUR) - max(start, hour * HOUR)
-                    if seconds > 0:
-                        self.db.execute("""
-                            INSERT INTO hourly (hour, seconds) VALUES (?, ?)
-                            ON CONFLICT (hour) DO UPDATE SET seconds = seconds + excluded.seconds
-                        """, (hour, seconds))
+                if end > now - 8 * DAY:
+                    # 连续运行的多次检查合并为一个区间，避免面板逐条扫描每次检查。
+                    updated = self.db.execute("UPDATE runtime_spans SET ended = ? WHERE session = ? AND ended = ?",
+                                              (end, ref, start))
+                    if not updated.rowcount:
+                        self.db.execute("INSERT INTO runtime_spans VALUES (?, ?, ?)", (ref, start, end))
             if stop or now >= deadline:
                 self.db.execute("DELETE FROM running WHERE session = ?", (ref,))
             elif end > start:
                 self.db.execute("UPDATE running SET started = ? WHERE session = ?", (end, ref))
 
-    def begin_runtime(self, session, user, group, deadline, now=None):
+    def begin_runtime(self, session, user, group, deadline, now=None, *, keep_longer_deadline=False):
         now = time.time() if now is None else now
         ref = self.ref("session", session)
         with self.db:
-            previous = self.db.execute("SELECT started FROM running WHERE session = ?", (ref,)).fetchone()
+            previous = self.db.execute("SELECT started, deadline FROM running WHERE session = ?", (ref,)).fetchone()
             if previous is not None:
                 now = max(now, previous[0])
+                if keep_longer_deadline:
+                    deadline = max(deadline, previous[1])
             self._checkpoint(now, session=ref, stop=True)
             self.db.execute("INSERT INTO running VALUES (?, ?, ?, ?, ?)", (ref, now, deadline, user, group))
 
@@ -235,14 +247,19 @@ class UsageStore:
         with self.db:
             self._checkpoint(time.time() if now is None else now, session=self.ref("session", session), stop=True)
 
-    def observe_running(self, session, deadline, now):
+    def observe_running(self, session, deadline, now, user="", group=""):
         ref = self.ref("session", session)
         with self.db:
+            self.db.execute("""
+                UPDATE running SET user = COALESCE(NULLIF(user, ''), ?),
+                    chat_group = COALESCE(NULLIF(chat_group, ''), ?)
+                WHERE session = ? AND (user = '' OR chat_group = '')
+            """, (user, group, ref))
             self._checkpoint(now, session=ref)
             self.db.execute("""
-                INSERT INTO running VALUES (?, ?, ?, '', '')
+                INSERT INTO running VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (session) DO UPDATE SET deadline = excluded.deadline
-            """, (ref, now, deadline))
+            """, (ref, now, deadline, user, group))
 
     @staticmethod
     def _subjects(user, group):
@@ -266,12 +283,14 @@ class UsageStore:
                                       (kind, identity)).fetchone()
                 exceeded = row is not None and now - row[0] < limit
             elif metric == "budget":
-                if not self.rate:
+                rate = self.rate
+                if not rate and config_get(self.config, "billing_preset") == "off":
+                    continue
+                if not rate:
+                    if runtime_only:
+                        continue
                     return "请先设置费用规格预设或每小时费用，再启用月度预算。"
-                seconds, = self.db.execute("SELECT COALESCE(SUM(seconds), 0) FROM daily "
-                                           "WHERE kind = 'global' AND day >= ? AND day <= ?",
-                                           (self._month_start(now), day)).fetchone()
-                exceeded = seconds * self.rate / 3600 >= limit
+                exceeded = self._monthly_seconds(now, day) * rate / HOUR >= limit
             else:
                 row = self.db.execute("SELECT calls, seconds FROM daily WHERE day = ? AND kind = ? AND id = ?",
                                       (day, kind, identity)).fetchone()
@@ -279,6 +298,12 @@ class UsageStore:
             if exceeded:
                 return message
         return ""
+
+    def _monthly_seconds(self, now, day):
+        seconds, = self.db.execute("SELECT COALESCE(SUM(seconds), 0) FROM daily "
+                                   "WHERE kind = 'global' AND day BETWEEN ? AND ?",
+                                   (self._month_start(now), day)).fetchone()
+        return seconds
 
     def check_admit(self, user, group, now=None):
         """只读预检全部用量与冷却上限，不扣减调用次数、不写入冷却时间。"""
@@ -320,30 +345,100 @@ class UsageStore:
                                 [(kind, identity, now) for kind, identity in subjects if kind != "global"])
         return ""
 
-    def runtime_limit(self, user, group):
-        now = time.time()
+    def _runtime_limits(self, subjects=None):
+        for setting, kind, metric, message in LIMITS:
+            if subjects is not None and kind not in subjects:
+                continue
+            if metric != "seconds" and (metric != "budget" or not self.rate):
+                continue
+            limit = nonnegative(config_get(self.config, setting))
+            if limit:
+                yield kind, metric, limit, message
+
+    def has_runtime_limits(self, user, group):
+        return next(self._runtime_limits(dict(self._subjects(user, group))), None) is not None
+
+    def runtime_limits_reached(self, sessions, now):
+        if next(self._runtime_limits(), None) is None:
+            return set()
         with self.db:
             self._checkpoint(now)
-            return self._check_limits(now, int(now // DAY), dict(self._subjects(user, group)), runtime_only=True)
+            return {session for session, user, group in sessions
+                    if self._check_limits(now, int(now // DAY), dict(self._subjects(user, group)), runtime_only=True)}
 
-    def record(self, started, session, key_id, result, duration, reused):
+    def runtime_allowance(self, session, user, group, timeout, pending, now=None):
+        """扣除已经使用和仍为其他实例保留的秒数，分配本次云端超时。"""
+        now = time.time() if now is None else now
+        day = int(now // DAY)
+        subjects = dict(self._subjects(user, group))
+        limits = list(self._runtime_limits(subjects))
+        if not limits:
+            return timeout, ""
+        ref = self.ref("session", session)
         with self.db:
-            self.db.execute("INSERT INTO history (started, session, key, result, duration, reused) VALUES (?, ?, ?, ?, ?, ?)",
-                            (started, self.ref("history", session)[:24], self.ref("key", key_id),
-                             result, max(0, duration), reused))
+            self._checkpoint(now)
+            running = self.db.execute("SELECT deadline, user, chat_group FROM running WHERE session != ?",
+                                      (ref,)).fetchall()
+            reservations = [(box_user, box_group, max(0, deadline - now)) for deadline, box_user, box_group in running]
+            reservations.extend(pending)
+            for kind, metric, limit, message in limits:
+                if metric == "budget":
+                    used = self._monthly_seconds(now, day)
+                    limit = limit / self.rate * HOUR
+                    date = datetime.fromtimestamp(now, timezone.utc)
+                    month = date.replace(day=28) + timedelta(days=4)
+                    period_end = month.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+                else:
+                    row = self.db.execute("SELECT seconds FROM daily WHERE day = ? AND kind = ? AND id = ?",
+                                          (day, kind, subjects[kind])).fetchone()
+                    used = row[0] if row else 0
+                    period_end = (day + 1) * DAY
+                horizon = period_end - now
+                reserved = [seconds for box_user, box_group, seconds in reservations
+                            if dict(self._subjects(box_user, box_group)).get(kind) == subjects[kind]]
+                used += sum(min(horizon, seconds) for seconds in reserved)
+                remaining = limit - used
+                if remaining < min(horizon, timeout):
+                    timeout = int(max(0, remaining))
+                elif timeout > horizon:
+                    # 超过重置边界的时间也必须有额度；下一周期仍在运行的实例已占用其中一部分。
+                    next_reserved = sum(max(0, seconds - horizon) for seconds in reserved)
+                    timeout = int(min(timeout, horizon + max(0, limit - next_reserved)))
+                if not timeout:
+                    return 0, message
+        return timeout, ""
 
-    def _build_window_stats(self, now, window_seconds, bucket_size, bucket_count, billed_map, active_spans):
+    def record(self, started, session, key_id, result, duration, reused, code_started=None, code_duration=None):
+        with self.db:
+            self.db.execute("INSERT INTO history (started, session, key, result, duration, reused, code_started, code_duration) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (started, self.ref("history", session)[:24], self.ref("key", key_id),
+                             result, max(0, duration), reused, code_started, code_duration))
+
+    @staticmethod
+    def _bucket_seconds(spans, start, now, bucket_size):
+        totals = defaultdict(float)
+        for span_start, span_end in spans:
+            span_start, span_end = max(span_start, start), min(span_end, now)
+            if span_end <= span_start:
+                continue
+            for bucket in range(int(span_start // bucket_size), math.ceil(span_end / bucket_size)):
+                totals[bucket] += min(span_end, (bucket + 1) * bucket_size) - max(span_start, bucket * bucket_size)
+        return totals
+
+    def _build_window_stats(self, now, window_seconds, bucket_size, runtime_spans, legacy_hours, code_spans):
+        start = now - window_seconds
         count, success, failure, timeout, average, reused, activated = self.db.execute("""
             SELECT COUNT(*), COUNT(CASE WHEN result = 'success' THEN 1 END),
                 COUNT(CASE WHEN result = 'failure' THEN 1 END),
                 COUNT(CASE WHEN result = 'timeout' THEN 1 END), AVG(duration), SUM(reused), COUNT(reused)
             FROM history WHERE started >= ? AND started <= ?
-        """, (now - window_seconds, now)).fetchone()
+        """, (start, now)).fetchone()
 
         durations = [
             float(row[0]) for row in self.db.execute(
                 "SELECT duration FROM history WHERE started >= ? AND started <= ? ORDER BY duration ASC",
-                (now - window_seconds, now),
+                (start, now),
             ).fetchall()
         ]
         key_rows = self.db.execute("""
@@ -353,48 +448,39 @@ class UsageStore:
                 COUNT(CASE WHEN result = 'timeout' THEN 1 END)
             FROM history WHERE started >= ? AND started <= ? AND key != ''
             GROUP BY key ORDER BY COUNT(*) DESC, key ASC
-        """, (now - window_seconds, now)).fetchall()
+        """, (start, now)).fetchall()
 
         cur_bucket = int(now // bucket_size)
-        first_bucket = cur_bucket - bucket_count + 1
+        first_bucket = int(start // bucket_size)
         bucket_hist = {
-            b: {"success": 0, "timeout": 0, "failure": 0, "exec": 0.0}
+            b: {"success": 0, "timeout": 0, "failure": 0}
             for b in range(first_bucket, cur_bucket + 1)
         }
-        for ts, res, dur in self.db.execute(
-            "SELECT started, result, duration FROM history WHERE started >= ? AND started <= ?",
-            (first_bucket * bucket_size, now),
-        ).fetchall():
-            b = int(ts // bucket_size)
-            slot = bucket_hist.get(b)
-            if slot is None:
-                continue
-            if res in ("success", "timeout", "failure"):
+        for ts, res in self.db.execute("SELECT started, result FROM history WHERE started BETWEEN ? AND ?", (start, now)):
+            slot = bucket_hist[int(ts // bucket_size)]
+            if res in slot:
                 slot[res] += 1
-            slot["exec"] += max(0.0, float(dur))
 
+        billed_map = self._bucket_seconds(runtime_spans, start, now, bucket_size)
+        # 旧数据库只有逐小时汇总；首尾的部分小时按覆盖比例估算。
+        for hour, seconds in legacy_hours:
+            hour_start = hour * HOUR
+            overlap = min(now, hour_start + HOUR) - max(start, hour_start)
+            if overlap > 0:
+                billed_map[hour_start // bucket_size] += seconds * overlap / HOUR
+        code_map = self._bucket_seconds(code_spans, start, now, bucket_size)
         trend = []
         total_exec = 0.0
         total_billed = 0.0
         for b in range(first_bucket, cur_bucket + 1):
-            b_start = b * bucket_size
-            b_end = (b + 1) * bucket_size
-            live_sec = 0.0
-            for span_start, span_end in active_spans:
-                overlap = min(span_end, b_end) - max(span_start, b_start)
-                if overlap > 0:
-                    live_sec += overlap
-            slot = bucket_hist[b]
-            exec_sec = slot["exec"]
-            billed_sec = max(exec_sec, float(billed_map.get(b, 0.0)) + live_sec)
-            idle_sec = max(0.0, billed_sec - exec_sec)
+            billed_sec = billed_map[b]
+            exec_sec = min(code_map[b], billed_sec)
+            idle_sec = billed_sec - exec_sec
             total_exec += exec_sec
             total_billed += billed_sec
             trend.append({
-                "ts": b_start,
-                "success": slot["success"],
-                "timeout": slot["timeout"],
-                "failure": slot["failure"],
+                "ts": b * bucket_size,
+                **bucket_hist[b],
                 "exec_seconds": round(exec_sec, 2),
                 "idle_seconds": round(idle_sec, 2),
             })
@@ -426,7 +512,6 @@ class UsageStore:
     def overview(self, now=None):
         now = time.time() if now is None else now
         cur_day = int(now // DAY)
-        cur_hour = int(now // HOUR)
         month_start_day = self._month_start(now)
 
         active_spans = []
@@ -445,22 +530,17 @@ class UsageStore:
                 if end > today_start_ts:
                     active_today += end - max(start, today_start_ts)
 
-        hourly_billed = {
-            h: sec for h, sec in self.db.execute(
-                "SELECT hour, seconds FROM hourly WHERE hour >= ? AND hour <= ?",
-                (cur_hour - 23, cur_hour),
-            ).fetchall()
-        }
-        daily_billed = {
-            d: sec for d, sec in self.db.execute(
-                "SELECT day, seconds FROM daily WHERE kind = 'global' AND day >= ? AND day <= ?",
-                (cur_day - 6, cur_day),
-            ).fetchall()
-        }
+        window_start = now - 7 * DAY
+        runtime_spans = self.db.execute("SELECT started, ended FROM runtime_spans WHERE ended > ?",
+                                        (window_start,)).fetchall() + active_spans
+        legacy_hours = self.db.execute("SELECT hour, seconds FROM hourly WHERE hour >= ?",
+                                       (int(window_start // HOUR),)).fetchall()
+        code_spans = self.db.execute("SELECT code_started, code_started + code_duration FROM history "
+                                     "WHERE code_started + code_duration > ?", (window_start,)).fetchall()
 
         result = {
-            "day": self._build_window_stats(now, DAY, HOUR, 24, hourly_billed, active_spans),
-            "week": self._build_window_stats(now, 7 * DAY, DAY, 7, daily_billed, active_spans),
+            "day": self._build_window_stats(now, DAY, HOUR, runtime_spans, legacy_hours, code_spans),
+            "week": self._build_window_stats(now, 7 * DAY, DAY, runtime_spans, legacy_hours, code_spans),
         }
 
         recent_rows = self.db.execute(
@@ -472,11 +552,9 @@ class UsageStore:
         ]
 
         lifetime, = self.db.execute("SELECT seconds FROM lifetime WHERE id = 1").fetchone()
-        month_stored, = self.db.execute(
-            "SELECT COALESCE(SUM(seconds), 0) FROM daily WHERE kind = 'global' AND day >= ? AND day <= ?",
-            (month_start_day, cur_day),
-        ).fetchone()
-        today_stored = float(daily_billed.get(cur_day, 0.0))
+        month_stored = self._monthly_seconds(now, cur_day)
+        today_stored, = self.db.execute("SELECT COALESCE(SUM(seconds), 0) FROM daily WHERE kind = 'global' AND day = ?",
+                                       (cur_day,)).fetchone()
 
         preset, rate = resolve_billing_rate(self.config)
         budget = nonnegative(config_get(self.config, "monthly_budget_usd"))

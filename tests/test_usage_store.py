@@ -1,3 +1,4 @@
+import sqlite3
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 from helpers import TestDirectory, load_main
 
 load_main()
-from sandbox_plugin_test.usage_store import DAY, UsageStore
+from sandbox_plugin_test.usage_store import DAY, HOUR, UsageStore
 from sandbox_plugin_test.utils import config_get, resolve_billing_rate
 
 
@@ -98,11 +99,13 @@ class UsageStoreTests(unittest.TestCase):
             resolve_billing_rate({"billing_preset": "custom", "quota_settings": {"estimated_hourly_usd": 0.25}}),
             ("custom", 0.25),
         )
-        # 兼容升级：旧根级 estimated_hourly_usd 在 billing_preset 为默认 off 时仍生效
+        self.assertEqual(resolve_billing_rate({"estimated_hourly_usd": 0.12}), ("custom", 0.12))
         self.assertEqual(
             resolve_billing_rate({"billing_preset": "off", "estimated_hourly_usd": 0.12}),
-            ("custom", 0.12),
+            ("off", 0.0),
         )
+        self.config.update(billing_preset="off", estimated_hourly_usd=0.12, monthly_budget_usd=0.01)
+        self.assertEqual(self.store.admit("u-off", "g-off"), "")
 
         start = datetime(2026, 11, 2, 12, 0, 0, tzinfo=timezone.utc).timestamp()
         self.config.clear()
@@ -118,7 +121,7 @@ class UsageStoreTests(unittest.TestCase):
 
     def test_overview_active_idle_ratio_percentiles_and_trend_buckets(self):
         now = datetime(2026, 11, 5, 15, 30, 0, tzinfo=timezone.utc).timestamp()
-        # 写入 300 秒沙箱运行时长（覆盖当前小时），以及 5 次共 60 秒代码执行
+        # 写入 300 秒沙箱运行时长，最后一次调用有 10 秒落在统计截止时间之后。
         self.store.begin_runtime("sbx-ratio", "u1", "c1", now + 600, now=now - 300)
         self.store.stop_runtime("sbx-ratio", now=now)
         samples = [
@@ -129,17 +132,17 @@ class UsageStoreTests(unittest.TestCase):
             (now - 10, "key-b", "failure", 20.0),
         ]
         for ts, key_ref, outcome, dur in samples:
-            self.store.record(ts, "sess-1", key_ref, outcome, dur, True)
+            self.store.record(ts, "sess-1", key_ref, outcome, dur, True,
+                              code_started=ts, code_duration=dur)
 
         overview = self.store.overview(now=now)
         day = overview["day"]
         week = overview["week"]
 
-        # 运行 60s / 总计费 300s => 空载 240s，代码占比 20%
-        self.assertAlmostEqual(day["exec_seconds"], 60.0)
+        self.assertAlmostEqual(day["exec_seconds"], 50.0)
         self.assertAlmostEqual(day["billed_seconds"], 300.0)
-        self.assertAlmostEqual(day["idle_seconds"], 240.0)
-        self.assertAlmostEqual(day["active_ratio"], 0.2)
+        self.assertAlmostEqual(day["idle_seconds"], 250.0)
+        self.assertAlmostEqual(day["active_ratio"], 50 / 300)
 
         # 分位数与极值（排序后 [5, 10, 10, 15, 20]）
         self.assertAlmostEqual(day["min_seconds"], 5.0)
@@ -147,10 +150,10 @@ class UsageStoreTests(unittest.TestCase):
         self.assertAlmostEqual(day["max_seconds"], 20.0)
         self.assertGreaterEqual(day["p95_seconds"], 15.0)
 
-        # 趋势分桶：24h 共 24 桶，7d 共 7 桶，且总计费与执行一致
-        self.assertEqual(len(day["trend"]), 24)
-        self.assertEqual(len(week["trend"]), 7)
-        self.assertAlmostEqual(sum(b["exec_seconds"] for b in day["trend"]), 60.0)
+        # 滚动窗口包含首尾两个不完整的自然时间桶。
+        self.assertEqual(len(day["trend"]), 25)
+        self.assertEqual(len(week["trend"]), 8)
+        self.assertAlmostEqual(sum(b["exec_seconds"] for b in day["trend"]), 50.0)
         self.assertAlmostEqual(sum(b["exec_seconds"] + b["idle_seconds"] for b in day["trend"]), 300.0)
         self.assertEqual(sum(b["success"] + b["timeout"] + b["failure"] for b in day["trend"]), 5)
 
@@ -160,3 +163,52 @@ class UsageStoreTests(unittest.TestCase):
         self.assertEqual(len(overview["recent"]), 5)
         self.assertAlmostEqual(overview["recent"][-1]["seconds"], 20.0)
         self.assertEqual(overview["recent"][-1]["result"], "failure")
+
+    def test_rolling_window_counts_and_duration_clip_at_same_boundary(self):
+        now = datetime(2026, 11, 5, 15, 30, tzinfo=timezone.utc).timestamp()
+        boundary = now - DAY
+        self.store.begin_runtime("box", "u", "g", boundary + 3600, now=boundary - 20)
+        self.store.stop_runtime("box", now=boundary + 30)
+        self.store.record(boundary - 10, "box", "k", "success", 20, True, boundary - 10, 20)
+        self.store.record(boundary + 15, "box", "k", "failure", 30, True)
+        day = self.store.overview(now)["day"]
+        self.assertEqual(day["count"], 1)
+        self.assertEqual(sum(bucket["failure"] for bucket in day["trend"]), 1)
+        self.assertEqual(day["billed_seconds"], 30)
+        self.assertEqual(day["exec_seconds"], 10)
+        self.assertEqual(day["idle_seconds"], 20)
+
+    def test_old_hourly_usage_and_history_survive_upgrade(self):
+        now = datetime(2026, 11, 5, 15, 30, tzinfo=timezone.utc).timestamp()
+        path = self.path.with_name("legacy.sqlite3")
+        db = sqlite3.connect(path)
+        try:
+            with db:
+                db.execute("CREATE TABLE hourly (hour INTEGER PRIMARY KEY, seconds REAL NOT NULL DEFAULT 0)")
+                db.execute("CREATE TABLE history (id INTEGER PRIMARY KEY, started REAL NOT NULL, session TEXT NOT NULL, "
+                           "key TEXT NOT NULL, result TEXT NOT NULL, duration REAL NOT NULL, reused INTEGER)")
+                db.execute("INSERT INTO hourly VALUES (?, ?)", (int(now // HOUR) - 3, 120))
+                db.execute("INSERT INTO history (started, session, key, result, duration, reused) "
+                           "VALUES (?, 'old-session', 'old-key', 'success', 25, 1)", (now - 2 * HOUR,))
+        finally:
+            db.close()
+
+        restored = UsageStore(path, self.config)
+        self.addCleanup(restored.close)
+        day = restored.overview(now)["day"]
+        self.assertEqual(day["count"], 1)
+        self.assertEqual(day["average_seconds"], 25)
+        self.assertEqual(day["billed_seconds"], 120)
+        self.assertEqual(day["exec_seconds"], 0)
+
+    def test_runtime_allowance_reserves_inflight_and_stops_at_daily_and_monthly_limits(self):
+        now = datetime(2026, 10, 31, 23, 59, 58, tzinfo=timezone.utc).timestamp()
+        self.config.update(global_daily_runtime=5, billing_preset="custom", estimated_hourly_usd=3.6,
+                           monthly_budget_usd=0.004)
+        self.assertEqual(self.store.runtime_allowance("first", "u", "g", 600, (), now), (6, ""))
+        self.assertEqual(self.store.runtime_allowance("second", "v", "g", 600,
+                                                      (("u", "g", 6),), now), (2, ""))
+        self.store.begin_runtime("first", "u", "g", now + 6, now=now)
+        self.assertEqual(self.store.runtime_allowance("second", "v", "g", 600, (), now), (2, ""))
+        self.assertIn("本月", self.store.runtime_allowance("third", "w", "g", 600,
+                                                           (("v", "g", 2),), now)[1])

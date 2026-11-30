@@ -124,16 +124,27 @@ class SandboxManagerMixin:
                 self._usage.prune(now)
             except Exception:
                 logger.warning("[E2B] Could not prune usage data.")
-        for session_id, meta in list(self.sandbox_sessions.items()):
+        sessions = list(self.sandbox_sessions.items())
+        try:
+            limited = self._usage.runtime_limits_reached(
+                ((session, *self._session_usage_subjects(session, meta)) for session, meta in sessions
+                 if meta.get("status") == "running"), now,
+            )
+        except Exception:
+            limited = set()
+            logger.warning("[E2B] Could not check running sandbox limits.")
+        for session_id, meta in sessions:
             if meta.get("status") == "paused":
                 continue
             lock = self._get_session_lock(session_id)
             if lock.locked() or self._has_pending_cleanup(session_id):
                 continue
-            if meta.get("status") == "running" and now - meta.get("last_active", now) < idle_seconds:
+            if (meta.get("status") == "running" and session_id not in limited
+                    and now - meta.get("last_active", now) < idle_seconds):
                 continue
             async with lock:
-                await self._pause_session_safely(session_id)
+                if self.sandbox_sessions.get(session_id) is meta:
+                    await self._pause_session_safely(session_id)
         await self._cleanup_expired_sessions()
 
     def _sdk_options(self, session_id=None, key_id=None):
@@ -314,7 +325,8 @@ class SandboxManagerMixin:
         end_at = getattr(info, "end_at", None)
         if state == "running" and isinstance(end_at, datetime) and end_at.tzinfo is not None:
             try:
-                self._usage.observe_running(session_id, end_at.timestamp(), time.time())
+                self._usage.observe_running(session_id, end_at.timestamp(), time.time(),
+                                            *self._session_usage_subjects(session_id, meta))
             except Exception:
                 logger.warning("[E2B] Could not update the runtime estimate from cloud state.")
 
@@ -372,6 +384,8 @@ class SandboxManagerMixin:
         requested_template = self._effective_template(template)
         existing_template = str(sandbox_meta.get("template") or "")
         admitted = not charge_call
+        subjects = self._usage_subjects(event)
+        group = self._group_identity(event)
 
         if not self._key_pool.has_keys or self._sandbox_sdk is None:
             raise RuntimeError("E2B API Key or AsyncSandbox SDK is missing.")
@@ -392,43 +406,50 @@ class SandboxManagerMixin:
             if getattr(self._sandbox_sdk, "connect", None) is None:
                 raise RuntimeError("Current E2B SDK does not support reconnecting sandboxes.")
             await self._capacity.acquire(session_id)
-            subjects = self._usage_subjects(event)
             try:
-                if not admitted:
-                    self._check_admit_limit(subjects)
-                else:
-                    self._check_runtime_limit(subjects)
+                granted = self._reserve_runtime(session_id, subjects, timeout, check_admit=not admitted)
                 self._update_sandbox_session(
                     session_id, sandbox_meta["sandbox_id"], template=existing_template,
-                    status="starting", key_id=owner, require_persist=True,
+                    status="starting", key_id=owner, require_persist=True, group_id=group, usage_user=subjects[0],
                 )
                 if not admitted:
                     # 本地写盘确认后、发起云端重连前正式记入调用次数与冷却，避免排队繁忙误扣配额
                     self._usage.commit_admit(*subjects)
                     admitted = True
             except Exception:
-                # 本地写盘失败时尚未向云端发送恢复请求，原本暂停的虚拟机可安全归还预留槽位
+                self._pending_runtime.pop(session_id, None)
+                if self.sandbox_sessions.get(session_id) is not sandbox_meta:
+                    self.sandbox_sessions[session_id] = sandbox_meta
+                    self._save_sandbox_sessions()
                 if sandbox_meta.get("status") == "paused":
                     await self._capacity.release(session_id)
                 raise
+            sandbox = None
+            shortened = False
             try:
                 started = time.time()
                 sandbox = await self._connect_to_existing_sandbox(
-                    sandbox_meta["sandbox_id"], timeout=timeout,
+                    sandbox_meta["sandbox_id"], timeout=granted,
                     key_id=owner,
                 )
+                if self._usage.has_runtime_limits(*subjects):
+                    # connect 只能延长云端已运行实例的超时，本地记录也可能尚未同步外部恢复。
+                    set_timeout = getattr(sandbox, "set_timeout", None)
+                    if set_timeout is not None:
+                        await asyncio.wait_for(set_timeout(granted), timeout=SANDBOX_API_TIMEOUT)
+                        shortened = True
             except BaseException as exc:
                 if self._is_sandbox_not_found(exc):
                     self._delete_sandbox_session(session_id)
                     await self._capacity.release(session_id)
-                elif sandbox_meta.get("status") == "paused" and self._is_activation_rejected(exc):
+                elif sandbox is None and sandbox_meta.get("status") == "paused" and self._is_activation_rejected(exc):
                     # 云端明确拒绝重连并未唤醒已暂停虚拟机，恢复原有暂停记录并释放槽位
                     self.sandbox_sessions[session_id] = sandbox_meta
                     self._save_sandbox_sessions()
                     await self._capacity.release(session_id)
                     raise
                 else:
-                    self._begin_runtime(session_id, subjects, started, timeout)
+                    self._begin_runtime(session_id, subjects, started, granted, reconnect=True)
                     self.sandbox_sessions[session_id]["status"] = "unknown"
                     self._save_sandbox_sessions()
                     await self._finish_pause(session_id)
@@ -438,11 +459,13 @@ class SandboxManagerMixin:
                     session_id, sandbox_meta["sandbox_id"],
                     template=existing_template, status="running",
                 )
-                self._begin_runtime(session_id, subjects, started, timeout)
+                self._begin_runtime(session_id, subjects, started, granted, reconnect=not shortened)
                 return (
                     sandbox, self.sandbox_sessions[session_id],
                     f"Connected to existing sandbox {sandbox_meta['sandbox_id']}.",
                 )
+            finally:
+                self._pending_runtime.pop(session_id, None)
 
         if not create_if_missing:
             return None, {}, ""
@@ -450,7 +473,6 @@ class SandboxManagerMixin:
         self._key_pool.ensure_any_available()
         proxy = str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip()
         await self._capacity.acquire(session_id)
-        subjects = self._usage_subjects(event)
         last_rejection = None
         try:
             # 排队获得运行槽位后再领取轮询候选，避免排队超时/取消白消耗轮换次序
@@ -458,24 +480,23 @@ class SandboxManagerMixin:
             for key_id, api_key in candidates:
                 request_id = uuid.uuid4().hex
                 request_started = None
+                granted = timeout
 
                 def mark_starting():
-                    nonlocal request_started, admitted
+                    nonlocal request_started, admitted, granted
                     self._key_pool.ensure_available(key_id)
-                    if not admitted:
-                        self._check_admit_limit(subjects)
-                    else:
-                        self._check_runtime_limit(subjects)
+                    granted = self._reserve_runtime(session_id, subjects, timeout, check_admit=not admitted)
                     self._update_sandbox_session(
                         session_id, "", template=requested_template, status="starting",
-                        request_id=request_id, key_id=key_id,
-                        require_persist=True,
+                        request_id=request_id, key_id=key_id, require_persist=True,
+                        group_id=group, usage_user=subjects[0],
                     )
                     if not admitted:
                         # 即将发起云端创建时才正式扣减调用配额并记录冷却，切 Key 重试不重复计费
                         self._usage.commit_admit(*subjects)
                         admitted = True
                     request_started = time.time()
+                    return granted
 
                 try:
                     sandbox = await self._create_sandbox(
@@ -506,21 +527,24 @@ class SandboxManagerMixin:
                             continue
                     else:
                         # 请求已发出但响应丢失（如超时/5xx）可能已在云端建出实例，保留归属等待找回，绝不跨账号重开
-                        self._begin_runtime(session_id, subjects, request_started or time.time(), timeout)
+                        self._begin_runtime(session_id, subjects, request_started, granted)
                         self.sandbox_sessions[session_id]["status"] = "unknown"
                         self._save_sandbox_sessions()
                         await self._finish_pause(session_id)
                     raise
 
-                self._update_sandbox_session(
-                    session_id, sandbox_id, template=requested_template,
-                    status="running", key_id=key_id,
-                )
-                self._begin_runtime(session_id, subjects, request_started or time.time(), timeout)
-                return (
-                    sandbox, self.sandbox_sessions[session_id],
-                    f"Created sandbox {sandbox_id} for this session.",
-                )
+                else:
+                    self._update_sandbox_session(
+                        session_id, sandbox_id, template=requested_template,
+                        status="running", key_id=key_id,
+                    )
+                    self._begin_runtime(session_id, subjects, request_started, granted)
+                    return (
+                        sandbox, self.sandbox_sessions[session_id],
+                        f"Created sandbox {sandbox_id} for this session.",
+                    )
+                finally:
+                    self._pending_runtime.pop(session_id, None)
 
             if last_rejection is None:
                 self._key_pool.ensure_any_available()
@@ -534,19 +558,22 @@ class SandboxManagerMixin:
             if session_id not in self.sandbox_sessions:
                 await self._capacity.release(session_id)
 
-    def _check_admit_limit(self, subjects):
-        denied = self._usage.check_admit(*subjects)
+    def _reserve_runtime(self, session_id, subjects, timeout, *, check_admit):
+        if check_admit:
+            denied = self._usage.check_admit(*subjects)
+            if denied:
+                raise UsageLimitReached(denied)
+        granted, denied = self._usage.runtime_allowance(session_id, *subjects, timeout, self._pending_runtime.values())
         if denied:
             raise UsageLimitReached(denied)
+        self._pending_runtime[session_id] = (*subjects, granted)
+        return granted
 
-    def _check_runtime_limit(self, subjects):
-        denied = self._usage.runtime_limit(*subjects)
-        if denied:
-            raise UsageLimitReached(denied)
-
-    def _begin_runtime(self, session_id, subjects, start, timeout):
+    def _begin_runtime(self, session_id, subjects, start, timeout, *, reconnect=False):
         try:
-            self._usage.begin_runtime(session_id, *subjects, time.time() + timeout, now=start)
+            self._usage.begin_runtime(session_id, *subjects, time.time() + timeout, now=start,
+                                      keep_longer_deadline=reconnect)
+            self._pending_runtime.pop(session_id, None)
         except Exception:
             logger.warning("[E2B] Could not record runtime start.")
 
@@ -607,7 +634,9 @@ class SandboxManagerMixin:
             for attempt in range(3):
                 if attempt == 0 and on_start:
                     # 在实际执行 RPC 边界持久化激活意图
-                    on_start()
+                    granted = on_start()
+                    if granted is not None and "timeout" in filtered_kwargs:
+                        filtered_kwargs["timeout"] = granted
                 elif on_start and action_name in ("create", "beta_create"):
                     self._key_pool.ensure_available(self._key_pool.identifier(kwargs["api_key"]))
                 activation_rejected = False

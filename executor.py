@@ -95,6 +95,8 @@ class ExecutorMixin:
         reused = None
         outcome = "failure"
         finished = None
+        code_started = None
+        code_duration = None
         auto_pause = auto_pause is not False or config_get(self.config, "allow_keep_running", False) is not True
 
         async with self._session_operation(session_id, event):
@@ -161,16 +163,21 @@ class ExecutorMixin:
                 self.code_hashes[session_id] = current_hash
                 self.code_hash_timestamps[session_id] = time.time()
                 logger.info("[E2B] Running user code...")
-                execution = await asyncio.wait_for(
-                    sandbox.run_code(
-                        full_code,
-                        on_stdout=lambda msg: streamed_stdout.append(self._stringify_output(msg)),
-                        on_stderr=lambda msg: streamed_stderr.append(self._stringify_output(msg)),
-                        on_result=lambda result: streamed_results.append(result),
-                        timeout=exec_timeout,
-                    ),
-                    timeout=exec_timeout + 5,
-                )
+                code_started = time.time()
+                code_timer = time.monotonic()
+                try:
+                    execution = await asyncio.wait_for(
+                        sandbox.run_code(
+                            full_code,
+                            on_stdout=lambda msg: streamed_stdout.append(self._stringify_output(msg)),
+                            on_stderr=lambda msg: streamed_stderr.append(self._stringify_output(msg)),
+                            on_result=lambda result: streamed_results.append(result),
+                            timeout=exec_timeout,
+                        ),
+                        timeout=exec_timeout + 5,
+                    )
+                finally:
+                    code_duration = time.monotonic() - code_timer
                 logger.info("[E2B] Execution finished.")
 
                 stdout_text = self._merge_chunks(streamed_stdout)
@@ -295,7 +302,8 @@ class ExecutorMixin:
                     try:
                         key_id = self.sandbox_sessions.get(session_id, {}).get("key_id", key_id)
                         self._usage.record(history_started, session_id, key_id, outcome,
-                                           (finished or time.monotonic()) - elapsed_from, reused)
+                                           (finished or time.monotonic()) - elapsed_from, reused,
+                                           code_started=code_started, code_duration=code_duration)
                     except Exception:
                         logger.warning("[E2B] Could not record execution history.")
                 if sandbox is not None and not completed:
