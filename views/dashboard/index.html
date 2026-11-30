@@ -33,7 +33,14 @@
       </div>
 
       <div class="header-actions">
-        <button class="btn btn--text" id="export-diagnostics" type="button">导出诊断</button>
+        <button class="btn btn--text" id="export-diagnostics" type="button" title="导出不含密钥和代码的脱敏诊断 JSON">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="7 10 12 15 17 10"/>
+            <line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+          <span id="export-diagnostics-label">导出诊断</span>
+        </button>
         <label class="sync-pill" id="poll-pill" for="auto-refresh" title="每 10 秒同步本地追踪快照">
           <input id="auto-refresh" type="checkbox" checked>
           <span class="sync-dot" aria-hidden="true"></span>
@@ -161,33 +168,63 @@
       </button>
     </section>
 
-    <details class="surface-card panel-padded management-panel">
-      <summary>运行统计</summary>
-      <div class="management-controls">
-        <select class="select" id="usage-window" aria-label="统计时间范围">
-          <option value="day">近 24 小时</option><option value="week">近 7 天</option>
-        </select>
-        <span id="usage-summary" class="small"></span>
-      </div>
-      <p id="usage-cost" class="muted small"></p>
-      <details id="history-panel">
-        <summary>执行历史</summary>
-        <div class="management-controls">
-          <input class="select" id="history-session" placeholder="会话编号" maxlength="24" aria-label="按会话编号筛选">
-          <select class="select" id="history-key" aria-label="按 Key 筛选"><option value="">所有 Key</option></select>
-          <select class="select" id="history-result" aria-label="按执行结果筛选">
-            <option value="">所有结果</option><option value="success">成功</option>
-            <option value="failure">失败</option><option value="timeout">超时</option>
+    <!-- 可展开运行统计与脱敏执行历史 -->
+    <details class="surface-card disclosure-card management-panel" id="usage-panel">
+      <summary class="disclosure-summary">
+        <span class="disclosure-title">
+          <svg class="disclosure-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+          <span>运行统计与历史</span>
+        </span>
+        <span class="disclosure-meta mono" id="usage-preview">近 24 小时 · —</span>
+      </summary>
+      <div class="disclosure-body">
+        <div class="usage-header">
+          <select class="select" id="usage-window" aria-label="统计时间范围">
+            <option value="day">近 24 小时</option>
+            <option value="week">近 7 天</option>
           </select>
-          <button class="btn btn--sm btn--tonal" id="history-search" type="button">筛选</button>
+          <p id="usage-cost" class="usage-cost mono"></p>
         </div>
-        <ul id="history-rows" class="management-list small"></ul>
-        <div class="management-controls">
-          <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
-          <span id="history-page" aria-live="polite"></span>
-          <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
-        </div>
-      </details>
+        <div id="usage-summary" class="usage-metrics-strip" role="status" aria-live="polite"></div>
+
+        <details id="history-panel" class="sub-disclosure">
+          <summary class="disclosure-summary disclosure-summary--sub">
+            <span class="disclosure-title">
+              <svg class="disclosure-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+              <span>执行历史</span>
+            </span>
+            <span class="disclosure-meta">脱敏记录 · 不含代码与附件</span>
+          </summary>
+          <div class="sub-disclosure-body">
+            <search>
+              <form id="history-form" class="management-controls" novalidate>
+                <input class="text-input mono" id="history-session" name="session" type="text" placeholder="会话编号（24 位）" maxlength="24" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="按会话编号筛选">
+                <select class="select" id="history-key" name="key_ref" aria-label="按 Key 筛选">
+                  <option value="">所有 Key</option>
+                </select>
+                <select class="select" id="history-result" name="result" aria-label="按执行结果筛选">
+                  <option value="">所有结果</option>
+                  <option value="success">成功</option>
+                  <option value="failure">失败</option>
+                  <option value="timeout">超时</option>
+                </select>
+                <button class="btn btn--sm btn--tonal" id="history-search" type="submit">筛选</button>
+                <button class="btn btn--sm btn--text" id="history-reset" type="button" hidden>重置</button>
+              </form>
+            </search>
+            <ul id="history-rows" class="management-list small"></ul>
+            <div class="history-pager">
+              <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
+              <span id="history-page" class="page-label mono" aria-live="polite"></span>
+              <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
+            </div>
+          </div>
+        </details>
+      </div>
     </details>
 
     <!-- 官方 DataPage 风格分段导航栏 -->
@@ -235,11 +272,6 @@
 
     <!-- Tab 1：云沙箱实例（全宽） -->
     <div id="tabpanel-sessions" role="tabpanel" aria-labelledby="tab-sessions">
-      <div class="management-controls">
-        <button class="btn btn--sm btn--tonal" id="cloud-check" type="button">核对云端</button>
-        <span class="muted small" id="cloud-summary" role="status"></span>
-      </div>
-      <ul id="cloud-findings" class="management-list small" hidden></ul>
       <section class="surface-card sessions-card" id="sessions-section" aria-label="云沙箱实例列表" tabindex="-1">
         <div class="card-toolbar">
           <div class="toolbar-top">
@@ -274,6 +306,13 @@
                 <option value="20" selected>20 / 页</option>
                 <option value="50">50 / 页</option>
               </select>
+
+              <button class="btn btn--sm btn--tonal" id="cloud-check" type="button" title="只读核对 E2B 云端状态，不唤醒休眠沙箱">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
+                </svg>
+                <span id="cloud-check-label">核对云端</span>
+              </button>
             </div>
           </div>
 
@@ -284,6 +323,14 @@
             <button class="filter-pill" type="button" data-filter="pending" aria-pressed="false">启动 / 待确认 <span class="mono" id="count-unknown">0</span></button>
             <button class="filter-pill" type="button" data-filter="busy" aria-pressed="false">执行中 <span class="mono" id="pill-count-busy">0</span></button>
           </div>
+        </div>
+
+        <div id="cloud-drawer" class="cloud-drawer" hidden>
+          <div class="cloud-drawer-head">
+            <span class="cloud-summary" id="cloud-summary" role="status" aria-live="polite"></span>
+            <button class="btn btn--sm btn--text" id="cloud-dismiss" type="button" aria-label="收起核对结果">收起</button>
+          </div>
+          <ul id="cloud-findings" class="management-list cloud-findings-list small" hidden></ul>
         </div>
 
         <div id="sessions-region" class="sessions-region" data-view="table" aria-busy="true">
@@ -325,22 +372,55 @@
           </div>
         </nav>
       </section>
-      <details class="surface-card panel-padded management-panel" id="group-policy">
-        <summary>群聊例外</summary>
-        <div class="management-controls">
-          <select class="select" id="group-known" aria-label="选择已知群聊"><option value="">选择已知群聊</option></select>
-          <input class="select" id="group-platform" maxlength="80" placeholder="平台标识" aria-label="群聊所在平台标识">
-          <input class="select" id="group-name" maxlength="160" placeholder="群号" aria-label="群号">
-          <select class="select" id="group-scope" aria-label="沙箱隔离">
-            <option value="inherit">继承全局隔离</option><option value="session">全群共享</option>
-            <option value="group_member">成员独立</option><option value="disabled">禁用沙箱</option>
-          </select>
-          <select class="select" id="group-admission" aria-label="用户准入">
-            <option value="inherit">继承全局白名单</option><option value="all">允许全群成员</option>
-          </select>
-          <button class="btn btn--sm btn--tonal" id="group-save" type="button">保存</button>
+      <details class="surface-card disclosure-card management-panel" id="group-policy">
+        <summary class="disclosure-summary">
+          <span class="disclosure-title">
+            <svg class="disclosure-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+            <span>群聊例外规则</span>
+          </span>
+          <span class="disclosure-meta mono" id="group-rules-preview">0 条例外</span>
+        </summary>
+        <div class="disclosure-body">
+          <form id="group-form" class="group-form" novalidate>
+            <div class="form-field">
+              <label for="group-known">已知群聊</label>
+              <select class="select" id="group-known" name="known">
+                <option value="">选择已知群聊或下方手动填写</option>
+              </select>
+            </div>
+            <div class="form-field">
+              <label for="group-platform">平台 ID</label>
+              <input class="text-input mono" id="group-platform" name="platform" type="text" list="group-platform-list" maxlength="80" placeholder="如 default" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
+              <datalist id="group-platform-list"></datalist>
+            </div>
+            <div class="form-field">
+              <label for="group-name">群号</label>
+              <input class="text-input mono" id="group-name" name="group_name" type="text" maxlength="160" placeholder="填写群号" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
+            </div>
+            <div class="form-field">
+              <label for="group-scope">沙箱隔离</label>
+              <select class="select" id="group-scope" name="scope">
+                <option value="inherit">继承全局隔离</option>
+                <option value="session">全群共享</option>
+                <option value="group_member">成员独立</option>
+                <option value="disabled">禁用沙箱</option>
+              </select>
+            </div>
+            <div class="form-field" id="group-admission-field">
+              <label for="group-admission">用户准入</label>
+              <select class="select" id="group-admission" name="admission">
+                <option value="inherit">继承全局白名单</option>
+                <option value="all">允许全群成员</option>
+              </select>
+            </div>
+            <div class="form-field form-field--submit">
+              <button class="btn btn--sm btn--flat" id="group-save" type="submit">保存规则</button>
+            </div>
+          </form>
+          <ul id="group-rules" class="management-list small"></ul>
         </div>
-        <ul id="group-rules" class="management-list small"></ul>
       </details>
     </div>
 
@@ -433,15 +513,18 @@
     </div>
   </dialog>
 
-  <dialog id="management-confirm" aria-labelledby="management-confirm-title">
-    <div class="dialog-body">
-      <h2 id="management-confirm-title">确认操作</h2>
-      <p id="management-confirm-message" class="dialog-desc"></p>
-      <div class="dialog-actions">
-        <button id="management-cancel" class="btn btn--text btn--pill" type="button" autofocus>取消</button>
-        <button id="management-approve" class="btn btn--flat btn--pill" type="button">确认</button>
+  <dialog id="management-confirm" closedby="closerequest" aria-labelledby="management-confirm-title" aria-describedby="management-confirm-message">
+    <form class="dialog-body" method="dialog">
+      <div class="dialog-header">
+        <h1 id="management-confirm-title">确认操作</h1>
       </div>
-    </div>
+      <p id="management-confirm-message" class="dialog-desc"></p>
+      <dl id="management-confirm-meta" class="dialog-target" hidden></dl>
+      <div class="dialog-actions">
+        <button id="management-cancel" class="btn btn--text btn--pill" value="cancel" type="submit" autofocus>取消</button>
+        <button id="management-approve" class="btn btn--flat btn--pill" value="confirm" type="submit">确认</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- AstrBot v-snackbar 风格轻提示区域 -->

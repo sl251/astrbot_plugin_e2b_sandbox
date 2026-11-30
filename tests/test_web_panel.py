@@ -194,7 +194,7 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
 
         orphan_ref = findings["orphan"]["finding_ref"]
         orphan.metadata["installation"] = "another-deployment"
-        self.assertEqual(self.code(await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=True)), "stale_target")
+        self.assertEqual(self.code(await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=True)), "cloud_stale_target")
         orphan.metadata["installation"] = installation
         self.assertEqual((await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=False)).status_code, 422)
         self.assertEqual(FakeSDK.kill_count, 0)
@@ -314,6 +314,114 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
         encoded = json.dumps(response.content)
         for secret in (code, event.user, key, box.sandbox_id, *self.plugin._key_pool._keys.values()):
             self.assertNotIn(secret, encoded)
+        self.assertTrue(response.content["data"]["versions"]["python"])
+        self.assertTrue(response.content["data"]["runtime"]["sdk_capabilities"]["list_query"])
+
+    async def test_busy_rejection_does_not_consume_quota_cooldown_or_record_failure(self):
+        self.plugin.config.update(
+            user_daily_calls=1,
+            user_cooldown_seconds=60,
+            max_running_sandboxes=1,
+            max_queue_size=0,
+        )
+        self.plugin._capacity.occupied.add("busy-occupant")
+        event = Event("busy-user")
+        before = self.plugin._usage.overview()["day"]
+        busy_reply = await self.plugin.run_python_code(event, "print(1)")
+        self.assertIn("Busy:", busy_reply)
+        after_busy = self.plugin._usage.overview()["day"]
+        self.assertEqual(after_busy["count"], before["count"])
+        self.assertEqual(after_busy["failure"], before["failure"])
+
+        # 释放槽位后立即重试必须正常执行，证明之前的排队繁忙未误扣调用次数与冷却
+        self.plugin._capacity.occupied.discard("busy-occupant")
+        ok_reply = await self.plugin.run_python_code(event, "print(2)")
+        self.assertIn("STDOUT:", ok_reply)
+        self.assertEqual(self.plugin._usage.overview()["day"]["success"], 1)
+        self.assertEqual(self.plugin._usage.overview()["day"]["failure"], 0)
+
+    async def test_non_ascii_platform_group_rules_known_platforms_and_legacy_scope(self):
+        self.context.get_config = lambda: {
+            "platform": [
+                {"id": "小鱼QQ", "type": "aiocqhttp", "enable": True},
+                {"id": "disabled_plat", "type": "telegram", "enable": False},
+            ]
+        }
+        group = "小鱼QQ:GroupMessage:8848"
+        ev = Event("u1")
+        ev.unified_msg_origin = group
+        await self.plugin.remember_session_files(ev)
+        snap = self.panel.snapshot()
+        self.assertIn(group, snap["known_groups"])
+        self.assertIn({"id": "小鱼QQ", "type": "aiocqhttp"}, snap["known_platforms"])
+        self.assertNotIn("disabled_plat", [p["id"] for p in snap["known_platforms"]])
+
+        session, _ = await self.existing(group, status="paused")
+        self.assertFalse(self.panel.snapshot()["sessions"][0]["legacy_scope"])
+        res = await self.manage("set_group", group=group, scope="group_member", admission="all")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(self.panel.snapshot()["sessions"][0]["legacy_scope"])
+
+        # 重载后已记录的已知群聊仍可恢复
+        other = main.Main(self.context, dict(self.plugin.config))
+        try:
+            self.assertIn(group, other._web_panel.snapshot()["known_groups"])
+        finally:
+            await other.terminate()
+
+    async def test_cloud_check_unconfirmed_missing_cleanup_and_incomplete_reason(self):
+        old_created = time.time() - 300
+        self.plugin.sandbox_sessions["ghost-session"] = {
+            "sandbox_id": "",
+            "request_id": "b" * 32,
+            "key_id": self.plugin._key_pool._order[0],
+            "status": "unknown",
+            "created_at": old_created,
+            "last_active": old_created,
+        }
+        self.plugin._capacity.occupied.add("ghost-session")
+        check = await self.manage("cloud_check")
+        self.assertEqual(check.status_code, 200)
+        findings = {row["kind"]: row for row in check.content["data"]["findings"]}
+        self.assertIn("unconfirmed_missing", findings)
+        ref = findings["unconfirmed_missing"]["finding_ref"]
+        self.assertTrue(ref)
+        repaired = await self.manage("cloud_repair", finding_ref=ref, confirm=True)
+        self.assertEqual(repaired.status_code, 200)
+        self.assertNotIn("ghost-session", self.plugin.sandbox_sessions)
+        self.assertNotIn("ghost-session", self.plugin._capacity.occupied)
+
+        # 缺失 Key 的 set_key 必须返回独立 key_missing 码，避免文案误称“目标会话”
+        missing_key = await self.manage("set_key", key_ref="0" * 64, retired=True)
+        self.assertEqual(missing_key.status_code, 404)
+        self.assertEqual(self.code(missing_key), "key_missing")
+
+        # 列表失败时返回脱敏失败类别
+        async def fail_inventory(key_id, tags):
+            raise asyncio.TimeoutError()
+
+        with patch.object(self.plugin, "_cloud_inventory", fail_inventory):
+            failed = await self.manage("cloud_check")
+        self.assertEqual(failed.status_code, 200)
+        details = failed.content["data"]["incomplete_details"]
+        self.assertTrue(details)
+        self.assertTrue(all(item["reason"] == "timeout" for item in details))
+
+    async def test_readonly_cloud_check_is_cancelled_quickly_on_close(self):
+        started = asyncio.Event()
+
+        async def slow_scan():
+            started.set()
+            await asyncio.sleep(30)
+            return [], [], {}
+
+        with patch.object(self.panel._cloud, "scan", slow_scan):
+            req = asyncio.create_task(self.manage("cloud_check"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            t0 = time.monotonic()
+            await self.panel.close()
+            self.assertLess(time.monotonic() - t0, 2.0)
+            await asyncio.gather(req, return_exceptions=True)
 
     async def test_registered_route_shape_and_authentication(self):
         with patch.object(panel_module, "import_module", side_effect=lambda name: self.web if name == "astrbot.api.web" else ContractJWT):
@@ -1035,10 +1143,30 @@ const emit = (data) => {
     assert.equal(error.code, 'session_busy');
   }
 
+  const cloudStale = client.act({action: 'cloud_repair'});
+  emit({
+    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[2].value.requestId,
+    ok: false, error: '核对结果已失效，请重新核对。',
+  });
+  try { await cloudStale; assert.fail('must reject'); } catch (error) {
+    assert.equal(error.code, 'cloud_stale_target');
+    assert.ok(error.message.includes('重新核对'));
+  }
+
+  const keyMissing = client.act({action: 'set_key'});
+  emit({
+    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[3].value.requestId,
+    ok: false, error: '该 Key 已不存在，请刷新面板。',
+  });
+  try { await keyMissing; assert.fail('must reject'); } catch (error) {
+    assert.equal(error.code, 'key_missing');
+    assert.ok(error.message.includes('Key 已不存在'));
+  }
+
   // 非白名单未知错误（即使包含白名单前缀）也必须严格折叠脱敏
   const unknown = client.act({action: 'kill'});
   emit({
-    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[2].value.requestId,
+    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[4].value.requestId,
     ok: false, error: '请先登录 AstrBot WebUI。 Traceback /secret/key',
   });
   try { await unknown; assert.fail('must reject'); } catch (error) {
@@ -1355,6 +1483,219 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("redesign regression assertions passed", result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node unavailable; management UI check skipped")
+    def test_management_ui_usage_history_groups_cloud_check_dialog_and_diagnostics(self):
+        script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+class FakeEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.attributes = {};
+    this.listeners = new Map();
+    this.className = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = true;
+    this.value = '';
+    this.open = false;
+    this.returnValue = '';
+    this.isConnected = true;
+    this.style = {};
+    this._text = '';
+  }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k]; }
+  removeAttribute(k) { delete this.attributes[k]; }
+  appendChild(child) {
+    if (child && child._isFragment) this.children.push(...child.children);
+    else this.children.push(child);
+    return child;
+  }
+  replaceChildren(...nodes) { this.children = []; for (const n of nodes) this.appendChild(n); }
+  addEventListener(name, fn, opts) {
+    if (!this.listeners.has(name)) this.listeners.set(name, []);
+    this.listeners.get(name).push({fn, once: Boolean(opts && opts.once)});
+  }
+  dispatch(name, ev = {}) {
+    const list = (this.listeners.get(name) || []).slice();
+    const event = {preventDefault: () => {}, ...ev};
+    for (const item of list) {
+      if (item.once) {
+        const arr = this.listeners.get(name);
+        const idx = arr.indexOf(item);
+        if (idx >= 0) arr.splice(idx, 1);
+      }
+      item.fn(event);
+    }
+  }
+  focus() {}
+  click() {}
+  remove() {}
+  showModal() { this.open = true; }
+  close(val) {
+    if (val !== undefined) this.returnValue = String(val);
+    this.open = false;
+    this.dispatch('close');
+  }
+}
+
+const ids = [
+  'refresh-button', 'refresh-label', 'auto-refresh', 'poll-state', 'notice-bar', 'notice',
+  'session-list', 'session-search', 'status-filter', 'session-sort', 'page-size',
+  'previous-page', 'next-page', 'page-label', 'page-summary', 'key-list',
+  'confirm-dialog', 'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
+  'sessions-section', 'count-total', 'count-running', 'count-paused', 'count-unknown',
+  'pill-count-all', 'pill-count-running', 'pill-count-paused', 'pill-count-busy',
+  'capacity-used', 'capacity-limit', 'capacity-free', 'capacity-queue', 'capacity-timeout',
+  'capacity-progress', 'capacity-pending', 'last-updated', 'session-summary', 'key-count',
+  'kpi-keys-available', 'kpi-keys-total', 'kpi-keys-status', 'tab-keys-dot',
+  'toast', 'toast-text', 'toast-close',
+  'usage-panel', 'usage-preview', 'usage-window', 'usage-summary', 'usage-cost',
+  'history-panel', 'history-form', 'history-session', 'history-key', 'history-result',
+  'history-search', 'history-reset', 'history-rows', 'history-prev', 'history-next', 'history-page',
+  'cloud-check', 'cloud-check-label', 'cloud-drawer', 'cloud-summary', 'cloud-dismiss', 'cloud-findings',
+  'group-policy', 'group-rules-preview', 'group-form', 'group-known', 'group-platform',
+  'group-platform-list', 'group-name', 'group-scope', 'group-admission', 'group-admission-field',
+  'group-save', 'group-rules', 'export-diagnostics', 'export-diagnostics-label',
+  'management-confirm', 'management-confirm-title', 'management-confirm-message',
+  'management-confirm-meta', 'management-cancel', 'management-approve',
+];
+const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
+els.get('status-filter').value = 'all';
+els.get('usage-window').value = 'day';
+els.get('group-scope').value = 'session';
+els.get('group-admission').value = 'all';
+els.get('cloud-drawer').hidden = true;
+els.get('history-reset').hidden = true;
+const docEl = new FakeEl('html');
+const bodyEl = new FakeEl('body');
+const fakeDoc = {
+  hidden: false, documentElement: docEl, body: bodyEl, activeElement: null,
+  getElementById: (id) => els.get(id) || null,
+  createElement: (tag) => new FakeEl(tag),
+  createDocumentFragment: () => ({_isFragment: true, children: [], appendChild(c) { this.children.push(c); }}),
+  addEventListener: () => {},
+  querySelector: () => null,
+};
+
+let copiedText = '';
+let cloudResolve = null;
+const actions = [];
+class PanelClientError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const snapshotPayload = {
+  source: 'local_tracking_only',
+  generated_at: 1700000000,
+  counts: {total: 1, running: 0, paused: 1, unknown: 0, busy: 0},
+  capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12},
+  keys: [{label: 'Key #1', alias: '主力号', key_ref: '1'.repeat(64), bound_sessions: 1, pending_creations: 0, cooldown_seconds: 0, retired: true, can_remove: false, available: false}],
+  sessions: [{session_ref: 'a'.repeat(64), session_label: 'default:GroupMessage:123', sandbox_id: 'sbx-1', version: 'b'.repeat(64), status: 'paused', key_label: 'Key #1', key_alias: '主力号', owner_known: true, legacy_scope: true, can_pause: false, can_kill: true}],
+  usage: {day: {count: 3, success: 2, failure: 1, timeout: 0, average_seconds: 1.5, success_rate: 2/3, reuse_rate: 0.5}, week: {count: 5, success: 4, failure: 1, timeout: 0, average_seconds: 1.2, success_rate: 0.8, reuse_rate: 0.6}, runtime_seconds: 90, estimated_total_usd: 0.00275, estimated_month_usd: 0.00275},
+  group_rules: [{group: '小鱼QQ:GroupMessage:8848', scope: 'group_member', admission: 'all'}],
+  known_groups: ['default:GroupMessage:123'],
+  known_platforms: [{id: 'default', type: 'aiocqhttp'}],
+};
+
+const fakeWin = {
+  document: fakeDoc, HTMLElement: FakeEl, parent: {},
+  navigator: {clipboard: {writeText: async (txt) => { copiedText = txt; }}},
+  AstrBotPluginView: {ready: async () => ({pluginName: 'astrbot_plugin_e2b_sandbox', isDark: false})},
+  E2BPanelBridge: {
+    PanelClientError,
+    createClient: () => ({
+      getSnapshot: async () => snapshotPayload,
+      act: (body) => {
+        actions.push(body);
+        if (body.action === 'cloud_check') {
+          return new Promise((resolve) => { cloudResolve = resolve; });
+        }
+        if (body.action === 'history') {
+          return Promise.resolve({
+            rows: [{started: 1700000000, session: 'a'.repeat(24), key_ref: '1'.repeat(64), result: 'success', seconds: 1.2, reused: 1}],
+            more: false,
+            keys: ['1'.repeat(64)],
+          });
+        }
+        if (body.action === 'diagnostics') {
+          return Promise.resolve({versions: {plugin: '1.6.0', python: '3.12.13'}});
+        }
+        if (body.action === 'cloud_repair') {
+          return Promise.reject(new PanelClientError('cloud_stale_target', '核对结果已失效，请重新核对。'));
+        }
+        return Promise.resolve({saved: true});
+      },
+      destroy: () => {},
+    }),
+  },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 2, clearInterval: () => {},
+  addEventListener: () => {},
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+  window: fakeWin, document: fakeDoc, HTMLElement: FakeEl, AbortController,
+  Date, Math, Number, String, Array, Object, Promise, Error, Set, Map,
+});
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  // 1. 统计预览与退役 Key 状态、旧作用域徽章
+  assert.ok(els.get('usage-preview').textContent.includes('3 次'));
+  assert.equal(els.get('kpi-keys-status').textContent, '全部停止分配');
+  assert.equal(els.get('tab-keys-dot').hidden, false);
+  const statusBadges = els.get('session-list').children[0].children[1].children[0].children.map((c) => c.textContent);
+  assert.ok(statusBadges.includes('旧作用域'));
+
+  // 2. 启动慢速 cloud_check 期间，执行历史与诊断导出仍可并发完成（不被单锁吞掉）
+  els.get('cloud-check').dispatch('click');
+  assert.equal(els.get('cloud-check').disabled, true);
+  els.get('history-panel').open = true;
+  els.get('history-panel').dispatch('toggle');
+  els.get('export-diagnostics').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(els.get('history-rows').children.length, 1);
+  assert.ok(copiedText.includes('"python": "3.12.13"'));
+
+  // 3. cloud_check 返回异常项并打开确认弹窗；收到 cloud_stale_target 后自动清空过期修复按钮
+  cloudResolve({
+    findings: [{kind: 'orphan', session: '', key_label: 'Key #1', key_alias: '主力号', sandbox_id: 'sbx-orphan', cloud_state: 'paused', finding_ref: 'f'.repeat(64)}],
+    incomplete_keys: [],
+    incomplete_details: [],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(els.get('cloud-drawer').hidden, false);
+  const repairBtn = els.get('cloud-findings').children[0].children[1].children[0];
+  repairBtn.dispatch('click');
+  assert.equal(els.get('management-confirm').open, true);
+  assert.ok(els.get('management-approve').className.includes('btn--flat-danger'));
+  els.get('management-confirm').close('confirm');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(els.get('management-confirm').returnValue, '');
+  assert.equal(els.get('toast-text').textContent, '核对结果已失效，请重新核对。');
+  // 失效后该项不再渲染修复按钮
+  assert.equal(els.get('cloud-findings').children[0].children.length, 1);
+
+  // 4. 群聊例外：自动预填唯一平台 ID，且支持非 ASCII 平台规则渲染
+  els.get('group-policy').open = true;
+  els.get('group-policy').dispatch('toggle');
+  assert.equal(els.get('group-platform').value, 'default');
+  assert.ok(els.get('group-rules').children[0].children[0].children[1].textContent.includes('小鱼QQ'));
+  console.log('management UI assertions passed');
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+        node = shutil.which("node")
+        assert node is not None
+        result = subprocess.run([node, "-e", script, str(DASHBOARD / "panel.js")],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("management UI assertions passed", result.stdout)
 
 
 if __name__ == "__main__":

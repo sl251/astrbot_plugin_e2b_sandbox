@@ -119,12 +119,12 @@ class ExecutorMixin:
                 current_hash = hashlib.md5(hash_source.encode("utf-8")).hexdigest()
                 if self._is_duplicate_execution(session_id, current_hash):
                     return "SYSTEM WARNING: Duplicate code execution intercepted."
-                denied = self._usage.admit(*self._usage_subjects(event))
+                denied = self._usage.check_admit(*self._usage_subjects(event))
                 if denied:
                     return denied
                 history_started = time.time()
                 elapsed_from = time.monotonic()
-                previous = self.sandbox_sessions.get(session_id, {})
+                previous = dict(self.sandbox_sessions.get(session_id, {}))
                 key_id = previous.get("key_id", "")
                 sandbox, sandbox_meta, sandbox_notice = await self._get_or_create_session_sandbox(
                     event=event,
@@ -132,6 +132,7 @@ class ExecutorMixin:
                     timeout=sandbox_lifespan,
                     create_if_missing=True,
                     session_id=session_id,
+                    charge_call=True,
                 )
                 key_id = sandbox_meta.get("key_id", "")
                 reused = bool(previous and previous.get("sandbox_id") == sandbox_meta["sandbox_id"])
@@ -269,9 +270,13 @@ class ExecutorMixin:
                     + "\n".join(directives)
                 )
             except asyncio.CancelledError:
+                if sandbox is None:
+                    history_started = None
                 logger.warning("[E2B] Task cancelled; attempting to pause the sandbox.")
                 raise
             except (SandboxBusyError, UsageLimitReached):
+                # 队列繁忙或触发用量/冷却上限属于准入拒绝，不应计入代码执行失败率
+                history_started = None
                 raise
             except asyncio.TimeoutError:
                 outcome = "timeout"

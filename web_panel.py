@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import math
+import platform as py_platform
 import re
 import secrets
 import time
@@ -41,8 +42,11 @@ PUBLIC_HEADERS = {
 _HEX_TOKEN = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_STATES = frozenset(("running", "paused", "starting", "unknown"))
 _SAFE_SCOPES = frozenset(("session", "group_member"))
-_GROUP_ID = re.compile(r"[A-Za-z0-9_.-]{1,80}:GroupMessage:[^\s\x00-\x1f\x7f]{1,160}\Z")
+# 允许 AstrBot 自定义平台实例 ID（含中文等非空白、非冒号、非 # 字符），避免真实多平台配置被静默过滤
+_PLATFORM_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}\Z")
+_GROUP_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}:GroupMessage:[^\s\x00-\x1f\x7f#]{1,160}\Z")
 _HISTORY_SESSION = re.compile(r"[0-9a-f]{24}\Z")
+_READONLY_MANAGEMENT_ACTIONS = frozenset(("history", "diagnostics", "cloud_check"))
 _MANAGEMENT_FIELDS = {
     "history": {"session", "key_ref", "result", "page"},
     "set_key": {"key_ref", "retired"},
@@ -93,6 +97,7 @@ class WebPanel:
         self._closed = False
         self._plugin_version_cache = None
         self._tasks = {}
+        self._readonly_tasks = set()
         self._cloud = CloudCheck(plugin)
         self._cloud_lock = asyncio.Lock()
         self._findings = {}
@@ -143,18 +148,23 @@ class WebPanel:
         self.available = False
 
     async def close(self):
-        """停止接受新请求、移除当前实例路由，并等待已进入锁作用域的管理任务完成。"""
+        """停止接受新请求、取消只读查询并等待已进入锁作用域的写操作完成。"""
         self._closed = True
         self.unregister()
+        for task in tuple(self._readonly_tasks):
+            task.cancel()
         if self._tasks:
             await asyncio.gather(*tuple(self._tasks.values()), return_exceptions=True)
 
-    async def _run_action(self, key, operation):
+    async def _run_action(self, key, operation, *, readonly=False):
         task = asyncio.create_task(operation)
         self._tasks[key] = task
+        if readonly:
+            self._readonly_tasks.add(task)
 
         def finished(completed):
             self._tasks.pop(key, None)
+            self._readonly_tasks.discard(completed)
             if not completed.cancelled():
                 completed.exception()
 
@@ -368,6 +378,9 @@ class WebPanel:
                 "can_pause": allowed and state != "paused",
                 "can_kill": allowed,
                 "blocked_reason": blocked,
+                "legacy_scope": bool(
+                    getattr(plugin, "_is_legacy_group_session", lambda _sid: False)(session_id)
+                ),
             })
         sessions.sort(key=lambda entry: (-entry["last_active"], entry["session_ref"]))
         now = time.monotonic()
@@ -427,6 +440,7 @@ class WebPanel:
                 if (scope, admission) != ("inherit", "inherit") and self._valid_group(group)
             ],
             "known_groups": sorted(group for group in known_groups if self._valid_group(group)),
+            "known_platforms": self._known_platforms(known_groups),
         }
 
     async def _action_body(self, request):
@@ -517,6 +531,48 @@ class WebPanel:
         return (isinstance(value, str) and _GROUP_ID.fullmatch(value) is not None
                 and self._public_text(value, 256) == value)
 
+    def _known_platforms(self, known_groups):
+        """收集宿主已配置及历史出现过的平台实例 ID，辅助手动添加群聊例外。"""
+        platforms = {}
+
+        def add(pid, ptype=""):
+            if not isinstance(pid, str):
+                return
+            clean_id = self._public_text(pid.strip(), 80)
+            if not clean_id or _PLATFORM_ID.fullmatch(clean_id) is None or clean_id != pid.strip():
+                return
+            clean_type = self._public_text(str(ptype or "").strip(), 40)
+            if clean_id not in platforms or (clean_type and not platforms[clean_id]):
+                platforms[clean_id] = clean_type
+
+        context = getattr(self.plugin, "context", None)
+        get_config = getattr(context, "get_config", None)
+        if callable(get_config):
+            try:
+                host_cfg = get_config() or {}
+                for entry in host_cfg.get("platform", ()) or ():
+                    if isinstance(entry, dict) and entry.get("enable", True) is not False:
+                        add(entry.get("id"), entry.get("type", ""))
+            except Exception:
+                pass
+        platform_mgr = getattr(context, "platform_manager", None)
+        get_insts = getattr(platform_mgr, "get_insts", None)
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or ():
+                    meta = getattr(inst, "meta", None)
+                    meta_obj = meta() if callable(meta) else meta
+                    add(getattr(meta_obj, "id", None), getattr(meta_obj, "name", ""))
+            except Exception:
+                pass
+        for group in known_groups:
+            if isinstance(group, str) and ":GroupMessage:" in group:
+                add(group.split(":GroupMessage:", 1)[0])
+        for group in getattr(self.plugin, "_group_rules", ()):
+            if isinstance(group, str) and ":GroupMessage:" in group:
+                add(group.split(":GroupMessage:", 1)[0])
+        return [{"id": pid, "type": ptype} for pid, ptype in sorted(platforms.items())]
+
     def _diagnostics(self):
         plugin = self.plugin
         snapshot = self.snapshot()
@@ -531,9 +587,11 @@ class WebPanel:
             host_version = getattr(import_module("astrbot"), "__version__", "")
         except ImportError:
             host_version = ""
+        sdk = plugin._sandbox_sdk
         return {
             "generated_at": snapshot["generated_at"],
             "versions": {"plugin": self._plugin_version(), "astrbot": self._public_text(host_version, 40) or installed("astrbot"),
+                         "python": py_platform.python_version(),
                          "e2b": installed("e2b"), "e2b_code_interpreter": installed("e2b-code-interpreter")},
             "configuration": {
                 "whitelist_enabled": plugin.config.get("enable_user_whitelist", True) is not False,
@@ -541,8 +599,8 @@ class WebPanel:
                 "default_scope": plugin._default_scope(),
                 "history_retention_days": plugin._usage.history_retention_days,
                 "group_rule_count": len(snapshot["group_rules"]),
-                "proxy_configured": bool(plugin.config.get("proxy")),
-                "custom_template_configured": bool(plugin.config.get("default_template")),
+                "proxy_configured": bool(str(plugin.config.get("proxy") or "").strip()),
+                "custom_template_configured": bool(str(plugin.config.get("default_template") or "").strip()),
                 "limits": {name: nonnegative(plugin.config.get(name)) for name, _, _, _ in LIMITS},
                 "estimated_hourly_usd": plugin._usage.rate,
             },
@@ -550,29 +608,54 @@ class WebPanel:
                         "capacity": snapshot["capacity"], "instances": snapshot["counts"],
                         "keys_configured": len(snapshot["keys"]),
                         "keys_retired": sum(key["retired"] for key in snapshot["keys"]),
-                        "keys_cooling_down": sum(key["cooldown_seconds"] > 0 for key in snapshot["keys"])},
+                        "keys_cooling_down": sum(key["cooldown_seconds"] > 0 for key in snapshot["keys"]),
+                        "sdk_capabilities": {
+                            "async_sandbox": sdk is not None,
+                            "list_query": bool(
+                                sdk is not None and hasattr(sdk, "list")
+                                and plugin._sandbox_query is not None
+                                and plugin._sandbox_state is not None
+                            ),
+                            "pause": bool(sdk is not None and (hasattr(sdk, "pause") or hasattr(sdk, "beta_pause"))),
+                        }},
             "recent_execution": snapshot["usage"],
         }
 
     async def _run_cloud_check(self):
         self._findings.clear()
         try:
-            findings, incomplete = await asyncio.wait_for(self._cloud.scan(), timeout=24)
+            findings, incomplete, incomplete_reasons = await asyncio.wait_for(self._cloud.scan(), timeout=24)
         except asyncio.TimeoutError:
             raise PanelError("cloud_timeout", "云端核对超时，请稍后重试。", 504) from None
         rows = []
-        labels = {key: f"Key #{index + 1}" for index, key in enumerate(self.plugin._key_pool._order)}
+        pool = self.plugin._key_pool
+        labels = {key: f"Key #{index + 1}" for index, key in enumerate(pool._order)}
+        alias_getter = getattr(pool, "alias", None)
+        aliases = {
+            key: self._public_text(alias_getter(key), 40) if callable(alias_getter) else ""
+            for key in pool._order
+        }
         for finding in findings:
             kind, session, key, sandbox_id, state, target = finding
             public_id = self._public_text(sandbox_id, 256)
             ref = ""
-            if target and sandbox_id and public_id == sandbox_id and not self._busy(session):
+            repairable_target = kind == "unconfirmed_missing" or (sandbox_id and public_id == sandbox_id)
+            if target and repairable_target and not self._busy(session):
                 ref = secrets.token_hex(32)
                 self._findings[ref] = finding
             rows.append({"kind": kind, "session": self._public_text(session), "key_label": labels.get(key, ""),
-                         "sandbox_id": public_id, "cloud_state": state, "finding_ref": ref})
+                         "key_alias": aliases.get(key, ""), "sandbox_id": public_id, "cloud_state": state,
+                         "finding_ref": ref})
         self._findings_until = time.monotonic() + 300
-        return {"findings": rows, "incomplete_keys": [labels[key] for key in incomplete]}
+        return {
+            "findings": rows,
+            "incomplete_keys": [labels[key] for key in incomplete],
+            "incomplete_details": [
+                {"key_label": labels[key], "key_alias": aliases.get(key, ""),
+                 "reason": incomplete_reasons.get(key, "network")}
+                for key in incomplete
+            ],
+        }
 
     async def _management(self, data):
         self._ensure_running()
@@ -600,7 +683,7 @@ class WebPanel:
             pool = plugin._key_pool
             key = next((key for key in pool._order if self._key_ref(key) == ref), None)
             if key is None:
-                raise PanelError("target_missing", "该 Key 已不存在，请刷新面板。", 404)
+                raise PanelError("key_missing", "该 Key 已不存在，请刷新面板。", 404)
             usage.set_retired(key, retired)
             if retired:
                 pool.retired.add(key)
@@ -626,11 +709,11 @@ class WebPanel:
                 raise invalid
             finding = self._findings.get(ref) if time.monotonic() < self._findings_until else None
             if finding is None:
-                raise PanelError("stale_target", "核对结果已失效，请重新核对。")
+                raise PanelError("cloud_stale_target", "核对结果已失效，请重新核对。")
             try:
                 await self._cloud.repair(finding)
             except CloudTargetChanged:
-                raise PanelError("stale_target", "核对结果已失效，请重新核对。") from None
+                raise PanelError("cloud_stale_target", "核对结果已失效，请重新核对。") from None
             self._findings.pop(ref, None)
             return {"repaired": True}
 
@@ -642,7 +725,8 @@ class WebPanel:
             data = await self._action_body(request)
             self._ensure_running()
             if data["action"] in _MANAGEMENT_FIELDS:
-                data = await self._run_action(object(), self._management(data))
+                is_readonly = data["action"] in _READONLY_MANAGEMENT_ACTIONS
+                data = await self._run_action(object(), self._management(data), readonly=is_readonly)
                 return self._reply(data)
             session_id = self._target(data)
             if self._busy(session_id):

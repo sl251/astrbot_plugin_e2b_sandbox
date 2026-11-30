@@ -50,6 +50,9 @@ class UsageStore:
                     id TEXT PRIMARY KEY, scope TEXT NOT NULL, admission TEXT NOT NULL,
                     epoch INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS known_groups (
+                    id TEXT PRIMARY KEY, seen REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS history (
                     id INTEGER PRIMARY KEY, started REAL NOT NULL, session TEXT NOT NULL,
                     key TEXT NOT NULL, result TEXT NOT NULL, duration REAL NOT NULL,
@@ -133,6 +136,25 @@ class UsageStore:
             self.db.execute("INSERT OR REPLACE INTO groups VALUES (?, ?, ?, ?)",
                             (group, scope, admission, epoch))
         return epoch
+
+    def load_known_groups(self, limit=200):
+        rows = self.db.execute(
+            "SELECT id FROM known_groups ORDER BY seen DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [row[0] for row in rows]
+
+    def remember_group(self, group, now=None, limit=200):
+        if not group:
+            return
+        now = time.time() if now is None else now
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO known_groups VALUES (?, ?)", (group, now))
+            self.db.execute(
+                "DELETE FROM known_groups WHERE id NOT IN "
+                "(SELECT id FROM known_groups ORDER BY seen DESC LIMIT ?)",
+                (limit,),
+            )
 
     @property
     def rate(self):
@@ -232,11 +254,33 @@ class UsageStore:
                 return message
         return ""
 
+    def check_admit(self, user, group, now=None):
+        """只读预检全部用量与冷却上限，不扣减调用次数、不写入冷却时间。"""
+        now = time.time() if now is None else now
+        day = int(now // DAY)
+        subjects = self._subjects(user, group)
+        with self.db:
+            self._checkpoint(now)
+            return self._check_limits(now, day, dict(subjects))
+
+    def commit_admit(self, user, group, now=None):
+        """在确认通过前置校验与持久化后正式扣减调用次数并记录冷却时间。"""
+        now = time.time() if now is None else now
+        day = int(now // DAY)
+        subjects = self._subjects(user, group)
+        with self.db:
+            self.db.executemany("""
+                INSERT INTO daily (day, kind, id, calls) VALUES (?, ?, ?, 1)
+                ON CONFLICT (day, kind, id) DO UPDATE SET calls = calls + 1
+            """, [(day, kind, identity) for kind, identity in subjects])
+            self.db.executemany("INSERT OR REPLACE INTO last_call VALUES (?, ?, ?)",
+                                [(kind, identity, now) for kind, identity in subjects if kind != "global"])
+
     def admit(self, user, group, now=None):
         now = time.time() if now is None else now
         day = int(now // DAY)
         subjects = self._subjects(user, group)
-        # Synchronous transaction: different async sessions cannot pass the same remaining call/cooldown slot.
+        # 同步事务检查并入账：不同异步会话无法同时穿过同一剩余调用/冷却配额。
         with self.db:
             self._checkpoint(now)
             denied = self._check_limits(now, day, dict(subjects))

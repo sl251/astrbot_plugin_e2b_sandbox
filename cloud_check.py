@@ -1,12 +1,17 @@
-"""Manual, read-only cloud comparison with separately confirmed repairs."""
+"""手动只读云端核对与需二次确认的目标级修复。"""
 
 import asyncio
 import re
+import time
 from collections import Counter
+
+from astrbot.api import logger
 
 from .constants import PLUGIN_NAME, SANDBOX_API_TIMEOUT
 
 _REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
+# 未确认创建记录在云端无匹配时，需等待超过该宽限期才允许管理员确认清理，避免误删仍在创建途中的实例
+UNCONFIRMED_GRACE_SECONDS = 120
 
 
 class CloudTargetChanged(Exception):
@@ -20,6 +25,19 @@ class CloudCheck:
     @property
     def installation(self):
         return self.plugin._usage.installation_id
+
+    def _classify_error(self, exc):
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            return "timeout"
+        status = self.plugin._api_error_status(exc)
+        name = type(exc).__name__
+        if status in (401, 403) or name == "AuthenticationException":
+            return "auth"
+        if status == 429 or name == "RateLimitException":
+            return "rate_limit"
+        if status == 402:
+            return "quota"
+        return "network"
 
     def _owned(self, info):
         tags = getattr(info, "metadata", None) or {}
@@ -64,20 +82,34 @@ class CloudCheck:
         semaphore = asyncio.Semaphore(8)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 22
+        now = time.time()
+        has_list = bool(
+            plugin._sandbox_sdk is not None
+            and hasattr(plugin._sandbox_sdk, "list")
+            and plugin._sandbox_query is not None
+            and plugin._sandbox_state is not None
+        )
+        if not has_list and pool._order:
+            logger.warning("[E2B] Cloud check inventory skipped: E2B SDK list/query API is unavailable.")
 
         async def inventory(key):
+            if not has_list:
+                return key, {}, False, "sdk_unavailable"
             async with semaphore:
                 remaining = min(8, deadline - loop.time())
                 if remaining <= 0:
-                    return key, {}, False
+                    return key, {}, False, "timeout"
                 try:
                     found, complete = await asyncio.wait_for(plugin._cloud_inventory(key, {}), timeout=remaining)
-                    return key, {box.sandbox_id: box for box in found}, complete
-                except Exception:
-                    return key, {}, False
+                    return key, {box.sandbox_id: box for box in found}, complete, ("" if complete else "truncated")
+                except Exception as exc:
+                    reason = self._classify_error(exc)
+                    logger.warning(f"[E2B] Cloud check inventory failed: {type(exc).__name__} ({reason})")
+                    return key, {}, False, reason
 
         inventories = await asyncio.gather(*(inventory(key) for key in pool._order))
-        per_key = {key: (boxes, complete) for key, boxes, complete in inventories}
+        per_key = {key: (boxes, complete) for key, boxes, complete, _ in inventories}
+        incomplete_reasons = {key: reason for key, _, complete, reason in inventories if not complete}
 
         async def inspect_local(session, meta):
             key, sandbox_id = meta.get("key_id"), meta.get("sandbox_id")
@@ -92,6 +124,11 @@ class CloudCheck:
                         and self._state(matching[0]) in ("paused", "running")):
                     box = matching[0]
                     return ("unconfirmed", session, key, box.sandbox_id, self._state(box), meta)
+                created_at = meta.get("created_at", 0)
+                if (complete and not matching and meta.get("request_id")
+                        and isinstance(created_at, (int, float)) and created_at > 0
+                        and now - created_at >= UNCONFIRMED_GRACE_SECONDS):
+                    return ("unconfirmed_missing", session, key, "", "", meta)
                 return ("unverified", session, key, "", "", None)
             info = boxes.get(sandbox_id)
             if info is None:
@@ -101,7 +138,8 @@ class CloudCheck:
                         return ("unverified", session, key, sandbox_id, "", None)
                     try:
                         info = await asyncio.wait_for(self._info(key, sandbox_id), timeout=remaining)
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning(f"[E2B] Cloud check get_info failed: {type(exc).__name__}")
                         return ("unverified", session, key, sandbox_id, "", None)
             if info is None:
                 return ("expired", session, key, sandbox_id, "", meta)
@@ -116,7 +154,7 @@ class CloudCheck:
 
         findings = await asyncio.gather(*(inspect_local(session, meta) for session, meta in records.items()))
         seen = set()
-        for key, boxes, _ in inventories:
+        for key, boxes, _, _ in inventories:
             for sandbox_id, info in boxes.items():
                 if sandbox_id in bound_ids or sandbox_id in seen or not self._owned(info) or self._state(info) == "unknown":
                     continue
@@ -125,7 +163,11 @@ class CloudCheck:
                     continue
                 seen.add(sandbox_id)
                 findings.append(("orphan", "", key, sandbox_id, self._state(info), request))
-        return [row for row in findings if row is not None], [key for key, _, complete in inventories if not complete]
+        return (
+            [row for row in findings if row is not None],
+            [key for key, _, complete, _ in inventories if not complete],
+            incomplete_reasons,
+        )
 
     async def repair(self, finding):
         kind, session, key, sandbox_id, expected_state, target = finding
@@ -145,6 +187,20 @@ class CloudCheck:
         async with plugin._session_operation(session):
             if plugin.sandbox_sessions.get(session) != target:
                 raise CloudTargetChanged
+            if kind == "unconfirmed_missing":
+                request_id = target.get("request_id") if isinstance(target, dict) else ""
+                if not request_id or target.get("sandbox_id"):
+                    raise CloudTargetChanged
+                matches, complete = await asyncio.wait_for(
+                    plugin._cloud_inventory(key, {"request_id": request_id}),
+                    SANDBOX_API_TIMEOUT,
+                )
+                if not complete or matches or plugin.sandbox_sessions.get(session) != target:
+                    raise CloudTargetChanged
+                plugin._delete_sandbox_session(session, require_persist=True)
+                plugin._evict_session_memory_cache(session)
+                await plugin._capacity.release(session)
+                return
             info = await self._info(key, sandbox_id)
             meta = plugin.sandbox_sessions.get(session)
             if meta != target or self._is_bound(sandbox_id, meta.get("request_id"), except_session=session):

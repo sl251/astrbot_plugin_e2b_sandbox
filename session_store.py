@@ -282,14 +282,37 @@ class SessionStoreMixin:
         epoch = self._usage.set_group(group, scope, admission, epoch, changed_scope)
         self._group_rules[group] = (scope, admission, epoch)
 
+    def _effective_group_scope(self, group):
+        """计算群聊当前生效的隔离策略与作用域代次。"""
+        scope, _, epoch = getattr(self, "_group_rules", {}).get(group, ("inherit", "inherit", 0))
+        if scope == "inherit":
+            scope = self._default_scope()
+            epoch = max(epoch, getattr(self, "_default_scope_epoch", 0))
+        return scope, epoch
+
+    def _is_legacy_group_session(self, session_id: str) -> bool:
+        """判断已有群聊沙箱记录是否属于切换隔离或停用前的旧作用域。"""
+        if ":GroupMessage:" not in str(session_id or ""):
+            return False
+        has_user = "#user:" in session_id
+        without_user = session_id.split("#user:", 1)[0]
+        group, sep, scope_part = without_user.partition("#scope:")
+        try:
+            session_epoch = int(scope_part) if sep else 0
+        except ValueError:
+            session_epoch = -1
+        eff_scope, eff_epoch = self._effective_group_scope(group)
+        if eff_scope == "disabled":
+            return True
+        if session_epoch != eff_epoch:
+            return True
+        return (eff_scope == "group_member" and not has_user) or (eff_scope == "session" and has_user)
+
     def _get_session_id(self, event: AstrMessageEvent):
         base = self._base_origin(event)
         if not self._is_group_event(event, base):
             return base
-        scope, _, epoch = self._group_rule(event)
-        if scope == "inherit":
-            scope = self._default_scope()
-            epoch = max(epoch, getattr(self, "_default_scope_epoch", 0))
+        scope, epoch = self._effective_group_scope(self._group_identity(event))
         if epoch:
             base = f"{base}#scope:{epoch}"
         if scope == "group_member":

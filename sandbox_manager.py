@@ -311,7 +311,7 @@ class SandboxManagerMixin:
         # 未识别的云端状态继续保留运行名额。
         self._capacity.occupied.add(session_id)
         end_at = getattr(info, "end_at", None)
-        if state == "running" and isinstance(end_at, datetime):
+        if state == "running" and isinstance(end_at, datetime) and end_at.tzinfo is not None:
             try:
                 self._usage.observe_running(session_id, end_at.timestamp(), time.time())
             except Exception:
@@ -364,11 +364,13 @@ class SandboxManagerMixin:
         timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         create_if_missing: bool = True,
         session_id: str = "",
+        charge_call: bool = False,
     ):
         session_id = session_id or self._get_session_id(event)
         sandbox_meta = self.sandbox_sessions.get(session_id, {})
         requested_template = self._effective_template(template)
         existing_template = str(sandbox_meta.get("template") or "")
+        admitted = not charge_call
 
         if not self._key_pool.has_keys or self._sandbox_sdk is None:
             raise RuntimeError("E2B API Key or AsyncSandbox SDK is missing.")
@@ -391,11 +393,18 @@ class SandboxManagerMixin:
             await self._capacity.acquire(session_id)
             subjects = self._usage_subjects(event)
             try:
-                self._check_runtime_limit(subjects)
+                if not admitted:
+                    self._check_admit_limit(subjects)
+                else:
+                    self._check_runtime_limit(subjects)
                 self._update_sandbox_session(
                     session_id, sandbox_meta["sandbox_id"], template=existing_template,
                     status="starting", key_id=owner, require_persist=True,
                 )
+                if not admitted:
+                    # 本地写盘确认后、发起云端重连前正式记入调用次数与冷却，避免排队繁忙误扣配额
+                    self._usage.commit_admit(*subjects)
+                    admitted = True
             except Exception:
                 # 本地写盘失败时尚未向云端发送恢复请求，原本暂停的虚拟机可安全归还预留槽位
                 if sandbox_meta.get("status") == "paused":
@@ -450,14 +459,21 @@ class SandboxManagerMixin:
                 request_started = None
 
                 def mark_starting():
-                    nonlocal request_started
+                    nonlocal request_started, admitted
                     self._key_pool.ensure_available(key_id)
-                    self._check_runtime_limit(subjects)
+                    if not admitted:
+                        self._check_admit_limit(subjects)
+                    else:
+                        self._check_runtime_limit(subjects)
                     self._update_sandbox_session(
                         session_id, "", template=requested_template, status="starting",
                         request_id=request_id, key_id=key_id,
                         require_persist=True,
                     )
+                    if not admitted:
+                        # 即将发起云端创建时才正式扣减调用配额并记录冷却，切 Key 重试不重复计费
+                        self._usage.commit_admit(*subjects)
+                        admitted = True
                     request_started = time.time()
 
                 try:
@@ -516,6 +532,11 @@ class SandboxManagerMixin:
             # 若最终未保留任何沙箱记录（取消、明确拒绝或全部冷却），立即归还预留容量
             if session_id not in self.sandbox_sessions:
                 await self._capacity.release(session_id)
+
+    def _check_admit_limit(self, subjects):
+        denied = self._usage.check_admit(*subjects)
+        if denied:
+            raise UsageLimitReached(denied)
 
     def _check_runtime_limit(self, subjects):
         denied = self._usage.runtime_limit(*subjects)

@@ -26,6 +26,8 @@
     group_busy: '该群还有操作进行中，请稍后保存。',
     cloud_busy: '已有云端核对或处理正在进行，请稍后再试。',
     cloud_timeout: '云端核对超时，请稍后重试。',
+    cloud_stale_target: '核对结果已失效，请重新核对。',
+    key_missing: '该 Key 已不存在，请刷新面板。',
   });
 
   // 宿主 PluginViewFrame 对 4xx/5xx 响应会将后端公开文案折叠进 ok:false 的纯字符串 error。
@@ -40,8 +42,8 @@
     '该群还有操作进行中，请稍后保存。': 'group_busy',
     '已有云端核对或处理正在进行，请稍后再试。': 'cloud_busy',
     '云端核对超时，请稍后重试。': 'cloud_timeout',
-    '核对结果已失效，请重新核对。': 'stale_target',
-    '该 Key 已不存在，请刷新面板。': 'target_missing',
+    '核对结果已失效，请重新核对。': 'cloud_stale_target',
+    '该 Key 已不存在，请刷新面板。': 'key_missing',
     '请明确确认目标沙箱后再操作。': 'confirmation_required',
     '面板仅支持暂停或销毁已有沙箱。': 'unsupported_action',
     '目标版本无效，请刷新面板。': 'invalid_target',

@@ -42,6 +42,9 @@ _TEST_TMP_ROOT = (_PLUGIN_SOURCE_ROOT / ".test-tmp").resolve()
 _SENSITIVE_FILENAMES = frozenset({
     "cmd_config.json",
     "sandbox_sessions.json",
+    "management.sqlite3",
+    "management.sqlite3-wal",
+    "management.sqlite3-shm",
     ".env",
     "id_rsa",
     "id_ed25519",

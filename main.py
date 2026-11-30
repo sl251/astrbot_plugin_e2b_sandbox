@@ -76,30 +76,34 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         self._sandbox_state_path = self._plugin_data_dir / "sandbox_sessions.json"
         self._load_sandbox_sessions()
         self._usage = UsageStore(self._plugin_data_dir / "management.sqlite3", self.config)
-        self._usage.prune()
-        self._key_pool.retired = self._usage.retired_keys()
-        self._group_rules, self._default_scope_epoch = self._usage.load_groups(self._default_scope())
-        self._known_groups = {}
-        self._active_groups = defaultdict(int)
-        self._capacity = RuntimeCapacity(
-            occupied=(
-                session_id for session_id, meta in self.sandbox_sessions.items()
-                if meta.get("status") != "paused"
+        try:
+            self._usage.prune()
+            self._key_pool.retired = self._usage.retired_keys()
+            self._group_rules, self._default_scope_epoch = self._usage.load_groups(self._default_scope())
+            self._known_groups = dict.fromkeys(self._usage.load_known_groups())
+            self._active_groups = defaultdict(int)
+            self._capacity = RuntimeCapacity(
+                occupied=(
+                    session_id for session_id, meta in self.sandbox_sessions.items()
+                    if meta.get("status") != "paused"
+                )
             )
-        )
-        self._creation_lock = asyncio.Lock()
-        self._next_creation_time = 0.0
-        self._maintenance_task = None
-        self._cleanup_tasks = set()
-        self._inflight_tasks = set()
-        self._operation_completions = set()
-        self._session_cleanup_tasks = {}
-        self._last_expired_cleanup = None
-        self._last_usage_cleanup = time.monotonic()
-        self._stopping = False
-        self._register_llm_tools()
-        # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
-        self._web_panel = WebPanel(self)
+            self._creation_lock = asyncio.Lock()
+            self._next_creation_time = 0.0
+            self._maintenance_task = None
+            self._cleanup_tasks = set()
+            self._inflight_tasks = set()
+            self._operation_completions = set()
+            self._session_cleanup_tasks = {}
+            self._last_expired_cleanup = None
+            self._last_usage_cleanup = time.monotonic()
+            self._stopping = False
+            self._register_llm_tools()
+            # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
+            self._web_panel = WebPanel(self)
+        except BaseException:
+            self._usage.close()
+            raise
 
     async def initialize(self):
         await super().initialize()
@@ -155,9 +159,15 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
     async def remember_session_files(self, event: AstrMessageEvent):
         group = self._group_identity(event)
         if group:
+            is_new_group = group not in self._known_groups
             self._known_groups[group] = None
             if len(self._known_groups) > 500:
                 self._known_groups.pop(next(iter(self._known_groups)))
+            if is_new_group:
+                try:
+                    self._usage.remember_group(group)
+                except Exception:
+                    logger.warning("[E2B] Could not persist known group identity.")
         if not self._is_user_allowed(event):
             return
 
@@ -202,7 +212,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         self._mark_session_active(event)
 
         async with self._session_operation(session_id, event):
-            denied = self._usage.admit(*self._usage_subjects(event))
+            denied = self._usage.check_admit(*self._usage_subjects(event))
             if denied:
                 return denied
             _, sandbox_meta, notice = await self._get_or_create_session_sandbox(
@@ -211,6 +221,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 timeout=DEFAULT_SANDBOX_TIMEOUT,
                 create_if_missing=True,
                 session_id=session_id,
+                charge_call=True,
             )
             message = notice or "Sandbox is ready."
             return (
@@ -232,7 +243,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
 
         async with self._session_operation(session_id, event):
             if session_id in self.sandbox_sessions:
-                denied = self._usage.admit(*self._usage_subjects(event))
+                denied = self._usage.check_admit(*self._usage_subjects(event))
                 if denied:
                     return denied
             sandbox, sandbox_meta, notice = await self._get_or_create_session_sandbox(
@@ -240,6 +251,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 timeout=DEFAULT_SANDBOX_TIMEOUT,
                 create_if_missing=False,
                 session_id=session_id,
+                charge_call=True,
             )
             if sandbox is None:
                 return "No sandbox exists for this session. Call e2b_sandbox_create or e2b_sandbox_run_python_code first."

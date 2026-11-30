@@ -93,6 +93,7 @@
     pageSummary: $('page-summary'),
     keys: $('key-list'),
     dialog: $('confirm-dialog'),
+    managementDialog: $('management-confirm'),
     confirm: $('confirm-action'),
     cancel: $('cancel-action'),
     pauseAck: $('pause-ack'),
@@ -131,7 +132,12 @@
   let bridgeUnavailable = false;
   let disposed = false;
   let historyPage = 0;
-  let managementBusy = false;
+  let lastCloudResult = null;
+  const busyScopes = {history: false, diagnostics: false, write: false, cloud: false};
+
+  const isAnyDialogOpen = () => Boolean(
+    (dom.dialog && dom.dialog.open) || (dom.managementDialog && dom.managementDialog.open)
+  );
 
   const keyCountdowns = [];
   const keyCooldownPeaks = Object.create(null);
@@ -331,7 +337,7 @@
 
   function showToast(message, kind = '') {
     if (!dom.toast || !dom.toastText || disposed) return;
-    if (dom.dialog && dom.dialog.open) return;
+    if (isAnyDialogOpen()) return;
     window.clearTimeout(toastTimer);
     text(dom.toastText, message);
     dom.toast.className = kind ? `toast toast--${kind}` : 'toast';
@@ -532,7 +538,7 @@
     } else if (actionBusy) {
       label = '执行中';
       pillClass = 'sync-pill sync-pill--paused';
-    } else if (dom.dialog && dom.dialog.open) {
+    } else if (isAnyDialogOpen()) {
       label = '等待确认';
       pillClass = 'sync-pill sync-pill--paused';
     } else if (dom.auto && !dom.auto.checked) {
@@ -552,7 +558,7 @@
     stopPolling();
     updatePollLabel();
     if (!client || disposed || document.hidden || (dom.auto && !dom.auto.checked)
-        || actionBusy || (dom.dialog && dom.dialog.open) || failures >= FAILURE_LIMIT) {
+        || actionBusy || isAnyDialogOpen() || failures >= FAILURE_LIMIT) {
       return;
     }
     pollTimer = window.setTimeout(() => { void refresh(false); }, POLL_MS);
@@ -587,7 +593,7 @@
   }
 
   async function refresh(manual, announce = false) {
-    if (!client || disposed || document.hidden || actionBusy || (dom.dialog && dom.dialog.open)) return false;
+    if (!client || disposed || document.hidden || actionBusy || isAnyDialogOpen()) return false;
     if (manual) failures = 0;
     stopPolling();
     cancelRead();
@@ -731,29 +737,77 @@
     return button;
   }
 
-  function confirmManagement(message, callback) {
-    const dialog = $('management-confirm');
-    if (managementBusy || actionBusy || dialog.open) return;
+  function confirmManagement(config, callback) {
+    const options = typeof config === 'string' ? {message: config} : (config || {});
+    const dialog = dom.managementDialog || $('management-confirm');
+    if (disposed || actionBusy || busyScopes.write || busyScopes.cloud || isAnyDialogOpen()) return;
+    if (!dialog || typeof dialog.showModal !== 'function') {
+      showToast('当前浏览器不支持原生确认框，已禁用该操作。', 'error');
+      return;
+    }
+    hideToast();
+    stopPolling();
+    cancelRead();
     dialog.returnValue = '';
-    text($('management-confirm-message'), message);
+    text($('management-confirm-title'), options.title || '确认操作');
+    text($('management-confirm-message'), options.message || '');
+    const metaList = $('management-confirm-meta');
+    if (metaList) {
+      const items = Array.isArray(options.meta) ? options.meta.filter((entry) => entry && entry.value) : [];
+      metaList.hidden = items.length === 0;
+      metaList.replaceChildren(...items.map((entry) => {
+        const row = element('div');
+        row.appendChild(element('dt', '', entry.label));
+        row.appendChild(element('dd', entry.mono ? 'mono' : '', entry.value));
+        return row;
+      }));
+    }
+    const approveBtn = $('management-approve');
+    if (approveBtn) {
+      approveBtn.className = options.destructive ? 'btn btn--flat-danger btn--pill' : 'btn btn--flat btn--pill';
+      text(approveBtn, options.confirmLabel || '确认');
+    }
     dialog.addEventListener('close', () => {
-      if (dialog.returnValue === 'confirm' && !disposed) callback();
+      // 关闭后立即清空 returnValue，防止下次按 Esc 时残留上次按钮值
+      const decision = dialog.returnValue;
+      dialog.returnValue = '';
+      schedulePoll();
+      if (decision === 'confirm' && !disposed) callback();
     }, {once: true});
     dialog.showModal();
+    updatePollLabel();
   }
 
-  async function manage(body, apply, updateSnapshot = false) {
-    if (!client || disposed || managementBusy || actionBusy) return;
-    managementBusy = true;
+  async function manage(scope, body, apply, options = {}) {
+    const {updateSnapshot = false, button = null, labelNode = null, busyLabel = '', onError = null} = options;
+    if (!client || disposed || actionBusy) return false;
+    if (busyScopes[scope]) {
+      if (scope === 'write' || scope === 'cloud') {
+        showToast('已有操作正在进行，请稍候…');
+      }
+      return false;
+    }
+    busyScopes[scope] = true;
+    const prevDisabled = button ? button.disabled : false;
+    const prevLabel = labelNode ? labelNode.textContent : '';
+    if (button) button.disabled = true;
+    if (labelNode && busyLabel) text(labelNode, busyLabel);
     try {
       const value = await client.act(body);
-      if (disposed) return;
+      if (disposed) return false;
       apply(value);
       if (updateSnapshot) await refresh(true, false);
+      return true;
     } catch (error) {
-      if (!disposed) showToast(safeFailure(error), 'error');
+      if (!disposed) {
+        if (typeof onError === 'function') onError(error);
+        showToast(safeFailure(error), 'error');
+      }
+      return false;
     } finally {
-      managementBusy = false;
+      busyScopes[scope] = false;
+      if (button && !disposed) button.disabled = prevDisabled;
+      if (labelNode && busyLabel && !disposed) text(labelNode, prevLabel);
     }
   }
 
@@ -761,155 +815,408 @@
     const windowSelect = $('usage-window');
     if (!windowSelect || !snapshot.usage) return;
     const usage = snapshot.usage;
-    const metrics = usage[windowSelect.value === 'week' ? 'week' : 'day'];
-    const rate = (value) => isFiniteNum(value) ? `${Math.round(value * 100)}%` : '—';
-    const seconds = (value) => isFiniteNum(value) ? `${value.toFixed(1)} 秒` : '—';
-    text($('usage-summary'), `${metrics.count} 次 · 成功率 ${rate(metrics.success_rate)} · 失败 ${metrics.failure} · 超时 ${metrics.timeout} · 平均 ${seconds(metrics.average_seconds)} · 复用率 ${rate(metrics.reuse_rate)}`);
-    const money = (value) => isFiniteNum(value) ? `$${value.toFixed(4)}` : '未设置费率';
+    const isWeek = windowSelect.value === 'week';
+    const metrics = usage[isWeek ? 'week' : 'day'];
+    if (!metrics || typeof metrics !== 'object') return;
+    const rate = (value) => (isFiniteNum(value) ? `${Math.round(value * 100)}%` : '—');
+    const seconds = (value) => (isFiniteNum(value) ? `${value.toFixed(1)} 秒` : '—');
+    const preview = $('usage-preview');
+    if (preview) {
+      const countText = `${displayNumber(metrics.count)} 次`;
+      const successText = metrics.count > 0 ? ` · 成功率 ${rate(metrics.success_rate)}` : '';
+      text(preview, `${isWeek ? '近 7 天' : '近 24 小时'} · ${countText}${successText}`);
+    }
+    const summaryBox = $('usage-summary');
+    if (summaryBox) {
+      const cells = [
+        {label: '执行', value: `${displayNumber(metrics.count)} 次`, cls: ''},
+        {label: '成功率', value: rate(metrics.success_rate), cls: ''},
+        {label: '失败', value: displayNumber(metrics.failure), cls: metrics.failure > 0 ? 'usage-metric--danger' : ''},
+        {label: '超时', value: displayNumber(metrics.timeout), cls: metrics.timeout > 0 ? 'usage-metric--warn' : ''},
+        {label: '平均耗时', value: seconds(metrics.average_seconds), cls: ''},
+        {label: '沙箱复用率', value: rate(metrics.reuse_rate), cls: ''},
+      ];
+      summaryBox.replaceChildren(...cells.map((cell) => {
+        const chip = element('span', cell.cls ? `usage-metric ${cell.cls}` : 'usage-metric');
+        chip.appendChild(element('span', '', cell.label));
+        chip.appendChild(element('strong', 'mono', cell.value));
+        return chip;
+      }));
+    }
+    const money = (value) => (isFiniteNum(value) ? `$${value.toFixed(4)}` : '未设置费率');
     text($('usage-cost'), `累计运行 ${formatDuration(usage.runtime_seconds)} · 预估累计 ${money(usage.estimated_total_usd)} · 本月 ${money(usage.estimated_month_usd)}（仅供参考）`);
+    const groupPreview = $('group-rules-preview');
+    if (groupPreview && Array.isArray(snapshot.group_rules)) {
+      text(groupPreview, `${snapshot.group_rules.length} 条例外`);
+    }
     renderGroupRules();
   }
 
   const executionLabels = Object.freeze({success: '成功', failure: '失败', timeout: '超时'});
+  const executionChipClasses = Object.freeze({
+    success: 'chip chip--running',
+    failure: 'chip chip--danger',
+    timeout: 'chip chip--paused',
+  });
+
+  function updateHistoryResetVisibility() {
+    const resetBtn = $('history-reset');
+    if (!resetBtn) return;
+    const hasFilter = Boolean(
+      ($('history-session') && $('history-session').value.trim())
+      || ($('history-key') && $('history-key').value)
+      || ($('history-result') && $('history-result').value)
+    );
+    resetBtn.hidden = !hasFilter;
+  }
 
   function loadHistory(page) {
     if (!snapshot) return;
-    const session = $('history-session').value.trim().toLowerCase();
+    const sessionInput = $('history-session');
+    const session = sessionInput ? sessionInput.value.trim().toLowerCase() : '';
     if (session && !/^[0-9a-f]{24}$/.test(session)) {
-      showToast('请选择记录中的会话编号，或输入完整编号。', 'error');
+      if (sessionInput) {
+        sessionInput.setAttribute('aria-invalid', 'true');
+        sessionInput.focus();
+      }
+      showToast('请选择记录中的会话编号，或输入完整的 24 位编号。', 'error');
       return;
     }
+    if (sessionInput) sessionInput.removeAttribute('aria-invalid');
+    updateHistoryResetVisibility();
     const select = $('history-key');
-    void manage({action: 'history', session, key_ref: select.value, result: $('history-result').value, page}, (data) => {
-      historyPage = page;
-      const labels = new Map(snapshot.keys.map((key) => [key.key_ref, formatKeyDisplay(key.label, key.alias)]));
-      const keyLabel = (key) => labels.get(key) || (key ? `已移除 Key · ${key.slice(0, 8)}` : '—');
-      const selected = select.value;
-      const options = [...new Set([...labels.keys(), ...data.keys])].filter(Boolean);
-      const all = element('option', '', '所有 Key');
-      all.value = '';
-      select.replaceChildren(all);
-      options.forEach((key) => {
-        const option = element('option', '', keyLabel(key));
-        option.value = key;
-        select.appendChild(option);
-      });
-      select.value = options.includes(selected) ? selected : '';
-      const items = data.rows.map((row) => {
-        const item = element('li');
-        item.appendChild(element('span', 'mono', formatLocalTime(row.started)));
-        const filter = managementButton(row.session, () => {
-          $('history-session').value = row.session;
-          loadHistory(0);
+    const resultSelect = $('history-result');
+    const rowsList = $('history-rows');
+    if (rowsList && !rowsList.children.length) {
+      rowsList.replaceChildren(element('li', 'muted', '加载中…'));
+    }
+    void manage(
+      'history',
+      {action: 'history', session, key_ref: select ? select.value : '', result: resultSelect ? resultSelect.value : '', page},
+      (data) => {
+        historyPage = page;
+        const labels = new Map(snapshot.keys.map((key) => [key.key_ref, formatKeyDisplay(key.label, key.alias)]));
+        const keyLabel = (key) => labels.get(key) || (key ? `已移除 Key · ${key.slice(0, 8)}` : '—');
+        if (select) {
+          const selected = select.value;
+          const options = [...new Set([...labels.keys(), ...(Array.isArray(data.keys) ? data.keys : [])])].filter(Boolean);
+          const all = element('option', '', '所有 Key');
+          all.value = '';
+          select.replaceChildren(all);
+          options.forEach((key) => {
+            const option = element('option', '', keyLabel(key));
+            option.value = key;
+            select.appendChild(option);
+          });
+          select.value = options.includes(selected) ? selected : '';
+        }
+        const rows = Array.isArray(data.rows) ? data.rows : [];
+        const items = rows.map((row) => {
+          const item = element('li');
+          const main = element('div', 'management-row-main');
+          main.appendChild(element('span', 'mono muted', formatLocalTime(row.started)));
+          const chipCls = hasOwn(executionChipClasses, row.result) ? executionChipClasses[row.result] : 'chip chip--neutral';
+          main.appendChild(element('span', chipCls, hasOwn(executionLabels, row.result) ? executionLabels[row.result] : '未知'));
+          const filter = managementButton(row.session, () => {
+            if (sessionInput) sessionInput.value = row.session;
+            loadHistory(0);
+          });
+          filter.className = 'btn btn--sm btn--text mono';
+          filter.title = '只看这个会话的执行记录';
+          main.appendChild(filter);
+          const durationText = isFiniteNum(row.seconds) ? `${row.seconds.toFixed(1)} 秒` : '—';
+          const reuse = row.reused == null ? '' : row.reused ? ' · 复用' : ' · 新建';
+          main.appendChild(element('span', 'muted', `${keyLabel(row.key_ref)} · ${durationText}${reuse}`));
+          item.appendChild(main);
+          return item;
         });
-        filter.title = '只看这个会话';
-        item.appendChild(filter);
-        const reuse = row.reused == null ? '' : row.reused ? ' · 复用' : ' · 新建';
-        item.appendChild(element('span', '', `${keyLabel(row.key_ref)} · ${executionLabels[row.result]} · ${row.seconds.toFixed(1)} 秒${reuse}`));
-        return item;
-      });
-      $('history-rows').replaceChildren(...(items.length ? items : [element('li', 'muted', '没有符合条件的记录。')]));
-      $('history-prev').disabled = page === 0;
-      $('history-next').disabled = !data.more;
-      text($('history-page'), `第 ${page + 1} 页`);
-    });
+        if (rowsList) {
+          rowsList.replaceChildren(...(items.length ? items : [element('li', 'muted', '没有符合条件的记录。')]));
+        }
+        if ($('history-prev')) $('history-prev').disabled = page === 0;
+        if ($('history-next')) $('history-next').disabled = !data.more;
+        text($('history-page'), `第 ${page + 1} 页`);
+        updateHistoryResetVisibility();
+      },
+      {button: $('history-search')},
+    );
   }
 
   const groupScopes = Object.freeze({inherit: '继承全局', session: '全群共享', group_member: '成员独立', disabled: '禁用沙箱'});
 
+  function syncGroupAdmissionVisibility() {
+    const scopeSelect = $('group-scope');
+    const admissionSelect = $('group-admission');
+    const admissionField = $('group-admission-field');
+    const hidden = Boolean(scopeSelect && scopeSelect.value === 'disabled');
+    if (admissionSelect) admissionSelect.hidden = hidden;
+    if (admissionField) admissionField.hidden = hidden;
+  }
+
   function editGroup(group) {
     const [platform, groupId] = group.split(/:GroupMessage:(.*)/);
-    $('group-platform').value = platform;
-    $('group-name').value = groupId || '';
-    const rule = snapshot.group_rules.find((row) => row.group === group);
-    $('group-scope').value = rule ? rule.scope : 'inherit';
-    $('group-admission').value = rule ? rule.admission : 'inherit';
-    $('group-admission').hidden = $('group-scope').value === 'disabled';
+    if ($('group-platform')) {
+      $('group-platform').value = platform || '';
+      $('group-platform').removeAttribute('aria-invalid');
+    }
+    if ($('group-name')) {
+      $('group-name').value = groupId || '';
+      $('group-name').removeAttribute('aria-invalid');
+    }
+    const rule = Array.isArray(snapshot.group_rules) ? snapshot.group_rules.find((row) => row.group === group) : null;
+    if ($('group-scope')) $('group-scope').value = rule ? rule.scope : 'inherit';
+    if ($('group-admission')) $('group-admission').value = rule ? rule.admission : 'inherit';
+    syncGroupAdmissionVisibility();
   }
 
   function saveGroup(group, scope, admission, deleted = false) {
     if (!group) {
-      showToast('请选择群聊或填写群聊标识。', 'error');
+      if ($('group-platform') && !$('group-platform').value.trim()) {
+        $('group-platform').setAttribute('aria-invalid', 'true');
+        $('group-platform').focus();
+      } else if ($('group-name')) {
+        $('group-name').setAttribute('aria-invalid', 'true');
+        $('group-name').focus();
+      }
+      showToast('请选择已知群聊，或填写平台 ID 与群号。', 'error');
       return;
     }
-    void manage({action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission}, () => {
-      showToast(deleted ? '已恢复全局规则' : '群聊规则已保存', 'success');
-    }, true);
+    const effectiveDeleted = deleted || (scope === 'inherit' && admission === 'inherit');
+    void manage(
+      'write',
+      {action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission},
+      () => {
+        showToast(effectiveDeleted ? '已恢复全局规则' : '群聊规则已保存', 'success');
+      },
+      {updateSnapshot: true, button: $('group-save')},
+    );
   }
 
   function renderGroupRules() {
     const list = $('group-rules');
-    if (!list || !$('group-policy').open || !Array.isArray(snapshot.group_rules)) return;
+    const policy = $('group-policy');
+    if (!list || !policy || !policy.open || !Array.isArray(snapshot.group_rules)) return;
+    const platformList = $('group-platform-list');
+    const platforms = Array.isArray(snapshot.known_platforms) ? snapshot.known_platforms : [];
+    if (platformList) {
+      platformList.replaceChildren(...platforms.map((item) => {
+        const option = element('option');
+        option.value = item.id;
+        if (item.type) text(option, `${item.id} (${item.type})`);
+        return option;
+      }));
+    }
+    const platformInput = $('group-platform');
+    if (platformInput && !platformInput.value && platforms.length === 1 && document.activeElement !== platformInput) {
+      platformInput.value = platforms[0].id;
+    }
     const select = $('group-known');
-    const selected = select.value;
-    const known = [...new Set([...snapshot.known_groups, ...snapshot.group_rules.map((row) => row.group)])].sort();
-    const first = element('option', '', '选择已知群聊');
-    first.value = '';
-    select.replaceChildren(first, ...known.map((group) => {
-      const label = parseSessionIdentity(group);
-      const option = element('option', '', `${label.title} · ${label.platform}`);
-      option.value = group;
-      return option;
-    }));
-    select.value = known.includes(selected) ? selected : '';
+    if (select) {
+      const selected = select.value;
+      const known = [...new Set([
+        ...(Array.isArray(snapshot.known_groups) ? snapshot.known_groups : []),
+        ...snapshot.group_rules.map((row) => row.group),
+      ])].sort();
+      const first = element('option', '', '选择已知群聊或下方手动填写');
+      first.value = '';
+      select.replaceChildren(first, ...known.map((group) => {
+        const label = parseSessionIdentity(group);
+        const rawPlatform = group.split(':GroupMessage:', 1)[0];
+        const platformDesc = label.platform && label.platform !== rawPlatform
+          ? `${label.platform} (${rawPlatform})` : rawPlatform;
+        const option = element('option', '', `${label.title} · ${platformDesc}`);
+        option.value = group;
+        return option;
+      }));
+      select.value = known.includes(selected) ? selected : '';
+    }
+    if (!snapshot.group_rules.length) {
+      list.replaceChildren(element('li', 'muted', '暂无群聊例外规则，所有群聊沿用全局设置。'));
+      return;
+    }
     list.replaceChildren(...snapshot.group_rules.map((rule) => {
       const row = element('li');
-      const admission = rule.scope === 'disabled' ? '' : rule.admission === 'all' ? ' · 允许全群成员' : ' · 继承白名单';
+      const main = element('div', 'management-row-main');
       const label = parseSessionIdentity(rule.group);
-      row.appendChild(element('span', '', `${label.title} · ${label.platform} · ${groupScopes[rule.scope]}${admission}`));
-      row.appendChild(managementButton('编辑', () => { editGroup(rule.group); $('group-name').focus(); }));
-      row.appendChild(managementButton('删除', () => {
-        confirmManagement(`删除 ${label.title} 的例外规则并恢复全局设置？`, () => {
+      const rawPlatform = rule.group.split(':GroupMessage:', 1)[0];
+      main.appendChild(element('strong', '', label.title));
+      main.appendChild(element('span', 'platform-tag mono', rawPlatform));
+      const scopeChipCls = rule.scope === 'disabled' ? 'chip chip--danger' : 'chip chip--primary';
+      main.appendChild(element('span', scopeChipCls, groupScopes[rule.scope] || rule.scope));
+      if (rule.scope !== 'disabled') {
+        main.appendChild(element('span', 'chip chip--neutral', rule.admission === 'all' ? '允许全群成员' : '继承白名单'));
+      }
+      row.appendChild(main);
+      const actions = element('div', 'management-row-actions');
+      actions.appendChild(managementButton('编辑', () => {
+        editGroup(rule.group);
+        if ($('group-name')) $('group-name').focus();
+      }));
+      actions.appendChild(managementButton('删除', () => {
+        confirmManagement({
+          title: '恢复全局群聊规则？',
+          message: `删除 ${label.title} 的例外规则后，该群将恢复沿用全局隔离与白名单设置。`,
+          confirmLabel: '确认删除',
+          destructive: true,
+        }, () => {
           saveGroup(rule.group, 'inherit', 'inherit', true);
         });
-      }));
+      }, true));
+      row.appendChild(actions);
       return row;
     }));
   }
 
   const cloudLabels = Object.freeze({
-    key_missing: '原 Key 缺失', expired: '实例已失效', mismatch: '状态不一致', orphan: '未绑定实例',
-    unconfirmed: '找到待确认实例', unverified: '暂无法确认',
+    key_missing: '原 Key 缺失',
+    expired: '实例已失效',
+    mismatch: '状态不一致',
+    orphan: '未绑定实例',
+    unconfirmed: '找到待确认实例',
+    unconfirmed_missing: '云端无此实例',
+    unverified: '暂无法确认',
+  });
+  const cloudChipClasses = Object.freeze({
+    key_missing: 'chip chip--danger',
+    expired: 'chip chip--paused',
+    mismatch: 'chip chip--paused',
+    orphan: 'chip chip--danger',
+    unconfirmed: 'chip chip--primary',
+    unconfirmed_missing: 'chip chip--paused',
+    unverified: 'chip chip--neutral',
+  });
+  const incompleteReasonLabels = Object.freeze({
+    timeout: '超时',
+    auth: '鉴权失败',
+    rate_limit: '触发限流',
+    quota: '额度不足',
+    truncated: '结果分页截断',
+    sdk_unavailable: 'SDK 不支持列表',
+    network: '网络异常',
   });
 
   function showCloudCheck(result) {
+    lastCloudResult = result;
+    const drawer = $('cloud-drawer');
     const rows = $('cloud-findings');
-    const incomplete = result.incomplete_keys.length ? ` · ${result.incomplete_keys.join('、')} 未完成核对` : '';
-    text($('cloud-summary'), `${result.findings.length ? `发现 ${result.findings.length} 项需检查` : '未发现异常'}${incomplete}`);
-    rows.hidden = !result.findings.length;
-    rows.replaceChildren(...result.findings.map((finding) => {
+    const details = Array.isArray(result.incomplete_details) ? result.incomplete_details : [];
+    const incompleteTexts = details.length
+      ? details.map((item) => {
+        const name = formatKeyDisplay(item.key_label, item.key_alias);
+        const reason = hasOwn(incompleteReasonLabels, item.reason) ? incompleteReasonLabels[item.reason] : '';
+        return reason ? `${name}（${reason}）` : name;
+      })
+      : (Array.isArray(result.incomplete_keys) ? result.incomplete_keys : []);
+    const incomplete = incompleteTexts.length ? ` · ${incompleteTexts.join('、')} 未完成核对` : '';
+    const findings = Array.isArray(result.findings) ? result.findings : [];
+    const hasAlert = findings.length > 0 || incompleteTexts.length > 0;
+    if (drawer) {
+      drawer.hidden = false;
+      drawer.className = hasAlert ? 'cloud-drawer cloud-drawer--alert' : 'cloud-drawer';
+    }
+    text($('cloud-summary'), `${findings.length ? `发现 ${findings.length} 项需检查` : '云端状态一致，未发现异常'}${incomplete}`);
+    if (!rows) return;
+    rows.hidden = !findings.length;
+    rows.replaceChildren(...findings.map((finding) => {
       const row = element('li');
-      const detail = [cloudLabels[finding.kind], finding.key_label, finding.sandbox_id || finding.session,
-        finding.kind === 'key_missing' ? '请恢复原 Key 后重新核对' : '',
-        STATUS_LABELS[finding.cloud_state]].filter(Boolean).join(' · ');
-      row.appendChild(element('span', '', detail));
+      const main = element('div', 'management-row-main');
+      const badgeCls = hasOwn(cloudChipClasses, finding.kind) ? cloudChipClasses[finding.kind] : 'chip chip--neutral';
+      main.appendChild(element('span', badgeCls, cloudLabels[finding.kind] || '异常'));
+      const keyDisplay = formatKeyDisplay(finding.key_label, finding.key_alias);
+      if (keyDisplay !== '—') main.appendChild(element('span', 'muted', keyDisplay));
+      if (finding.session) {
+        const parsed = parseSessionIdentity(finding.session);
+        const sessionSpan = element('span', '', parsed.platform ? `${parsed.title} (${parsed.platform})` : parsed.title);
+        sessionSpan.setAttribute('title', finding.session);
+        main.appendChild(sessionSpan);
+      }
+      if (finding.sandbox_id) {
+        main.appendChild(element('span', 'mono muted', finding.sandbox_id));
+      }
+      if (finding.cloud_state && hasOwn(STATUS_LABELS, finding.cloud_state)) {
+        main.appendChild(element('span', 'chip chip--neutral', `云端 ${STATUS_LABELS[finding.cloud_state]}`));
+      }
+      if (finding.kind === 'key_missing') {
+        main.appendChild(element('span', 'muted', '请恢复原 Key 后重新核对'));
+      }
+      row.appendChild(main);
+
       if (finding.finding_ref) {
         const orphan = finding.kind === 'orphan';
-        const label = orphan ? '销毁' : finding.kind === 'expired' ? '清理记录' : '同步状态';
-        row.appendChild(managementButton(label, () => {
-          confirmManagement(`${label} ${finding.sandbox_id}？${orphan ? '销毁后不可恢复。' : ''}`, () => {
-            void manage({action: 'cloud_repair', finding_ref: finding.finding_ref, confirm: true}, () => {
-              result.findings = result.findings.filter((item) => item !== finding);
-              showCloudCheck(result);
-              showToast('已处理', 'success');
-            }, true);
+        const isCleanup = finding.kind === 'expired' || finding.kind === 'unconfirmed_missing';
+        const label = orphan ? '销毁' : isCleanup ? '清理记录' : '同步状态';
+        const targetDisplay = finding.sandbox_id || (finding.session ? parseSessionIdentity(finding.session).title : '目标记录');
+        const actions = element('div', 'management-row-actions');
+        actions.appendChild(managementButton(label, () => {
+          confirmManagement({
+            title: orphan ? '永久销毁未绑定云沙箱？' : `${label}？`,
+            message: orphan
+              ? '该云端实例未绑定任何本地会话，销毁后不可恢复。提交前将再次核对归属与状态。'
+              : isCleanup
+                ? '将清理该失效或未创建成功的本地会话记录并释放并发槽位。'
+                : '将按云端最新状态同步本地记录与槽位占用，不会唤醒休眠沙箱。',
+            meta: [
+              {label: '目标', value: targetDisplay, mono: Boolean(finding.sandbox_id)},
+              {label: '所属 Key', value: keyDisplay !== '—' ? keyDisplay : ''},
+              {label: '云端状态', value: finding.cloud_state && hasOwn(STATUS_LABELS, finding.cloud_state) ? STATUS_LABELS[finding.cloud_state] : ''},
+            ],
+            confirmLabel: orphan ? '确认销毁' : `确认${label}`,
+            destructive: orphan,
+          }, () => {
+            void manage(
+              'cloud',
+              {action: 'cloud_repair', finding_ref: finding.finding_ref, confirm: true},
+              () => {
+                result.findings = result.findings.filter((item) => item !== finding);
+                showCloudCheck(result);
+                showToast('已处理', 'success');
+              },
+              {
+                updateSnapshot: true,
+                onError: (error) => {
+                  if (error && error.code === 'cloud_stale_target' && lastCloudResult === result) {
+                    result.findings = result.findings.map((item) => ({...item, finding_ref: ''}));
+                    showCloudCheck(result);
+                  }
+                },
+              },
+            );
           });
         }, orphan));
+        row.appendChild(actions);
       }
       return row;
     }));
   }
 
   function exportDiagnostics(report) {
-    const file = new Blob([JSON.stringify(report, null, 2)], {type: 'application/json'});
-    const url = window.URL.createObjectURL(file);
-    const link = element('a');
-    link.href = url;
-    link.download = 'e2b-sandbox-diagnostics.json';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+    const serialized = JSON.stringify(report, null, 2);
+    try {
+      if (typeof window.Blob === 'function' && window.URL && typeof window.URL.createObjectURL === 'function' && document.body) {
+        const file = new window.Blob([serialized], {type: 'application/json'});
+        const url = window.URL.createObjectURL(file);
+        const link = element('a');
+        link.href = url;
+        link.download = 'e2b-sandbox-diagnostics.json';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => window.URL.revokeObjectURL(url), 5000);
+        showToast('诊断报告已导出', 'success');
+        return;
+      }
+      throw new Error('download unavailable');
+    } catch {
+      const nav = window.navigator;
+      if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+        nav.clipboard.writeText(serialized).then(
+          () => showToast('下载受限，已复制诊断 JSON 到剪贴板', 'success'),
+          () => showToast('诊断导出失败，请检查浏览器下载权限', 'error'),
+        );
+      } else {
+        showToast('诊断导出失败，请检查浏览器下载权限', 'error');
+      }
+    }
   }
 
   function getPageSize() {
@@ -1064,6 +1371,11 @@
     if (session.owner_known === false) {
       statusWrap.appendChild(element('span', 'chip chip--danger', 'Key 缺失'));
     }
+    if (session.legacy_scope === true) {
+      const legacyChip = element('span', 'chip chip--neutral', '旧作用域');
+      legacyChip.setAttribute('title', '该群隔离策略已变更或停用，新对话不会再复用此实例');
+      statusWrap.appendChild(legacyChip);
+    }
     tdStatus.appendChild(statusWrap);
     tr.appendChild(tdStatus);
 
@@ -1204,6 +1516,12 @@
       if (!validKeys.length) {
         kpiStatus.className = 'chip chip--neutral';
         text(kpiStatus, '未配置');
+      } else if (availableCount === 0 && retiredCount === validKeys.length) {
+        kpiStatus.className = 'chip chip--paused';
+        text(kpiStatus, '全部停止分配');
+      } else if (cooldownCount > 0 && retiredCount > 0) {
+        kpiStatus.className = 'chip chip--paused';
+        text(kpiStatus, `${cooldownCount} 冷却 · ${retiredCount} 停用`);
       } else if (cooldownCount > 0) {
         kpiStatus.className = 'chip chip--paused';
         text(kpiStatus, `${cooldownCount} 冷却中`);
@@ -1216,27 +1534,33 @@
       }
     }
     if (dom.tabKeysDot) {
-      dom.tabKeysDot.hidden = cooldownCount === 0 && !limitMismatch;
+      dom.tabKeysDot.hidden = cooldownCount === 0 && !limitMismatch && !(validKeys.length > 0 && availableCount === 0);
     }
 
-    const activeLabels = new Set();
+    const activePeakKeys = new Set();
     const fragment = document.createDocumentFragment();
     validKeys.forEach((key) => {
       const label = safeLabel(key.label);
-      activeLabels.add(label);
+      const peakKey = (typeof key.key_ref === 'string' && key.key_ref) ? key.key_ref : label;
+      activePeakKeys.add(peakKey);
       const validCooldown = isFiniteNum(key.cooldown_seconds);
       const initialRemaining = number(key.cooldown_seconds);
 
       // 记忆本次冷却周期峰值，避免每次 10 秒刷新将进度条重置回 100%
       if (validCooldown && initialRemaining > 0) {
         const defaultPeak = initialRemaining > 60 ? 300 : 60;
-        const prevPeak = keyCooldownPeaks[label] || 0;
-        keyCooldownPeaks[label] = Math.max(prevPeak, defaultPeak, initialRemaining);
+        const prevPeak = keyCooldownPeaks[peakKey] || 0;
+        keyCooldownPeaks[peakKey] = Math.max(prevPeak, defaultPeak, initialRemaining);
       } else {
-        delete keyCooldownPeaks[label];
+        delete keyCooldownPeaks[peakKey];
       }
 
-      const item = element('div', initialRemaining > 0 ? 'key-item key-item--cooldown' : 'key-item key-item--ready');
+      const item = element(
+        'div',
+        key.retired === true
+          ? 'key-item key-item--retired'
+          : (initialRemaining > 0 ? 'key-item key-item--cooldown' : 'key-item key-item--ready'),
+      );
 
       const top = element('div', 'key-item-top');
       const titleWrap = element('div', 'key-title-wrap');
@@ -1261,14 +1585,23 @@
       bottom.appendChild(countdown);
       item.appendChild(bottom);
       if (key.key_ref) {
-        const controls = element('div', 'management-controls');
-        controls.appendChild(managementButton(key.retired ? '恢复轮询' : '停止分配', () => {
-          void manage({action: 'set_key', key_ref: key.key_ref, retired: !key.retired}, () => {
-            showToast(key.retired ? '已恢复轮询' : '已停止分配新沙箱', 'success');
-          }, true);
-        }));
-        if (key.pending_creations) controls.appendChild(element('span', 'muted small', `${key.pending_creations} 台待确认`));
-        if (key.can_remove) controls.appendChild(element('span', 'muted small', '可在 AstrBot 设置中移除'));
+        const controls = element('div', 'key-controls');
+        const toggleBtn = managementButton(key.retired ? '恢复轮询' : '停止分配', () => {
+          void manage(
+            'write',
+            {action: 'set_key', key_ref: key.key_ref, retired: !key.retired},
+            () => {
+              showToast(key.retired ? '已恢复轮询' : '已停止分配新沙箱', 'success');
+            },
+            {updateSnapshot: true, button: toggleBtn},
+          );
+        });
+        toggleBtn.disabled = busyScopes.write || actionBusy;
+        controls.appendChild(toggleBtn);
+        const notes = element('div', 'management-controls');
+        if (key.pending_creations) notes.appendChild(element('span', 'chip chip--paused', `${key.pending_creations} 台待确认`));
+        if (key.can_remove) notes.appendChild(element('span', 'chip chip--neutral', '可在 AstrBot 设置中移除'));
+        if (notes.children.length) controls.appendChild(notes);
         item.appendChild(controls);
       }
 
@@ -1286,7 +1619,7 @@
         countdown,
         fill: cooldownFill,
         valid: validCooldown,
-        initialTotal: keyCooldownPeaks[label] || Math.max(60, initialRemaining),
+        initialTotal: keyCooldownPeaks[peakKey] || Math.max(60, initialRemaining),
         remaining: initialRemaining,
         availableFlag: key.available !== false,
         retired: key.retired === true,
@@ -1295,7 +1628,7 @@
     });
 
     Object.keys(keyCooldownPeaks).forEach((k) => {
-      if (!activeLabels.has(k)) delete keyCooldownPeaks[k];
+      if (!activePeakKeys.has(k)) delete keyCooldownPeaks[k];
     });
 
     if (!validKeys.length) {
@@ -1346,11 +1679,15 @@
     keyCountdowns.forEach((item) => {
       const remaining = Math.max(0, Math.ceil(item.remaining - elapsedSec));
       if (item.retired) {
-          item.card.className = 'key-item';
-          item.badge.className = 'chip chip--neutral';
-          text(item.badge, '停止分配');
-          text(item.countdown, remaining > 0 ? `冷却剩 ${formatDuration(remaining)}` : '未冷却');
-        if (item.fill && item.fill.style) item.fill.style.width = `${Math.round(remaining / item.initialTotal * 100)}%`;
+        item.card.className = 'key-item key-item--retired';
+        item.badge.className = 'chip chip--neutral';
+        text(item.badge, '停止分配');
+        item.countdown.className = remaining > 0 ? 'mono key-cooldown' : 'mono key-retired';
+        text(item.countdown, remaining > 0 ? `冷却剩 ${formatDuration(remaining)}` : '未冷却');
+        if (item.fill && item.fill.style) {
+          const pct = Math.max(0, Math.min(100, Math.round((remaining / item.initialTotal) * 100)));
+          item.fill.style.width = `${pct}%`;
+        }
         return;
       }
       if (!item.valid) {
@@ -1411,7 +1748,7 @@
   }
 
   function openConfirmation(session, action) {
-    if (disposed || actionBusy || (dom.dialog && dom.dialog.open)) return;
+    if (disposed || actionBusy || isAnyDialogOpen()) return;
     if (!session || session.owner_known === false) return;
     if (session[action === 'pause' ? 'can_pause' : 'can_kill'] !== true) return;
     if (typeof session.session_ref !== 'string' || !session.session_ref
@@ -1644,6 +1981,10 @@
     if (dom.dialog && dom.dialog.open && typeof dom.dialog.close === 'function') {
       dom.dialog.close();
     }
+    if (dom.managementDialog && dom.managementDialog.open && typeof dom.managementDialog.close === 'function') {
+      dom.managementDialog.returnValue = '';
+      dom.managementDialog.close();
+    }
     if (client) {
       client.destroy();
       client = null;
@@ -1653,29 +1994,71 @@
   /* 事件绑定 */
   $('usage-window')?.addEventListener('change', () => { if (snapshot) renderManagement(); });
   $('history-panel')?.addEventListener('toggle', () => { if ($('history-panel').open && snapshot) loadHistory(0); });
-  $('history-search')?.addEventListener('click', () => loadHistory(0));
+  $('history-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    loadHistory(0);
+  });
+  $('history-session')?.addEventListener('input', () => {
+    $('history-session').removeAttribute('aria-invalid');
+    updateHistoryResetVisibility();
+  });
+  $('history-key')?.addEventListener('change', updateHistoryResetVisibility);
+  $('history-result')?.addEventListener('change', updateHistoryResetVisibility);
+  $('history-reset')?.addEventListener('click', () => {
+    if ($('history-session')) {
+      $('history-session').value = '';
+      $('history-session').removeAttribute('aria-invalid');
+    }
+    if ($('history-key')) $('history-key').value = '';
+    if ($('history-result')) $('history-result').value = '';
+    updateHistoryResetVisibility();
+    loadHistory(0);
+  });
   $('history-prev')?.addEventListener('click', () => loadHistory(Math.max(0, historyPage - 1)));
   $('history-next')?.addEventListener('click', () => loadHistory(historyPage + 1));
   $('group-policy')?.addEventListener('toggle', () => { if (snapshot) renderGroupRules(); });
   $('group-known')?.addEventListener('change', () => { if (snapshot) editGroup($('group-known').value); });
-  $('group-scope')?.addEventListener('change', () => { $('group-admission').hidden = $('group-scope').value === 'disabled'; });
-  $('group-save')?.addEventListener('click', () => {
-    const platform = $('group-platform').value.trim();
-    const name = $('group-name').value.trim();
+  $('group-platform')?.addEventListener('input', () => { $('group-platform').removeAttribute('aria-invalid'); });
+  $('group-name')?.addEventListener('input', () => { $('group-name').removeAttribute('aria-invalid'); });
+  $('group-scope')?.addEventListener('change', syncGroupAdmissionVisibility);
+  $('group-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const platform = $('group-platform') ? $('group-platform').value.trim() : '';
+    const name = $('group-name') ? $('group-name').value.trim() : '';
     saveGroup(platform && name ? `${platform}:GroupMessage:${name}` : '', $('group-scope').value, $('group-admission').value);
   });
-  $('management-cancel')?.addEventListener('click', () => $('management-confirm').close('cancel'));
-  $('management-approve')?.addEventListener('click', () => $('management-confirm').close('confirm'));
-  $('export-diagnostics')?.addEventListener('click', () => { void manage({action: 'diagnostics'}, exportDiagnostics); });
+  $('export-diagnostics')?.addEventListener('click', () => {
+    void manage(
+      'diagnostics',
+      {action: 'diagnostics'},
+      exportDiagnostics,
+      {button: $('export-diagnostics'), labelNode: $('export-diagnostics-label'), busyLabel: '导出中…'},
+    );
+  });
+  $('cloud-dismiss')?.addEventListener('click', () => {
+    if ($('cloud-drawer')) $('cloud-drawer').hidden = true;
+  });
   $('cloud-check')?.addEventListener('click', async () => {
-    if (!client || managementBusy || actionBusy) return;
-    const button = $('cloud-check');
-    button.disabled = true;
-    $('cloud-findings').hidden = true;
-    text($('cloud-summary'), '正在核对…');
-    await manage({action: 'cloud_check'}, showCloudCheck);
-    if ($('cloud-summary').textContent === '正在核对…') text($('cloud-summary'), '核对未完成，请重试。');
-    button.disabled = false;
+    if (!client || actionBusy || busyScopes.cloud) {
+      if (busyScopes.cloud) showToast('正在核对云端，请稍候…');
+      return;
+    }
+    const drawer = $('cloud-drawer');
+    if (drawer) {
+      drawer.hidden = false;
+      drawer.className = 'cloud-drawer';
+    }
+    if ($('cloud-findings')) $('cloud-findings').hidden = true;
+    text($('cloud-summary'), '正在只读核对云端实例…');
+    const ok = await manage(
+      'cloud',
+      {action: 'cloud_check'},
+      showCloudCheck,
+      {button: $('cloud-check'), labelNode: $('cloud-check-label'), busyLabel: '核对中…'},
+    );
+    if (!ok && $('cloud-summary') && $('cloud-summary').textContent === '正在只读核对云端实例…') {
+      text($('cloud-summary'), '核对未完成，请稍后重试。');
+    }
   });
   if (dom.refresh) dom.refresh.addEventListener('click', () => { void refresh(true, true); });
   if (dom.retry) dom.retry.addEventListener('click', () => { void refresh(true, true); });
@@ -1830,7 +2213,7 @@
     }
     if (snapshot) startTicker();
     if (client && (!dom.auto || dom.auto.checked) && failures < FAILURE_LIMIT
-        && !actionBusy && !(dom.dialog && dom.dialog.open)) {
+        && !actionBusy && !isAnyDialogOpen()) {
       void refresh(false, false);
     } else {
       schedulePoll();
