@@ -2,6 +2,8 @@
 
 from copy import copy
 
+from .utils import config_get
+
 
 LOCAL_EXECUTION_TOOLS = (
     "astrbot_execute_shell",
@@ -71,7 +73,7 @@ def apply_execution_policy(context, event, request, config, logger):
     """仅对当前请求副本应用本机工具隐藏与云端默认路由引导，返回直接执行工具是否可用。"""
     tool_set = getattr(request, "func_tool", None)
     if _local_execution_restricted(context, event, logger):
-        if config.get("hide_restricted_local_tools", True) is not False:
+        if config_get(config, "hide_restricted_local_tools", True) is not False:
             if any(_has_active_tool(tool_set, name) for name in LOCAL_EXECUTION_TOOLS):
                 try:
                     # 仅浅拷贝工具集合容器与列表，绝不深拷贝插件实例或内部异步锁
@@ -86,7 +88,7 @@ def apply_execution_policy(context, event, request, config, logger):
             request.system_prompt += "\n" + LOCAL_RESTRICTED_PROMPT
 
     available = _has_active_tool(tool_set, E2B_EXECUTION_TOOL)
-    if available and config.get("prefer_e2b_for_code", True) is not False:
+    if available and config_get(config, "prefer_e2b_for_code", True) is not False:
         if E2B_DEFAULT_PROMPT not in request.system_prompt:
             request.system_prompt += "\n" + E2B_DEFAULT_PROMPT
     return available

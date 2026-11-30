@@ -1,21 +1,16 @@
-"""带严格身份鉴权与只读本地快照脱敏的 AstrBot WebUI 管理台后端适配器。
-
-设计约束：
-- 仅操作本插件实例已记录的会话，不提供创建沙箱、执行代码或跨会话批量销毁接口。
-- 除宿主本身的插件路由鉴权外，额外校验未过期的 AstrBot Dashboard HS256 JWT，
-  明确拒绝静态资源作用域 Token（防 Confused Deputy 混淆代理攻击）。
-- 快照接口纯读取本地追踪字典，绝不触发 CREATE / CONNECT 等唤醒或计费类云端请求。
-"""
+"""Authenticated AstrBot dashboard with local snapshots and explicit cloud actions."""
 
 import asyncio
 import hashlib
 import hmac
 import json
 import math
+import platform as py_platform
 import re
 import secrets
 import time
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version as package_version
 from pathlib import Path
 
 from .constants import (
@@ -31,6 +26,9 @@ from .constants import (
     PLUGIN_NAME,
 )
 from .runtime_capacity import SandboxBusyError
+from .cloud_check import CloudCheck, CloudTargetChanged
+from .usage_store import LIMITS, nonnegative
+from .utils import config_get
 
 SNAPSHOT_ROUTE = f"/{PLUGIN_NAME}/dashboard/snapshot"
 ACTION_ROUTE = f"/{PLUGIN_NAME}/dashboard/action"
@@ -45,6 +43,19 @@ PUBLIC_HEADERS = {
 _HEX_TOKEN = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_STATES = frozenset(("running", "paused", "starting", "unknown"))
 _SAFE_SCOPES = frozenset(("session", "group_member"))
+# 允许 AstrBot 自定义平台实例 ID（含中文等非空白、非冒号、非 # 字符），避免真实多平台配置被静默过滤
+_PLATFORM_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}\Z")
+_GROUP_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}:GroupMessage:[^\s\x00-\x1f\x7f#]{1,160}\Z")
+_HISTORY_SESSION = re.compile(r"[0-9a-f]{24}\Z")
+_READONLY_MANAGEMENT_ACTIONS = frozenset(("history", "diagnostics", "cloud_check"))
+_MANAGEMENT_FIELDS = {
+    "history": {"session", "key_ref", "result", "page"},
+    "set_key": {"key_ref", "retired"},
+    "set_group": {"group", "scope", "admission"},
+    "cloud_check": set(),
+    "cloud_repair": {"finding_ref", "confirm"},
+    "diagnostics": set(),
+}
 
 
 class PanelError(Exception):
@@ -87,10 +98,16 @@ class WebPanel:
         self._closed = False
         self._plugin_version_cache = None
         self._tasks = {}
+        self._readonly_tasks = set()
+        self._cloud = CloudCheck(plugin)
+        self._cloud_lock = asyncio.Lock()
+        self._findings = {}
+        self._findings_until = 0
+        self._cloud_empty_keys = set()
         # 保存当前实例绑定的方法引用，确保卸载时不会误删重载后新实例或其他插件注册的路由
         self._routes = (
             (SNAPSHOT_ROUTE, self._snapshot_view, ["GET"], "E2B 沙箱管理：脱敏本地快照"),
-            (ACTION_ROUTE, self._action_view, ["POST"], "E2B 沙箱管理：暂停或销毁已有会话"),
+            (ACTION_ROUTE, self._action_view, ["POST"], "E2B 沙箱管理操作"),
         )
 
     def register(self):
@@ -133,11 +150,28 @@ class WebPanel:
         self.available = False
 
     async def close(self):
-        """停止接受新请求、移除当前实例路由，并等待已进入锁作用域的管理任务完成。"""
+        """停止接受新请求、取消只读查询并等待已进入锁作用域的写操作完成。"""
         self._closed = True
         self.unregister()
+        for task in tuple(self._readonly_tasks):
+            task.cancel()
         if self._tasks:
             await asyncio.gather(*tuple(self._tasks.values()), return_exceptions=True)
+
+    async def _run_action(self, key, operation, *, readonly=False):
+        task = asyncio.create_task(operation)
+        self._tasks[key] = task
+        if readonly:
+            self._readonly_tasks.add(task)
+
+        def finished(completed):
+            self._tasks.pop(key, None)
+            self._readonly_tasks.discard(completed)
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     def _authorize(self, request):
         # username 与 plugin_name 由宿主鉴权网关注入，绝不采信请求体、Query 或客户端自定义头
@@ -246,6 +280,9 @@ class WebPanel:
         pool = getattr(self.plugin, "_key_pool", None)
         return isinstance(owner, str) and bool(owner) and owner in getattr(pool, "_keys", {})
 
+    def _key_ref(self, key_id):
+        return self.plugin._usage.ref("key", key_id)
+
     def _busy(self, session_id):
         lock = getattr(self.plugin, "session_locks", {}).get(session_id)
         pending = getattr(self.plugin, "_has_pending_cleanup", None)
@@ -268,6 +305,7 @@ class WebPanel:
         """构造严格白名单字段的只读 DTO，绝不导出插件原始配置字典或明文密钥。"""
         plugin = self.plugin
         pool = getattr(plugin, "_key_pool", None)
+        usage = plugin._usage
         order = list(getattr(pool, "_order", ()))
         labels = {identifier: f"Key #{index + 1}" for index, identifier in enumerate(order)}
         alias_getter = getattr(pool, "alias", None)
@@ -277,7 +315,9 @@ class WebPanel:
         }
         counts = {"total": 0, "running": 0, "paused": 0, "unknown": 0, "busy": 0}
         bound = {identifier: 0 for identifier in order}
+        pending = {identifier: 0 for identifier in order}
         sessions = []
+        known_groups = set(plugin._known_groups)
         records = list(getattr(plugin, "sandbox_sessions", {}).items())
         sandbox_counts = {}
         for _, meta in records:
@@ -287,6 +327,9 @@ class WebPanel:
         for session_id, meta in records:
             if not isinstance(session_id, str) or not isinstance(meta, dict):
                 continue
+            group = plugin._session_group(session_id, meta)
+            if self._valid_group(group):
+                known_groups.add(group)
             state = meta.get("status")
             state = state if isinstance(state, str) and state in _SAFE_STATES else "unknown"
             busy = self._busy(session_id)
@@ -305,7 +348,10 @@ class WebPanel:
                            and not self._closed and not getattr(plugin, "_stopping", False))
             owner = meta.get("key_id")
             if isinstance(owner, str) and owner in bound:
-                bound[owner] += 1
+                if sandbox_id:
+                    bound[owner] += 1
+                else:
+                    pending[owner] += 1
             counts["total"] += 1
             counts[state if state in ("running", "paused") else "unknown"] += 1
             counts["busy"] += int(busy)
@@ -334,6 +380,9 @@ class WebPanel:
                 "can_pause": allowed and state != "paused",
                 "can_kill": allowed,
                 "blocked_reason": blocked,
+                "legacy_scope": bool(
+                    getattr(plugin, "_is_legacy_group_session", lambda _sid: False)(session_id)
+                ),
             })
         sessions.sort(key=lambda entry: (-entry["last_active"], entry["session_ref"]))
         now = time.monotonic()
@@ -341,16 +390,21 @@ class WebPanel:
         keys = [{
             "label": labels[identifier],
             "alias": aliases[identifier],
+            "key_ref": self._key_ref(identifier),
             "cooldown_seconds": math.ceil(max(0.0, _number(cooldowns.get(identifier)) - now)),
             "bound_sessions": bound[identifier],
-            "available": math.ceil(max(0.0, _number(cooldowns.get(identifier)) - now)) <= 0,
+            "pending_creations": pending[identifier],
+            "retired": identifier in pool.retired,
+            "can_remove": (identifier in pool.retired and not bound[identifier] and not pending[identifier]
+                           and identifier in self._cloud_empty_keys and now < self._findings_until),
+            "available": pool._can_allocate(identifier, now),
         } for identifier in order]
         capacity = getattr(plugin, "_capacity", None)
         config = getattr(plugin, "config", None) or {}
-        limit = _bounded_int(config.get("max_running_sandboxes"),
+        limit = _bounded_int(config_get(config, "max_running_sandboxes"),
                              DEFAULT_MAX_RUNNING_SANDBOXES, 1, 20)
         occupied = len(getattr(capacity, "occupied", ()))
-        raw_scope = str(config.get("sandbox_scope", DEFAULT_SANDBOX_SCOPE) or DEFAULT_SANDBOX_SCOPE).strip()
+        raw_scope = str(config_get(config, "sandbox_scope", DEFAULT_SANDBOX_SCOPE) or DEFAULT_SANDBOX_SCOPE).strip()
         scope = raw_scope if raw_scope in _SAFE_SCOPES else DEFAULT_SANDBOX_SCOPE
         return {
             "generated_at": time.time(),
@@ -361,20 +415,31 @@ class WebPanel:
                 "occupied": occupied,
                 "available": max(0, limit - occupied),
                 "waiting": _bounded_int(getattr(capacity, "waiting", 0), 0, 0, 100),
-                "max_queue": _bounded_int(config.get("max_queue_size"),
+                "max_queue": _bounded_int(config_get(config, "max_queue_size"),
                                           DEFAULT_MAX_QUEUE_SIZE, 0, 100),
-                "wait_timeout_seconds": _bounded_int(config.get("queue_wait_timeout"),
+                "wait_timeout_seconds": _bounded_int(config_get(config, "queue_wait_timeout"),
                                                      DEFAULT_QUEUE_WAIT_TIMEOUT, 1, 120),
                 "runtime_limit": _bounded_int(getattr(capacity, "limit", limit), limit, 1, 20),
-                "idle_pause_seconds": _bounded_int(config.get("idle_pause_seconds"),
+                "idle_pause_seconds": _bounded_int(config_get(config, "idle_pause_seconds"),
                                                    DEFAULT_IDLE_PAUSE_SECONDS, 5, 3600),
-                "paused_retention_hours": _bounded_int(config.get("paused_sandbox_retention_hours"),
+                "paused_retention_hours": _bounded_int(config_get(config, "paused_sandbox_retention_hours"),
                                                        DEFAULT_PAUSED_RETENTION_HOURS, 1, 720),
-                "upload_limit_mb": _bounded_int(config.get("max_upload_file_size_mb"),
+                "upload_limit_mb": _bounded_int(config_get(config, "max_upload_file_size_mb"),
                                                 DEFAULT_MAX_UPLOAD_FILE_SIZE_MB, 1, 100),
-                "return_file_limit_mb": _bounded_int(config.get("max_return_file_size_mb"),
+                "return_file_limit_mb": _bounded_int(config_get(config, "max_return_file_size_mb"),
                                                      DEFAULT_MAX_RETURN_FILE_SIZE_MB, 1, MAX_RETURN_FILE_SIZE_MB),
                 "sandbox_scope": scope,
+            },
+            "limits": {
+                "whitelist_enabled": config_get(config, "enable_user_whitelist", True) is not False,
+                "user_daily_calls": int(nonnegative(config_get(config, "user_daily_calls"))),
+                "group_daily_calls": int(nonnegative(config_get(config, "group_daily_calls"))),
+                "user_daily_runtime": int(nonnegative(config_get(config, "user_daily_runtime"))),
+                "group_daily_runtime": int(nonnegative(config_get(config, "group_daily_runtime"))),
+                "global_daily_runtime": int(nonnegative(config_get(config, "global_daily_runtime"))),
+                "user_cooldown_seconds": int(nonnegative(config_get(config, "user_cooldown_seconds"))),
+                "group_cooldown_seconds": int(nonnegative(config_get(config, "group_cooldown_seconds"))),
+                "monthly_budget_usd": nonnegative(config_get(config, "monthly_budget_usd")),
             },
             "plugin": {
                 "version": self._plugin_version(),
@@ -382,6 +447,14 @@ class WebPanel:
             },
             "keys": keys,
             "sessions": sessions,
+            "usage": usage.overview(),
+            "group_rules": [
+                {"group": group, "scope": scope, "admission": admission}
+                for group, (scope, admission, _) in sorted(plugin._group_rules.items())
+                if (scope, admission) != ("inherit", "inherit") and self._valid_group(group)
+            ],
+            "known_groups": sorted(group for group in known_groups if self._valid_group(group)),
+            "known_platforms": self._known_platforms(known_groups),
         }
 
     async def _action_body(self, request):
@@ -409,6 +482,10 @@ class WebPanel:
         except (ValueError, UnicodeError):
             raise PanelError("invalid_body", "操作请求格式无效。", 422) from None
         fields = {"action", "session_ref", "expected_sandbox_id", "expected_version", "confirm"}
+        if isinstance(data, dict) and isinstance(data.get("action"), str) and data["action"] in _MANAGEMENT_FIELDS:
+            if set(data) != {"action"} | _MANAGEMENT_FIELDS[data["action"]]:
+                raise PanelError("invalid_body", "操作请求格式无效。", 422)
+            return data
         if not isinstance(data, dict) or set(data) != fields or data.get("confirm") is not True:
             raise PanelError("confirmation_required", "请明确确认目标沙箱后再操作。", 422)
         if data["action"] not in ("pause", "kill"):
@@ -464,6 +541,213 @@ class WebPanel:
                 outcome = "killed"
         return {"action": data["action"], "sandbox_id": data["expected_sandbox_id"], "outcome": outcome}
 
+    def _valid_group(self, value):
+        return (isinstance(value, str) and _GROUP_ID.fullmatch(value) is not None
+                and self._public_text(value, 256) == value)
+
+    def _known_platforms(self, known_groups):
+        """收集宿主已配置及历史出现过的平台实例 ID，辅助手动添加群聊例外。"""
+        platforms = {}
+
+        def add(pid, ptype=""):
+            if not isinstance(pid, str):
+                return
+            clean_id = self._public_text(pid.strip(), 80)
+            if not clean_id or _PLATFORM_ID.fullmatch(clean_id) is None or clean_id != pid.strip():
+                return
+            clean_type = self._public_text(str(ptype or "").strip(), 40)
+            if clean_id not in platforms or (clean_type and not platforms[clean_id]):
+                platforms[clean_id] = clean_type
+
+        context = getattr(self.plugin, "context", None)
+        get_config = getattr(context, "get_config", None)
+        if callable(get_config):
+            try:
+                host_cfg = get_config() or {}
+                for entry in host_cfg.get("platform", ()) or ():
+                    if isinstance(entry, dict) and entry.get("enable", True) is not False:
+                        add(entry.get("id"), entry.get("type", ""))
+            except Exception:
+                pass
+        platform_mgr = getattr(context, "platform_manager", None)
+        get_insts = getattr(platform_mgr, "get_insts", None)
+        if callable(get_insts):
+            try:
+                for inst in get_insts() or ():
+                    meta = getattr(inst, "meta", None)
+                    meta_obj = meta() if callable(meta) else meta
+                    add(getattr(meta_obj, "id", None), getattr(meta_obj, "name", ""))
+            except Exception:
+                pass
+        for group in known_groups:
+            if isinstance(group, str) and ":GroupMessage:" in group:
+                add(group.split(":GroupMessage:", 1)[0])
+        for group in getattr(self.plugin, "_group_rules", ()):
+            if isinstance(group, str) and ":GroupMessage:" in group:
+                add(group.split(":GroupMessage:", 1)[0])
+        return [{"id": pid, "type": ptype} for pid, ptype in sorted(platforms.items())]
+
+    def _diagnostics(self):
+        plugin = self.plugin
+        snapshot = self.snapshot()
+
+        def installed(name):
+            try:
+                return package_version(name)
+            except PackageNotFoundError:
+                return ""
+
+        try:
+            host_version = getattr(import_module("astrbot"), "__version__", "")
+        except ImportError:
+            host_version = ""
+        sdk = plugin._sandbox_sdk
+        usage = snapshot["usage"]
+        # 诊断导出仅保留汇总指标，严格剔除含 key_ref 的分 Key 列表与单轮明细分项
+        aggregate_usage = {
+            k: v for k, v in usage.items() if k != "recent"
+        }
+        for win in ("day", "week"):
+            if isinstance(aggregate_usage.get(win), dict):
+                aggregate_usage[win] = {
+                    k: v for k, v in aggregate_usage[win].items() if k != "keys"
+                }
+        return {
+            "generated_at": snapshot["generated_at"],
+            "versions": {"plugin": self._plugin_version(), "astrbot": self._public_text(host_version, 40) or installed("astrbot"),
+                         "python": py_platform.python_version(),
+                         "e2b": installed("e2b"), "e2b_code_interpreter": installed("e2b-code-interpreter")},
+            "configuration": {
+                "whitelist_enabled": config_get(plugin.config, "enable_user_whitelist", True) is not False,
+                "whitelist_size": len(plugin._normalize_user_whitelist()),
+                "default_scope": plugin._default_scope(),
+                "history_retention_days": plugin._usage.history_retention_days,
+                "group_rule_count": len(snapshot["group_rules"]),
+                "proxy_configured": bool(str(config_get(plugin.config, "proxy") or "").strip()),
+                "custom_template_configured": bool(str(config_get(plugin.config, "default_template") or "").strip()),
+                "limits": {name: nonnegative(config_get(plugin.config, name)) for name, _, _, _ in LIMITS},
+                "billing_preset": plugin._usage.billing_preset,
+                "estimated_hourly_usd": plugin._usage.rate,
+            },
+            "runtime": {"uptime_seconds": snapshot["plugin"]["uptime_seconds"],
+                        "capacity": snapshot["capacity"], "instances": snapshot["counts"],
+                        "keys_configured": len(snapshot["keys"]),
+                        "keys_retired": sum(key["retired"] for key in snapshot["keys"]),
+                        "keys_cooling_down": sum(key["cooldown_seconds"] > 0 for key in snapshot["keys"]),
+                        "sdk_capabilities": {
+                            "async_sandbox": sdk is not None,
+                            "list_query": bool(
+                                sdk is not None and hasattr(sdk, "list")
+                                and plugin._sandbox_query is not None
+                                and plugin._sandbox_state is not None
+                            ),
+                            "pause": bool(sdk is not None and (hasattr(sdk, "pause") or hasattr(sdk, "beta_pause"))),
+                        }},
+            "recent_execution": aggregate_usage,
+        }
+
+    async def _run_cloud_check(self):
+        self._findings.clear()
+        self._cloud_empty_keys.clear()
+        pool = self.plugin._key_pool
+        candidates = pool.retired - {meta.get("key_id") for meta in self.plugin.sandbox_sessions.values()}
+        try:
+            findings, incomplete, incomplete_reasons, empty_keys = await asyncio.wait_for(self._cloud.scan(), timeout=24)
+        except asyncio.TimeoutError:
+            raise PanelError("cloud_timeout", "云端核对超时，请稍后重试。", 504) from None
+        rows = []
+        labels = {key: f"Key #{index + 1}" for index, key in enumerate(pool._order)}
+        alias_getter = getattr(pool, "alias", None)
+        aliases = {
+            key: self._public_text(alias_getter(key), 40) if callable(alias_getter) else ""
+            for key in pool._order
+        }
+        for finding in findings:
+            kind, session, key, sandbox_id, state, target = finding
+            public_id = self._public_text(sandbox_id, 256)
+            ref = ""
+            repairable_target = kind == "unconfirmed_missing" or (sandbox_id and public_id == sandbox_id)
+            if target and repairable_target and not self._busy(session):
+                ref = secrets.token_hex(32)
+                self._findings[ref] = finding
+            rows.append({"kind": kind, "session": self._public_text(session), "key_label": labels.get(key, ""),
+                         "key_alias": aliases.get(key, ""), "sandbox_id": public_id, "cloud_state": state,
+                         "finding_ref": ref})
+        self._findings_until = time.monotonic() + 300
+        self._cloud_empty_keys = candidates & empty_keys
+        return {
+            "findings": rows,
+            "incomplete_keys": [labels[key] for key in incomplete],
+            "incomplete_details": [
+                {"key_label": labels[key], "key_alias": aliases.get(key, ""),
+                 "reason": incomplete_reasons.get(key, "network")}
+                for key in incomplete
+            ],
+        }
+
+    async def _management(self, data):
+        self._ensure_running()
+        action = data["action"]
+        plugin = self.plugin
+        usage = plugin._usage
+        invalid = PanelError("invalid_body", "操作请求格式无效。", 422)
+        if action == "history":
+            session, key_ref, result, page = (data[name] for name in ("session", "key_ref", "result", "page"))
+            if (not isinstance(session, str) or (session and not _HISTORY_SESSION.fullmatch(session))
+                    or not isinstance(key_ref, str) or (key_ref and not _HEX_TOKEN.fullmatch(key_ref))
+                    or result not in ("", "success", "failure", "timeout")
+                    or type(page) is not int or not 0 <= page <= 100000):
+                raise invalid
+            rows, more, keys = usage.history(session, key_ref, result, page)
+            return {"rows": [{"started": ts, "session": ref, "key_ref": key, "result": outcome,
+                              "seconds": duration, "reused": reused}
+                             for ts, ref, key, outcome, duration, reused in rows], "more": more, "keys": keys}
+        if action == "diagnostics":
+            return self._diagnostics()
+        if action == "set_key":
+            ref, retired = data["key_ref"], data["retired"]
+            if not isinstance(ref, str) or not _HEX_TOKEN.fullmatch(ref) or type(retired) is not bool:
+                raise invalid
+            pool = plugin._key_pool
+            key = next((key for key in pool._order if self._key_ref(key) == ref), None)
+            if key is None:
+                raise PanelError("key_missing", "该 Key 已不存在，请刷新面板。", 404)
+            if self._cloud_lock.locked():
+                raise PanelError("cloud_busy", "已有云端核对或处理正在进行，请稍后再试。")
+            self._cloud_empty_keys.discard(key)
+            usage.set_retired(key, retired)
+            if retired:
+                pool.retired.add(key)
+            else:
+                pool.retired.discard(key)
+            return {"retired": retired}
+        if action == "set_group":
+            group, scope, admission = (data[name] for name in ("group", "scope", "admission"))
+            if (not self._valid_group(group) or scope not in ("inherit", "session", "group_member", "disabled")
+                    or admission not in ("inherit", "all") or (scope == "disabled" and admission != "inherit")):
+                raise invalid
+            if group in plugin._active_groups:
+                raise PanelError("group_busy", "该群还有操作进行中，请稍后保存。")
+            plugin.set_group_rule(group, scope, admission)
+            return {"saved": True}
+        if self._cloud_lock.locked():
+            raise PanelError("cloud_busy", "已有云端核对或处理正在进行，请稍后再试。")
+        async with self._cloud_lock:
+            if action == "cloud_check":
+                return await self._run_cloud_check()
+            ref = data["finding_ref"]
+            if data["confirm"] is not True or not isinstance(ref, str) or not _HEX_TOKEN.fullmatch(ref):
+                raise invalid
+            finding = self._findings.get(ref) if time.monotonic() < self._findings_until else None
+            if finding is None:
+                raise PanelError("cloud_stale_target", "核对结果已失效，请重新核对。")
+            try:
+                await self._cloud.repair(finding)
+            except CloudTargetChanged:
+                raise PanelError("cloud_stale_target", "核对结果已失效，请重新核对。") from None
+            self._findings.pop(ref, None)
+            return {"repaired": True}
+
     async def handle_action(self, request):
         try:
             self._authorize(request)
@@ -471,20 +755,14 @@ class WebPanel:
                 raise PanelError("method_not_allowed", "此接口仅支持 POST。", 405)
             data = await self._action_body(request)
             self._ensure_running()
+            if data["action"] in _MANAGEMENT_FIELDS:
+                is_readonly = data["action"] in _READONLY_MANAGEMENT_ACTIONS
+                data = await self._run_action(object(), self._management(data), readonly=is_readonly)
+                return self._reply(data)
             session_id = self._target(data)
             if self._busy(session_id):
                 raise PanelError("session_busy", "该会话正在执行或清理，请稍后刷新；操作不会排队。")
-            task = asyncio.create_task(self._perform(session_id, data))
-            self._tasks[session_id] = task
-
-            def finished(completed):
-                if self._tasks.get(session_id) is completed:
-                    self._tasks.pop(session_id, None)
-                if not completed.cancelled():
-                    completed.exception()
-
-            task.add_done_callback(finished)
-            return self._reply(await asyncio.shield(task))
+            return self._reply(await self._run_action(session_id, self._perform(session_id, data)))
         except PanelError as exc:
             return self._reply(error=exc)
         except SandboxBusyError:

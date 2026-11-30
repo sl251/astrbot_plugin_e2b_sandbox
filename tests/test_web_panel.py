@@ -14,10 +14,11 @@ import time
 import types
 import unittest
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from helpers import FakeSDK, FakeSandbox, Query, State, load_main
+from helpers import Event, FakeSDK, FakeSandbox, Query, State, TestDirectory, load_main
 
 main = load_main()
 panel_module = importlib.import_module("sandbox_plugin_test.web_panel")
@@ -104,6 +105,8 @@ class FakeRequest:
 class WebPanelTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         FakeSDK.reset()
+        directory = TestDirectory()
+        self.addCleanup(directory.cleanup)
         self.context = types.SimpleNamespace(add_llm_tools=lambda *tools: None, registered_web_apis=[])
 
         def register(route, handler, methods, desc):
@@ -116,7 +119,7 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "AsyncSandbox", FakeSDK),
             patch.object(main, "SandboxQuery", Query),
             patch.object(main, "SandboxState", State),
-            patch.object(main.SessionStoreMixin, "_get_plugin_data_dir", lambda plugin: ROOT / "webui"),
+            patch.object(main, "get_astrbot_data_path", lambda: directory.name),
             patch.object(main.SessionStoreMixin, "_load_sandbox_sessions", lambda plugin: None),
             patch.object(main.SessionStoreMixin, "_save_sandbox_sessions", lambda plugin: None),
         ]
@@ -168,6 +171,372 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
 
     def code(self, response):
         return response.content.get("data", {}).get("code")
+
+    async def manage(self, action, **fields):
+        return await self.panel.handle_action(FakeRequest("POST", {"action": action, **fields}))
+
+    async def test_cloud_check_waits_for_confirmation_and_revalidates_ownership(self):
+        stale, stale_box = await self.existing("expired")
+        session, box = await self.existing("mismatch")
+        box.state = State.PAUSED
+        await self.existing("missing-key", owner=False)
+        FakeSDK.boxes.pop(stale_box.sandbox_id)
+        installation = self.plugin._usage.installation_id
+        orphan = FakeSandbox("orphan", {"plugin": main.PLUGIN_NAME, "installation": installation, "request_id": "a" * 32})
+        unrelated = FakeSandbox("unrelated", {**orphan.metadata, "installation": "another-deployment"})
+        FakeSDK.boxes.update({row.sandbox_id: row for row in (orphan, unrelated)})
+        response = await self.manage("cloud_check")
+        self.assertEqual(response.status_code, 200)
+        findings = {row["kind"]: row for row in response.content["data"]["findings"]}
+        self.assertEqual(set(findings), {"expired", "mismatch", "key_missing", "orphan"})
+        self.assertFalse(findings["key_missing"]["finding_ref"])
+        self.assertIn(stale, self.plugin.sandbox_sessions)
+        self.assertEqual(FakeSDK.connect_count + FakeSDK.kill_count + FakeSDK.pause_count, 0)
+
+        orphan_ref = findings["orphan"]["finding_ref"]
+        orphan.metadata["installation"] = "another-deployment"
+        self.assertEqual(self.code(await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=True)), "cloud_stale_target")
+        orphan.metadata["installation"] = installation
+        self.assertEqual((await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=False)).status_code, 422)
+        self.assertEqual(FakeSDK.kill_count, 0)
+        for kind in ("mismatch", "expired", "orphan"):
+            response = await self.manage("cloud_repair", finding_ref=findings[kind]["finding_ref"], confirm=True)
+            self.assertEqual(response.status_code, 200)
+        self.assertNotIn(stale, self.plugin.sandbox_sessions)
+        self.assertEqual(self.plugin.sandbox_sessions[session]["status"], "paused")
+        self.assertNotIn(orphan.sandbox_id, FakeSDK.boxes)
+        self.assertIn(unrelated.sandbox_id, FakeSDK.boxes)
+        self.assertEqual(FakeSDK.connect_count, 0)
+
+    async def test_retired_keys_keep_bound_sandboxes_and_survive_reload(self):
+        event = Event("owner")
+        session, box = await self.existing(event.unified_msg_origin, status="paused")
+        for key in self.panel.snapshot()["keys"]:
+            self.assertEqual((await self.manage("set_key", key_ref=key["key_ref"], retired=True)).status_code, 200)
+        owner, unused = self.panel.snapshot()["keys"]
+        self.assertFalse(owner["can_remove"])
+        self.assertFalse(unused["can_remove"])
+        self.plugin.sandbox_sessions["pending"] = {"key_id": self.plugin._key_pool._order[1], "request_id": "pending"}
+        try:
+            self.assertFalse(self.panel.snapshot()["keys"][1]["can_remove"])
+        finally:
+            del self.plugin.sandbox_sessions["pending"]
+        self.assertIn("停止分配", await self.plugin.create_session_sandbox(Event("new")))
+        self.assertIn(box.sandbox_id, await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(FakeSDK.create_count, 0)
+        other = main.Main(self.context, {"e2b_api_keys": list(reversed(list(self.plugin._key_pool._keys.values())))})
+        try:
+            self.assertEqual(other._key_pool.retired, set(other._key_pool._order))
+            self.assertEqual(other._web_panel.snapshot()["keys"][0]["key_ref"], unused["key_ref"])
+        finally:
+            await other.terminate()
+        await self.plugin.kill_session_sandbox(event)
+        orphan = FakeSandbox("retired-orphan", {"plugin": main.PLUGIN_NAME,
+                            "installation": self.plugin._usage.installation_id, "request_id": "a" * 32})
+        FakeSDK.boxes[orphan.sandbox_id] = orphan
+        check = await self.manage("cloud_check")
+        self.assertFalse(self.panel.snapshot()["keys"][0]["can_remove"])
+        finding = next(row for row in check.content["data"]["findings"] if row["kind"] == "orphan")
+        self.assertEqual((await self.manage("cloud_repair", finding_ref=finding["finding_ref"], confirm=True)).status_code, 200)
+        self.assertFalse(self.panel.snapshot()["keys"][0]["can_remove"])
+        await self.manage("cloud_check")
+        self.assertTrue(self.panel.snapshot()["keys"][0]["can_remove"])
+        self.panel._findings_until = 0
+        self.assertFalse(self.panel.snapshot()["keys"][0]["can_remove"])
+
+    async def test_retiring_key_while_creation_waits_skips_that_key(self):
+        pool = self.plugin._key_pool
+        first, second = pool._order
+        candidates_ready = asyncio.Event()
+        candidates = pool.candidates
+
+        async def ordered_candidates():
+            selected = await candidates()
+            candidates_ready.set()
+            return selected
+
+        with patch.object(pool, "candidates", ordered_candidates):
+            async with pool.creation_lock(first):
+                creation = asyncio.create_task(self.plugin.create_session_sandbox(Event()))
+                await asyncio.wait_for(candidates_ready.wait(), timeout=3)
+                response = await self.manage("set_key", key_ref=self.panel._key_ref(first), retired=True)
+            self.assertIn("Created sandbox", await asyncio.wait_for(creation, timeout=3))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(FakeSDK.create_count, 1)
+        self.assertEqual(next(iter(self.plugin.sandbox_sessions.values()))["key_id"], second)
+
+    async def test_usage_limit_blocks_activation_but_not_pause_or_kill(self):
+        self.plugin.config.update(user_daily_calls=1)
+        event = Event("budget-test")
+        self.assertIn("Created sandbox", await self.plugin.create_session_sandbox(event))
+        self.assertIn("调用次数已达上限", await self.plugin.run_python_code(event, "print(1)"))
+        self.assertIn("Sandbox paused.", await self.plugin.pause_session_sandbox(event))
+        self.assertIn("调用次数已达上限", await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(FakeSDK.connect_count, 0)
+        await self.plugin.kill_session_sandbox(event)
+        self.assertEqual(FakeSDK.kill_count, 1)
+
+    async def test_resume_accounting_failure_restores_paused_record(self):
+        event = Event("resume-accounting")
+        session, box = await self.existing(event.unified_msg_origin, status="paused")
+        previous = dict(self.plugin.sandbox_sessions[session])
+        saves = []
+        with (patch.object(self.plugin, "_save_sandbox_sessions",
+                           side_effect=lambda: saves.append(dict(self.plugin.sandbox_sessions[session])) or True),
+              patch.object(self.plugin._usage, "commit_admit", side_effect=RuntimeError("database is locked"))):
+            self.assertIn("database is locked", await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(self.plugin.sandbox_sessions[session], previous)
+        self.assertEqual([row["status"] for row in saves], ["starting", "paused"])
+        self.assertEqual(saves[-1], previous)
+        self.assertNotIn(session, self.plugin._capacity.occupied)
+        self.assertFalse(self.plugin._pending_runtime)
+        self.assertEqual(FakeSDK.connect_count, 0)
+        self.assertIn(box.sandbox_id, await self.plugin.resume_session_sandbox(event))
+
+    async def test_group_scope_with_host_unique_session(self):
+        group = "test:GroupMessage:8848"
+        first, second = Event("alice"), Event("bob")
+        for event in (first, second):
+            event.unified_msg_origin = f"test:GroupMessage:{event.user}_8848"
+            event.message_obj.group_id = "8848"
+        old_session, old_box = await self.existing(first.unified_msg_origin, status="paused")
+        await self.manage("set_group", group=group, scope="session", admission="inherit")
+        self.assertEqual(self.plugin._get_session_id(first), self.plugin._get_session_id(second))
+        self.assertNotIn(old_box.sandbox_id, await self.plugin.create_session_sandbox(second))
+        self.assertEqual(self.plugin.sandbox_sessions[old_session]["status"], "paused")
+        await self.manage("set_group", group=group, scope="group_member", admission="inherit")
+        self.assertNotEqual(self.plugin._get_session_id(first), self.plugin._get_session_id(second))
+        await self.plugin.create_session_sandbox(first)
+        snapshot = self.panel.snapshot()
+        self.assertIn(group, snapshot["known_groups"])
+        member = next(row for row in snapshot["sessions"] if row["session_label"] == self.plugin._get_session_id(first))
+        self.assertFalse(member["legacy_scope"])
+
+    async def test_runtime_budget_caps_cloud_timeout_and_reserves_inflight_creation(self):
+        self.plugin.config["global_daily_runtime"] = 5
+        FakeSDK.create_gate = asyncio.Event()
+        create = FakeSDK.create
+        timeouts = []
+        started = asyncio.Event()
+
+        async def capture_create(timeout=None, lifecycle=None, **kwargs):
+            timeouts.append(timeout)
+            started.set()
+            return await create(timeout=timeout, lifecycle=lifecycle, **kwargs)
+
+        now = datetime(2026, 11, 5, 15, tzinfo=timezone.utc).timestamp()
+        with patch.object(FakeSDK, "create", capture_create), patch.object(time, "time", return_value=now):
+            first = asyncio.create_task(self.plugin.create_session_sandbox(Event("first")))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                result = await self.plugin.create_session_sandbox(Event("second"))
+                self.assertIn("运行时长已达上限", result)
+                self.assertEqual(timeouts, [5])
+            finally:
+                FakeSDK.create_gate.set()
+                await first
+
+    async def test_resume_caps_cloud_timeout_even_when_local_pause_is_stale(self):
+        event = Event("externally-resumed")
+        _, box = await self.existing(event.unified_msg_origin, status="paused")
+        box.state = State.RUNNING
+        box.set_timeout = AsyncMock()
+        self.plugin.config["global_daily_runtime"] = 5
+        now = datetime(2026, 11, 5, 15, tzinfo=timezone.utc).timestamp()
+        with (patch.object(FakeSDK, "connect", wraps=FakeSDK.connect) as connect,
+              patch.object(time, "time", return_value=now)):
+            self.assertIn(box.sandbox_id, await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(connect.call_args.kwargs["timeout"], 5)
+        box.set_timeout.assert_awaited_once_with(5)
+
+    async def test_execution_history_excludes_upload_from_code_time(self):
+        async def upload(*args):
+            await asyncio.sleep(0.05)
+            return []
+
+        with patch.object(self.plugin, "_stage_pending_files", side_effect=upload):
+            await self.plugin.run_python_code(Event("timing"), "print('ok')")
+        start, elapsed, code_start, code_elapsed = self.plugin._usage.db.execute(
+            "SELECT started, duration, code_started, code_duration FROM history WHERE result = 'success'"
+        ).fetchone()
+        self.assertGreaterEqual(code_start - start, 0.04)
+        self.assertGreaterEqual(elapsed - code_elapsed, 0.04)
+
+    async def test_cloud_running_reconciliation_counts_group_and_pauses_at_limit(self):
+        event = Event("owner")
+        event.unified_msg_origin = "test:GroupMessage:8848"
+        session, box = await self.existing(event.unified_msg_origin, status="paused")
+        self.plugin.config.update(group_daily_runtime=10, idle_pause_seconds=60)
+        now = datetime(2026, 11, 5, 15, tzinfo=timezone.utc).timestamp()
+        box.state = State.RUNNING
+        box.end_at = datetime.fromtimestamp(now + 600, timezone.utc)
+        with patch.object(time, "time", return_value=now):
+            self.plugin.sandbox_sessions[session]["last_active"] = now
+            await self.plugin.get_session_sandbox_status(event)
+        with patch.object(time, "time", return_value=now + 12):
+            self.assertIn("群聊运行时长已达上限", self.plugin._usage.check_admit(*self.plugin._usage_subjects(event)))
+            await self.plugin._maintain_sessions()
+        self.assertEqual(box.state, State.PAUSED)
+        self.assertNotIn(session, self.plugin._capacity.occupied)
+
+    async def test_group_rule_switch_does_not_restore_previous_scope_or_access(self):
+        self.plugin.config.update(enable_user_whitelist=True, user_whitelist=["user"])
+        first, second = Event(), Event("nonmember")
+        group = "test:GroupMessage:known-group"
+        for event in (first, second):
+            event.unified_msg_origin = group
+        await self.plugin.remember_session_files(second)
+        self.assertIn(group, self.panel.snapshot()["known_groups"])
+        session, box = await self.existing(group, status="paused")
+        self.plugin.generated_files[session] = [{"name": "private-file", "size": 1, "remote_path": "/home/user/private-file"}]
+        result = await self.manage("set_group", group=group, scope="group_member", admission="all")
+        self.assertEqual(result.status_code, 200)
+        self.assertNotEqual(self.plugin._get_session_id(first), self.plugin._get_session_id(second))
+        self.assertEqual(await self.plugin.e2b_list_files(first), "No generated files are currently cached for this session.")
+        self.assertTrue(self.plugin._is_user_allowed(second))
+        self.assertFalse(self.plugin._is_user_allowed(Event("nonmember")))
+        async with self.plugin._group_operation(first, self.plugin._get_session_id(first)):
+            result = await self.manage("set_group", group=group, scope="disabled", admission="inherit")
+            self.assertEqual(self.code(result), "group_busy")
+        result = await self.manage("set_group", group=group, scope="disabled", admission="inherit")
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("已停用", await self.plugin.e2b_send_file(second))
+        result = await self.manage("set_group", group=group, scope="inherit", admission="inherit")
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(self.panel.snapshot()["group_rules"])
+        self.assertFalse(self.plugin._is_user_allowed(second))
+        self.assertNotEqual(self.plugin._get_session_id(first), session)
+        self.assertIn(box.sandbox_id, FakeSDK.boxes)
+        self.assertEqual(FakeSDK.kill_count, 0)
+
+    async def test_execution_history_is_filtered_and_diagnostics_are_aggregate_only(self):
+        event = Event("personal-identifier")
+        code = "print('private code marker')"
+        await self.plugin.run_python_code(event, code)
+        box = next(iter(FakeSDK.boxes.values()))
+        box.run_error = asyncio.TimeoutError()
+        await self.plugin.run_python_code(event, "print(2)")
+        key = self.panel.snapshot()["keys"][0]["key_ref"]
+        data = (await self.manage("history", session="", key_ref=key, result="timeout", page=0)).content["data"]
+        self.assertEqual(len(data["rows"]), 1)
+        self.assertEqual(data["rows"][0]["reused"], 1)
+        ref = data["rows"][0]["session"]
+        data = (await self.manage("history", session=ref, key_ref="", result="", page=0)).content["data"]
+        self.assertEqual([row["result"] for row in data["rows"]], ["timeout", "success"])
+        response = await self.manage("diagnostics")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content["data"]["recent_execution"]["day"]["count"], 2)
+        encoded = json.dumps(response.content)
+        for secret in (code, event.user, key, box.sandbox_id, *self.plugin._key_pool._keys.values()):
+            self.assertNotIn(secret, encoded)
+        self.assertTrue(response.content["data"]["versions"]["python"])
+        self.assertTrue(response.content["data"]["runtime"]["sdk_capabilities"]["list_query"])
+
+    async def test_busy_rejection_does_not_consume_quota_cooldown_or_record_failure(self):
+        self.plugin.config.update(
+            user_daily_calls=1,
+            user_cooldown_seconds=60,
+            max_running_sandboxes=1,
+            max_queue_size=0,
+        )
+        self.plugin._capacity.occupied.add("busy-occupant")
+        event = Event("busy-user")
+        before = self.plugin._usage.overview()["day"]
+        busy_reply = await self.plugin.run_python_code(event, "print(1)")
+        self.assertIn("Busy:", busy_reply)
+        after_busy = self.plugin._usage.overview()["day"]
+        self.assertEqual(after_busy["count"], before["count"])
+        self.assertEqual(after_busy["failure"], before["failure"])
+
+        # 释放槽位后立即重试必须正常执行，证明之前的排队繁忙未误扣调用次数与冷却
+        self.plugin._capacity.occupied.discard("busy-occupant")
+        ok_reply = await self.plugin.run_python_code(event, "print(2)")
+        self.assertIn("STDOUT:", ok_reply)
+        self.assertEqual(self.plugin._usage.overview()["day"]["success"], 1)
+        self.assertEqual(self.plugin._usage.overview()["day"]["failure"], 0)
+
+    async def test_non_ascii_platform_group_rules_known_platforms_and_legacy_scope(self):
+        self.context.get_config = lambda: {
+            "platform": [
+                {"id": "小鱼QQ", "type": "aiocqhttp", "enable": True},
+                {"id": "disabled_plat", "type": "telegram", "enable": False},
+            ]
+        }
+        group = "小鱼QQ:GroupMessage:8848"
+        ev = Event("u1")
+        ev.unified_msg_origin = group
+        await self.plugin.remember_session_files(ev)
+        snap = self.panel.snapshot()
+        self.assertIn(group, snap["known_groups"])
+        self.assertIn({"id": "小鱼QQ", "type": "aiocqhttp"}, snap["known_platforms"])
+        self.assertNotIn("disabled_plat", [p["id"] for p in snap["known_platforms"]])
+
+        session, _ = await self.existing(group, status="paused")
+        self.assertFalse(self.panel.snapshot()["sessions"][0]["legacy_scope"])
+        res = await self.manage("set_group", group=group, scope="group_member", admission="all")
+        self.assertEqual(res.status_code, 200)
+        self.assertTrue(self.panel.snapshot()["sessions"][0]["legacy_scope"])
+
+        # 重载后已记录的已知群聊仍可恢复
+        other = main.Main(self.context, dict(self.plugin.config))
+        try:
+            self.assertIn(group, other._web_panel.snapshot()["known_groups"])
+        finally:
+            await other.terminate()
+
+    async def test_cloud_check_unconfirmed_missing_cleanup_and_incomplete_reason(self):
+        old_created = time.time() - 300
+        self.plugin.sandbox_sessions["ghost-session"] = {
+            "sandbox_id": "",
+            "request_id": "b" * 32,
+            "key_id": self.plugin._key_pool._order[0],
+            "status": "unknown",
+            "created_at": old_created,
+            "last_active": old_created,
+        }
+        self.plugin._capacity.occupied.add("ghost-session")
+        check = await self.manage("cloud_check")
+        self.assertEqual(check.status_code, 200)
+        findings = {row["kind"]: row for row in check.content["data"]["findings"]}
+        self.assertIn("unconfirmed_missing", findings)
+        ref = findings["unconfirmed_missing"]["finding_ref"]
+        self.assertTrue(ref)
+        repaired = await self.manage("cloud_repair", finding_ref=ref, confirm=True)
+        self.assertEqual(repaired.status_code, 200)
+        self.assertNotIn("ghost-session", self.plugin.sandbox_sessions)
+        self.assertNotIn("ghost-session", self.plugin._capacity.occupied)
+
+        # 缺失 Key 的 set_key 必须返回独立 key_missing 码，避免文案误称“目标会话”
+        missing_key = await self.manage("set_key", key_ref="0" * 64, retired=True)
+        self.assertEqual(missing_key.status_code, 404)
+        self.assertEqual(self.code(missing_key), "key_missing")
+
+        # 列表失败时返回脱敏失败类别
+        async def fail_inventory(key_id, tags):
+            raise asyncio.TimeoutError()
+
+        with patch.object(self.plugin, "_cloud_inventory", fail_inventory):
+            failed = await self.manage("cloud_check")
+        self.assertEqual(failed.status_code, 200)
+        details = failed.content["data"]["incomplete_details"]
+        self.assertTrue(details)
+        self.assertTrue(all(item["reason"] == "timeout" for item in details))
+
+    async def test_readonly_cloud_check_is_cancelled_quickly_on_close(self):
+        started = asyncio.Event()
+
+        async def slow_scan():
+            started.set()
+            await asyncio.sleep(30)
+            return [], [], {}
+
+        with patch.object(self.panel._cloud, "scan", slow_scan):
+            req = asyncio.create_task(self.manage("cloud_check"))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            t0 = time.monotonic()
+            await self.panel.close()
+            self.assertLess(time.monotonic() - t0, 2.0)
+            await asyncio.gather(req, return_exceptions=True)
 
     async def test_registered_route_shape_and_authentication(self):
         with patch.object(panel_module, "import_module", side_effect=lambda name: self.web if name == "astrbot.api.web" else ContractJWT):
@@ -889,10 +1258,30 @@ const emit = (data) => {
     assert.equal(error.code, 'session_busy');
   }
 
+  const cloudStale = client.act({action: 'cloud_repair'});
+  emit({
+    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[2].value.requestId,
+    ok: false, error: '核对结果已失效，请重新核对。',
+  });
+  try { await cloudStale; assert.fail('must reject'); } catch (error) {
+    assert.equal(error.code, 'cloud_stale_target');
+    assert.ok(error.message.includes('重新核对'));
+  }
+
+  const keyMissing = client.act({action: 'set_key'});
+  emit({
+    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[3].value.requestId,
+    ok: false, error: '该 Key 已不存在，请刷新面板。',
+  });
+  try { await keyMissing; assert.fail('must reject'); } catch (error) {
+    assert.equal(error.code, 'key_missing');
+    assert.ok(error.message.includes('Key 已不存在'));
+  }
+
   // 非白名单未知错误（即使包含白名单前缀）也必须严格折叠脱敏
   const unknown = client.act({action: 'kill'});
   emit({
-    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[2].value.requestId,
+    channel: 'astrbot-plugin-page', kind: 'response', requestId: posted[4].value.requestId,
     ok: false, error: '请先登录 AstrBot WebUI。 Traceback /secret/key',
   });
   try { await unknown; assert.fail('must reject'); } catch (error) {
@@ -1083,14 +1472,18 @@ class FakeEl {
 
 const ids = [
   'refresh-button', 'auto-refresh', 'poll-state', 'theme-toggle', 'theme-label',
-  'notice-bar', 'notice', 'retry-button', 'tab-sessions', 'tab-keys', 'tab-keys-dot',
-  'tabpanel-sessions', 'tabpanel-keys', 'view-switch-wrap', 'sessions-region',
+  'notice-bar', 'notice', 'retry-button',
+  'tab-monitor', 'tab-sessions', 'tab-groups', 'tab-keys', 'tab-keys-dot',
+  'tabpanel-monitor', 'tabpanel-sessions', 'tabpanel-groups', 'tabpanel-keys',
+  'goto-sessions', 'goto-keys', 'view-switch-wrap', 'sessions-region',
   'session-list', 'session-search', 'status-filter', 'previous-page', 'next-page',
-  'page-label', 'key-list', 'kpi-running-card', 'kpi-keys-card', 'confirm-dialog',
+  'page-label', 'key-list', 'confirm-dialog',
   'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
 ];
 const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
 els.get('status-filter').value = 'all';
+els.get('tabpanel-sessions').hidden = true;
+els.get('tabpanel-groups').hidden = true;
 els.get('tabpanel-keys').hidden = true;
 const docEl = new FakeEl('html');
 const metaScheme = new FakeEl('meta');
@@ -1192,14 +1585,21 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
   const cooldownBar = keyCard.children[2].children[0];
   assert.equal(cooldownBar.style.width, '60%');
 
-  // 4. Tab 切换与视图切换器显隐联动
-  els.get('tab-keys').dispatch('click');
+  // 4. 四页签切换与视图切换器显隐联动（默认在 monitor，仅在 sessions 显示视图切换器）
+  assert.equal(els.get('tabpanel-monitor').hidden, false);
   assert.equal(els.get('tabpanel-sessions').hidden, true);
+  assert.equal(els.get('view-switch-wrap').hidden, true);
+  els.get('tab-keys').dispatch('click');
+  assert.equal(els.get('tabpanel-monitor').hidden, true);
   assert.equal(els.get('tabpanel-keys').hidden, false);
   assert.equal(els.get('view-switch-wrap').hidden, true);
-  els.get('kpi-running-card').dispatch('click');
+  els.get('tab-groups').dispatch('click');
+  assert.equal(els.get('tabpanel-groups').hidden, false);
+  assert.equal(els.get('tabpanel-keys').hidden, true);
+  els.get('goto-sessions').dispatch('click');
   assert.equal(els.get('tabpanel-sessions').hidden, false);
-  assert.equal(els.get('status-filter').value, 'running');
+  assert.equal(els.get('tabpanel-groups').hidden, true);
+  assert.equal(els.get('view-switch-wrap').hidden, false);
   console.log('redesign regression assertions passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """
@@ -1209,6 +1609,340 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("redesign regression assertions passed", result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node unavailable; management UI check skipped")
+    def test_management_ui_usage_history_groups_cloud_check_dialog_and_diagnostics(self):
+        script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+class FakeEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this.id = id;
+    this.children = [];
+    this.attributes = {};
+    this.listeners = new Map();
+    this.className = '';
+    this.hidden = false;
+    this.disabled = false;
+    this.checked = true;
+    this.value = '';
+    this.open = false;
+    this.returnValue = '';
+    this.isConnected = true;
+    this.style = {};
+    this._text = '';
+  }
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v); }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k]; }
+  removeAttribute(k) { delete this.attributes[k]; }
+  appendChild(child) {
+    if (child && child._isFragment) this.children.push(...child.children);
+    else this.children.push(child);
+    return child;
+  }
+  replaceChildren(...nodes) { this.children = []; for (const n of nodes) this.appendChild(n); }
+  addEventListener(name, fn, opts) {
+    if (!this.listeners.has(name)) this.listeners.set(name, []);
+    this.listeners.get(name).push({fn, once: Boolean(opts && opts.once)});
+  }
+  dispatch(name, ev = {}) {
+    const list = (this.listeners.get(name) || []).slice();
+    const event = {preventDefault: () => {}, ...ev};
+    for (const item of list) {
+      if (item.once) {
+        const arr = this.listeners.get(name);
+        const idx = arr.indexOf(item);
+        if (idx >= 0) arr.splice(idx, 1);
+      }
+      item.fn(event);
+    }
+  }
+  focus() {}
+  click() {}
+  remove() {}
+  showModal() { this.open = true; }
+  close(val) {
+    if (val !== undefined) this.returnValue = String(val);
+    this.open = false;
+    this.dispatch('close');
+  }
+}
+
+const ids = [
+  'refresh-button', 'refresh-label', 'auto-refresh', 'poll-state', 'notice-bar', 'notice',
+  'tab-monitor', 'tab-sessions', 'tab-groups', 'tab-keys', 'tab-keys-dot', 'tab-groups-count',
+  'tabpanel-monitor', 'tabpanel-sessions', 'tabpanel-groups', 'tabpanel-keys',
+  'strip-instances', 'strip-policy', 'strip-billing', 'strip-runtime-note',
+  'monitor-health-chip', 'monitor-health-text', 'window-day', 'window-week', 'usage-window',
+  'kpi-exec-title', 'kpi-exec-rate', 'kpi-exec-split', 'ring-exec',
+  'kpi-util-tag', 'kpi-util-split', 'ring-util',
+  'kpi-lat-avg', 'kpi-lat-p95', 'kpi-lat-p50', 'kpi-lat-max', 'kpi-lat-track',
+  'kpi-cost-card',
+  'trend-title', 'trend-time', 'trend-calls', 'trend-meta', 'chart-trend', 'trend-legend', 'trend-range-note',
+  'latency-meta', 'chart-latency', 'latency-range-note',
+  'split-title', 'split-bar', 'split-legend', 'split-idle-note', 'key-load-grid',
+  'session-list', 'session-search', 'status-filter', 'session-sort', 'page-size',
+  'previous-page', 'next-page', 'page-label', 'page-summary', 'key-list',
+  'confirm-dialog', 'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
+  'sessions-section', 'count-total', 'pill-count-all', 'pill-count-running', 'pill-count-paused', 'pill-count-busy',
+  'capacity-used', 'capacity-limit', 'capacity-free', 'capacity-queue', 'capacity-timeout',
+  'capacity-progress', 'capacity-pending', 'last-updated', 'session-summary', 'key-count',
+  'toast', 'toast-text', 'toast-close',
+  'history-panel', 'history-win-tag', 'history-count-tag', 'history-preview', 'history-toggle-text',
+  'history-form', 'history-session', 'history-key', 'history-result', 'history-result-pills',
+  'history-search', 'history-reset', 'history-rows', 'history-prev', 'history-next', 'history-page',
+  'cloud-check', 'cloud-check-label', 'cloud-drawer', 'cloud-summary', 'cloud-dismiss', 'cloud-findings',
+  'known-groups-bar', 'known-groups-chips', 'group-add-btn', 'group-rules',
+  'group-dialog', 'group-dialog-title', 'group-dialog-close', 'group-cancel', 'group-form',
+  'group-known', 'group-platform', 'group-platform-list', 'group-name',
+  'group-scope', 'group-admission', 'group-admission-field', 'group-save',
+  'export-diagnostics', 'export-diagnostics-label',
+  'management-confirm', 'management-confirm-title', 'management-confirm-message',
+  'management-confirm-meta', 'management-cancel', 'management-approve',
+];
+const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
+els.get('status-filter').value = 'all';
+els.get('usage-window').value = 'day';
+els.get('group-scope').value = 'session';
+els.get('group-admission').value = 'all';
+els.get('cloud-drawer').hidden = true;
+els.get('history-reset').hidden = true;
+els.get('tabpanel-sessions').hidden = true;
+els.get('tabpanel-groups').hidden = true;
+els.get('tabpanel-keys').hidden = true;
+const docEl = new FakeEl('html');
+const bodyEl = new FakeEl('body');
+const fakeDoc = {
+  hidden: false, documentElement: docEl, body: bodyEl, activeElement: null,
+  getElementById: (id) => els.get(id) || null,
+  createElement: (tag) => new FakeEl(tag),
+  createDocumentFragment: () => ({_isFragment: true, children: [], appendChild(c) { this.children.push(c); }}),
+  addEventListener: () => {},
+  querySelector: () => null,
+};
+
+function collectText(node) {
+  if (!node) return '';
+  return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
+}
+
+let copiedText = '';
+let cloudResolve = null;
+const actions = [];
+class PanelClientError extends Error {
+  constructor(code, message) { super(message); this.code = code; }
+}
+const snapshotPayloads = [
+  {
+    source: 'local_tracking_only',
+    generated_at: 1700000000,
+    counts: {total: 1, running: 0, paused: 1, unknown: 0, busy: 0},
+    capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12, idle_pause_seconds: 600},
+    limits: {whitelist_enabled: true, monthly_budget_usd: 20},
+    keys: [{label: 'Key #1', alias: '主力号', key_ref: '1'.repeat(64), bound_sessions: 1, pending_creations: 0, cooldown_seconds: 0, retired: true, can_remove: false, available: false}],
+    sessions: [{session_ref: 'a'.repeat(64), session_label: 'default:GroupMessage:123', sandbox_id: 'sbx-1', version: 'b'.repeat(64), status: 'paused', key_label: 'Key #1', key_alias: '主力号', owner_known: true, legacy_scope: true, can_pause: false, can_kill: true}],
+    usage: {
+      day: {
+        count: 3, success: 2, failure: 1, timeout: 0,
+        average_seconds: 1.5, p50_seconds: 1.2, p95_seconds: 2.1, max_seconds: 2.2,
+        success_rate: 2/3, reuse_rate: 0.5,
+        exec_seconds: 60, billed_seconds: 150, idle_seconds: 90, active_ratio: 0.4,
+        trend: [
+          {ts: 1699996400, success: 1, timeout: 0, failure: 0, exec_seconds: 20, idle_seconds: 30},
+          {ts: 1700000000, success: 1, timeout: 0, failure: 1, exec_seconds: 40, idle_seconds: 60},
+        ],
+        keys: [{key_ref: '1'.repeat(64), count: 3, success: 2, timeout: 0, failure: 1}],
+      },
+      week: {
+        count: 5, success: 4, failure: 1, timeout: 0,
+        average_seconds: 1.2, p50_seconds: 1.0, p95_seconds: 2.0, max_seconds: 2.2,
+        success_rate: 0.8, reuse_rate: 0.6,
+        exec_seconds: 100, billed_seconds: 160, idle_seconds: 60, active_ratio: 0.625,
+        trend: [{ts: 1699920000, success: 4, timeout: 0, failure: 1, exec_seconds: 100, idle_seconds: 60}],
+        keys: [{key_ref: '1'.repeat(64), count: 5, success: 4, timeout: 0, failure: 1}],
+      },
+      recent: [
+        {started: 1699999000, seconds: 1.2, result: 'success'},
+        {started: 1699999500, seconds: 2.2, result: 'failure'},
+      ],
+      runtime_seconds: 1800,
+      month_runtime_seconds: 1800,
+      today_runtime_seconds: 600,
+      hourly_usd: 0.1656,
+      billing_preset: 'e2b_2c4g',
+      monthly_budget_usd: 20,
+      estimated_total_usd: 5.0,
+      estimated_month_usd: 4.5,
+      estimated_today_usd: 1.2,
+    },
+    group_rules: [{group: '小鱼QQ:GroupMessage:8848', scope: 'group_member', admission: 'all'}],
+    known_groups: ['default:GroupMessage:123'],
+    known_platforms: [{id: 'default', type: 'aiocqhttp'}],
+  },
+  // 第二次刷新：有费率但未设预算
+  {
+    source: 'local_tracking_only',
+    generated_at: 1700000060,
+    counts: {total: 1, running: 0, paused: 1, unknown: 0, busy: 0},
+    capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12, idle_pause_seconds: 600},
+    limits: {whitelist_enabled: true, monthly_budget_usd: 0},
+    keys: [{label: 'Key #1', alias: '主力号', key_ref: '1'.repeat(64), bound_sessions: 1, pending_creations: 0, cooldown_seconds: 0, retired: false, can_remove: false, available: true}],
+    sessions: [],
+    usage: {
+      day: {count: 1, success: 1, failure: 0, timeout: 0, average_seconds: 1.0, exec_seconds: 60, billed_seconds: 100, idle_seconds: 40, active_ratio: 0.6, trend: [], keys: []},
+      week: {count: 1, success: 1, failure: 0, timeout: 0, average_seconds: 1.0, exec_seconds: 60, billed_seconds: 100, idle_seconds: 40, active_ratio: 0.6, trend: [], keys: []},
+      recent: [],
+      runtime_seconds: 3600, month_runtime_seconds: 3600, today_runtime_seconds: 600,
+      hourly_usd: 0.1656, billing_preset: 'e2b_2c4g', monthly_budget_usd: 0,
+      estimated_total_usd: 0.1656, estimated_month_usd: 0.1656, estimated_today_usd: 0.0276,
+    },
+    group_rules: [], known_groups: [], known_platforms: [],
+  },
+  // 第三次刷新：未开启计费（hourly_usd = 0）
+  {
+    source: 'local_tracking_only',
+    generated_at: 1700000120,
+    counts: {total: 0, running: 0, paused: 0, unknown: 0, busy: 0},
+    capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12, idle_pause_seconds: 600},
+    limits: {whitelist_enabled: false, monthly_budget_usd: 0},
+    keys: [], sessions: [],
+    usage: {
+      day: {count: 0, success: 0, failure: 0, timeout: 0, average_seconds: null, exec_seconds: 0, billed_seconds: 0, idle_seconds: 0, active_ratio: null, trend: [], keys: []},
+      week: {count: 0, success: 0, failure: 0, timeout: 0, average_seconds: null, exec_seconds: 0, billed_seconds: 0, idle_seconds: 0, active_ratio: null, trend: [], keys: []},
+      recent: [],
+      runtime_seconds: 7200, month_runtime_seconds: 3600, today_runtime_seconds: 300,
+      hourly_usd: 0, billing_preset: 'off', monthly_budget_usd: 0,
+      estimated_total_usd: null, estimated_month_usd: null, estimated_today_usd: null,
+    },
+    group_rules: [], known_groups: [], known_platforms: [],
+  },
+];
+let snapIdx = 0;
+
+const fakeWin = {
+  document: fakeDoc, HTMLElement: FakeEl, parent: {},
+  navigator: {clipboard: {writeText: async (txt) => { copiedText = txt; }}},
+  AstrBotPluginView: {ready: async () => ({pluginName: 'astrbot_plugin_e2b_sandbox', isDark: false})},
+  E2BPanelBridge: {
+    PanelClientError,
+    createClient: () => ({
+      getSnapshot: async () => snapshotPayloads[Math.min(Math.max(0, snapIdx++ - 1), snapshotPayloads.length - 1)],
+      act: (body) => {
+        actions.push(body);
+        if (body.action === 'cloud_check') {
+          return new Promise((resolve) => { cloudResolve = resolve; });
+        }
+        if (body.action === 'history') {
+          return Promise.resolve({
+            rows: [{started: 1700000000, session: 'a'.repeat(24), key_ref: '1'.repeat(64), result: 'success', seconds: 1.2, reused: 1}],
+            more: false,
+            keys: ['1'.repeat(64)],
+          });
+        }
+        if (body.action === 'diagnostics') {
+          return Promise.resolve({versions: {plugin: '1.6.0', python: '3.12.13'}});
+        }
+        if (body.action === 'cloud_repair') {
+          return Promise.reject(new PanelClientError('cloud_stale_target', '核对结果已失效，请重新核对。'));
+        }
+        return Promise.resolve({saved: true});
+      },
+      destroy: () => {},
+    }),
+  },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 2, clearInterval: () => {},
+  addEventListener: () => {},
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
+  window: fakeWin, document: fakeDoc, HTMLElement: FakeEl, AbortController,
+  Date, Math, Number, String, Array, Object, Promise, Error, Set, Map,
+});
+
+(async () => {
+  await new Promise((r) => setTimeout(r, 20));
+  // 1. 监控页 KPI、运行/空载时间比、有预算态费用卡、趋势切换与退役 Key 红点/旧作用域徽章
+  assert.equal(els.get('history-count-tag').textContent, '3 条');
+  assert.equal(els.get('kpi-exec-split').textContent, '2 / 0 / 1');
+  assert.equal(els.get('kpi-util-tag').textContent, '空载偏高');
+  assert.ok(els.get('kpi-util-split').textContent.includes('1分'));
+  assert.ok(collectText(els.get('kpi-cost-card')).includes('本月预算'));
+  assert.ok(els.get('trend-title').textContent.includes('运行与空载'));
+  els.get('trend-calls').dispatch('click');
+  assert.ok(els.get('trend-title').textContent.includes('执行次数'));
+  assert.equal(els.get('key-count').textContent, '0 / 1 可用');
+  assert.equal(els.get('tab-keys-dot').hidden, false);
+  const statusBadges = els.get('session-list').children[0].children[1].children[0].children.map((c) => c.textContent);
+  assert.ok(statusBadges.includes('旧作用域'));
+
+  // 2. 启动慢速 cloud_check 期间，独立折叠执行历史与诊断导出仍可并发完成（不被单锁吞掉）
+  els.get('cloud-check').dispatch('click');
+  assert.equal(els.get('cloud-check').disabled, true);
+  els.get('history-panel').open = true;
+  els.get('history-panel').dispatch('toggle');
+  assert.equal(els.get('history-toggle-text').textContent, '收起记录');
+  els.get('export-diagnostics').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(els.get('history-rows').children.length, 1);
+  assert.ok(copiedText.includes('"python": "3.12.13"'));
+
+  // 3. cloud_check 返回异常项并打开确认弹窗；收到 cloud_stale_target 后自动清空过期修复按钮
+  cloudResolve({
+    findings: [{kind: 'orphan', session: '', key_label: 'Key #1', key_alias: '主力号', sandbox_id: 'sbx-orphan', cloud_state: 'paused', finding_ref: 'f'.repeat(64)}],
+    incomplete_keys: [],
+    incomplete_details: [],
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(snapIdx, 2); // 核对完成后刷新本地快照，更新 Key 的移除提示。
+  assert.equal(els.get('cloud-drawer').hidden, false);
+  const repairBtn = els.get('cloud-findings').children[0].children[1].children[0];
+  repairBtn.dispatch('click');
+  assert.equal(els.get('management-confirm').open, true);
+  assert.ok(els.get('management-approve').className.includes('btn--flat-danger'));
+  els.get('management-confirm').close('confirm');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(els.get('management-confirm').returnValue, '');
+  assert.equal(els.get('toast-text').textContent, '核对结果已失效，请重新核对。');
+  // 失效后该项不再渲染修复按钮
+  assert.equal(els.get('cloud-findings').children[0].children.length, 1);
+
+  // 4. 独立群聊规则页签：快捷添加芯片、唯一平台自动预填、非 ASCII 平台规则渲染
+  els.get('tab-groups').dispatch('click');
+  assert.equal(els.get('tabpanel-groups').hidden, false);
+  assert.equal(els.get('known-groups-bar').hidden, false);
+  assert.equal(els.get('known-groups-chips').children.length, 1);
+  assert.ok(els.get('group-rules').children[0].children[0].children[1].textContent.includes('小鱼QQ'));
+  els.get('group-add-btn').dispatch('click');
+  assert.equal(els.get('group-dialog').open, true);
+  assert.equal(els.get('group-platform').value, 'default');
+  els.get('group-cancel').dispatch('click');
+  assert.equal(els.get('group-dialog').open, false);
+
+  // 5. 自适应费用卡切换：有费率无预算 -> 未开计费（仅显示计费时长）
+  els.get('refresh-button').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const noBudgetText = collectText(els.get('kpi-cost-card'));
+  assert.ok(noBudgetText.includes('本月预估') && noBudgetText.includes('未设预算'));
+  assert.equal(els.get('kpi-util-tag').textContent, '较高效');
+
+  els.get('refresh-button').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const offBillingText = collectText(els.get('kpi-cost-card'));
+  assert.ok(offBillingText.includes('本月计费时长') && offBillingText.includes('按秒累计'));
+  assert.equal(els.get('strip-billing').hidden, true);
+  console.log('management UI assertions passed');
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"""
+        node = shutil.which("node")
+        assert node is not None
+        result = subprocess.run([node, "-e", script, str(DASHBOARD / "panel.js")],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("management UI assertions passed", result.stdout)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from astrbot.api import FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent
 
 from .runtime_capacity import SandboxBusyError
+from .usage_store import UsageLimitReached
 
 
 def sandbox_action(method):
@@ -19,6 +20,8 @@ def sandbox_action(method):
             return await method(self, *args, **kwargs)
         except SandboxBusyError as exc:
             return f"Busy: {exc} Do not retry immediately in this turn."
+        except UsageLimitReached as exc:
+            return str(exc)
         except Exception as exc:
             logger.error(f"[E2B] {method.__name__} failed: {self._key_pool.redact(traceback.format_exc())}")
             return f"Error: {self._key_pool.redact(exc)}"

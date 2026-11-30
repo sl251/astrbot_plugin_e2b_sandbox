@@ -23,7 +23,8 @@ from .constants import (
 from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
-from .utils import shlex_quote
+from .usage_store import UsageLimitReached
+from .utils import config_get, shlex_quote
 
 # 反向映射：用于远端快速调用 importlib.util.find_spec 检测包是否已预装，避免每次无谓启动 pip
 _PACKAGE_TO_MODULE = {pkg: mod for mod, pkg in IMPORT_PACKAGE_MAP.items()}
@@ -72,9 +73,9 @@ class ExecutorMixin:
         if self._sandbox_sdk is None:
             return "Error: self._sandbox_sdk class not found."
 
-        exec_timeout = self._safe_int(self.config.get("timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
+        exec_timeout = self._safe_int(config_get(self.config, "timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
         output_limit = self._safe_int(
-            self.config.get("max_output_length"),
+            config_get(self.config, "max_output_length"),
             DEFAULT_OUTPUT_LIMIT,
             minimum=200,
             maximum=MAX_RESULT_LIMIT,
@@ -88,9 +89,17 @@ class ExecutorMixin:
         streamed_results = []
         before_snapshot = {}
         completed = False
-        auto_pause = auto_pause is not False or self.config.get("allow_keep_running", False) is not True
+        history_started = None
+        elapsed_from = None
+        key_id = ""
+        reused = None
+        outcome = "failure"
+        finished = None
+        code_started = None
+        code_duration = None
+        auto_pause = auto_pause is not False or config_get(self.config, "allow_keep_running", False) is not True
 
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, event):
             stage = "sandbox activation"
             try:
                 pending_files = self._get_pending_files(event)
@@ -112,12 +121,23 @@ class ExecutorMixin:
                 current_hash = hashlib.md5(hash_source.encode("utf-8")).hexdigest()
                 if self._is_duplicate_execution(session_id, current_hash):
                     return "SYSTEM WARNING: Duplicate code execution intercepted."
+                denied = self._usage.check_admit(*self._usage_subjects(event))
+                if denied:
+                    return denied
+                history_started = time.time()
+                elapsed_from = time.monotonic()
+                previous = dict(self.sandbox_sessions.get(session_id, {}))
+                key_id = previous.get("key_id", "")
                 sandbox, sandbox_meta, sandbox_notice = await self._get_or_create_session_sandbox(
                     event=event,
                     template=template,
                     timeout=sandbox_lifespan,
                     create_if_missing=True,
+                    session_id=session_id,
+                    charge_call=True,
                 )
+                key_id = sandbox_meta.get("key_id", "")
+                reused = bool(previous and previous.get("sandbox_id") == sandbox_meta["sandbox_id"])
                 self.generated_files[session_id] = []
                 if sandbox_notice:
                     llm_feedback.append(f"[System Notification] {sandbox_notice}")
@@ -143,16 +163,21 @@ class ExecutorMixin:
                 self.code_hashes[session_id] = current_hash
                 self.code_hash_timestamps[session_id] = time.time()
                 logger.info("[E2B] Running user code...")
-                execution = await asyncio.wait_for(
-                    sandbox.run_code(
-                        full_code,
-                        on_stdout=lambda msg: streamed_stdout.append(self._stringify_output(msg)),
-                        on_stderr=lambda msg: streamed_stderr.append(self._stringify_output(msg)),
-                        on_result=lambda result: streamed_results.append(result),
-                        timeout=exec_timeout,
-                    ),
-                    timeout=exec_timeout + 5,
-                )
+                code_started = time.time()
+                code_timer = time.monotonic()
+                try:
+                    execution = await asyncio.wait_for(
+                        sandbox.run_code(
+                            full_code,
+                            on_stdout=lambda msg: streamed_stdout.append(self._stringify_output(msg)),
+                            on_stderr=lambda msg: streamed_stderr.append(self._stringify_output(msg)),
+                            on_result=lambda result: streamed_results.append(result),
+                            timeout=exec_timeout,
+                        ),
+                        timeout=exec_timeout + 5,
+                    )
+                finally:
+                    code_duration = time.monotonic() - code_timer
                 logger.info("[E2B] Execution finished.")
 
                 stdout_text = self._merge_chunks(streamed_stdout)
@@ -215,6 +240,7 @@ class ExecutorMixin:
                     status="running",
                 )
 
+                finished = time.monotonic()
                 pause_summary = "Sandbox kept running."
                 if auto_pause:
                     paused = await self._finish_pause(session_id, sandbox)
@@ -229,6 +255,9 @@ class ExecutorMixin:
                 result_text = self._truncate(result_text, output_limit)
 
                 completed = True
+                outcome = "failure" if execution_error else "success"
+                if execution_error and getattr(execution_error, "name", "") in ("TimeoutError", "TimeoutException"):
+                    outcome = "timeout"
                 directives = ["[SYSTEM COMMAND: Execution Complete."]
                 if sent_images:
                     directives.append("Generated chart(s) have already been delivered to the user.")
@@ -248,18 +277,35 @@ class ExecutorMixin:
                     + "\n".join(directives)
                 )
             except asyncio.CancelledError:
+                if sandbox is None:
+                    history_started = None
                 logger.warning("[E2B] Task cancelled; attempting to pause the sandbox.")
                 raise
-            except SandboxBusyError:
+            except (SandboxBusyError, UsageLimitReached):
+                # 队列繁忙或触发用量/冷却上限属于准入拒绝，不应计入代码执行失败率
+                history_started = None
                 raise
             except asyncio.TimeoutError:
+                outcome = "timeout"
                 if stage == "code execution":
                     return f"Error: Execution timed out (>{exec_timeout}s)."
                 return f"E2B {stage} timed out. Sandbox state will be reconciled before retry."
             except Exception as exc:
+                if type(exc).__name__ in ("TimeoutException", "SandboxTimeoutError"):
+                    outcome = "timeout"
+                    if stage == "code execution":
+                        return f"Error: Execution timed out (>{exec_timeout}s)."
                 logger.error(f"[E2B] Execution Exception: {self._key_pool.redact(traceback.format_exc())}")
                 return f"Runtime Error: {self._key_pool.redact(exc)}"
             finally:
+                if history_started is not None:
+                    try:
+                        key_id = self.sandbox_sessions.get(session_id, {}).get("key_id", key_id)
+                        self._usage.record(history_started, session_id, key_id, outcome,
+                                           (finished or time.monotonic()) - elapsed_from, reused,
+                                           code_started=code_started, code_duration=code_duration)
+                    except Exception:
+                        logger.warning("[E2B] Could not record execution history.")
                 if sandbox is not None and not completed:
                     await self._finish_pause(session_id, sandbox)
 

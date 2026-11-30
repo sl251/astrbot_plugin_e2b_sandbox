@@ -99,7 +99,10 @@ class SecurityBoundaryTests(unittest.IsolatedAsyncioTestCase):
             }
             files = self.plugin._extract_event_files(event)
             self.assertTrue(files[0].get("_untrusted_raw"))
-            with self.assertRaises(ValueError):
+            # The harness can clone the repository under the system temp directory.
+            with patch.object(media_handler.tempfile, "gettempdir", return_value=self.directory.name), \
+                 patch.object(media_handler, "_SAFE_CACHE_DIR_HINTS", {"test-attachment-cache"}), \
+                 self.assertRaises(ValueError):
                 await self.plugin._resolve_file_payload(event, files[0])
         finally:
             outside_dir.unlink(missing_ok=True)
@@ -307,8 +310,28 @@ class ConfigAndPanelEnhancementTests(unittest.TestCase):
     def test_conf_schema_and_metadata_keys_and_defaults_are_aligned(self):
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         meta_text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
-        for key in schema:
+        # 所有旧版平铺配置键必须保留在顶层，避免 AstrBot 升级时按 schema 删除用户既有配置
+        for legacy_key in (
+            "e2b_api_keys", "e2b_api_key", "proxy", "sandbox_scope",
+            "enable_user_whitelist", "user_whitelist", "timeout", "max_output_length",
+            "default_template", "prefer_e2b_for_code", "hide_restricted_local_tools",
+            "max_running_sandboxes", "max_queue_size", "queue_wait_timeout",
+            "allow_keep_running", "idle_pause_seconds", "max_upload_file_size_mb",
+            "max_return_file_size_mb", "paused_sandbox_retention_hours",
+            "file_retention_hours", "execution_history_days",
+            "user_daily_calls", "group_daily_calls", "user_daily_runtime",
+            "group_daily_runtime", "user_cooldown_seconds", "group_cooldown_seconds",
+            "global_daily_runtime", "estimated_hourly_usd", "monthly_budget_usd",
+        ):
+            self.assertIn(legacy_key, schema, f"_conf_schema.json 顶层缺少既有配置键 {legacy_key}")
+        for key, item in schema.items():
             self.assertIn(f"  {key}:", meta_text, f"metadata.yaml 缺少配置键 {key}")
+            if isinstance(item, dict) and isinstance(item.get("condition"), dict):
+                for cond_key in item["condition"]:
+                    self.assertIn(cond_key, schema, f"condition 引用了不存在的配置键 {cond_key}")
+            if isinstance(item, dict) and item.get("type") == "object":
+                for sub_key in item.get("items", {}):
+                    self.assertIn(f"      {sub_key}:", meta_text, f"metadata.yaml 缺少分组子键 {key}.{sub_key}")
         self.assertRegex(meta_text, r'version:\s*"\d+\.\d+\.\d+"')
 
     @unittest.skipUnless(shutil.which("node"), "Node unavailable; IME & view mode check skipped")
@@ -356,7 +379,7 @@ const ids = [
   'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'fill-kill-id', 'kill-match-hint',
   'action-feedback', 'sessions-section', 'sessions-region', 'view-table-btn', 'view-card-btn',
   'confirm-title', 'confirm-description', 'confirm-session', 'confirm-sandbox', 'confirm-key',
-  'pause-ack-label', 'kill-input-label', 'slot-matrix', 'scope-badge'
+  'pause-ack-label', 'kill-input-label', 'capacity-used', 'capacity-limit', 'scope-badge'
 ];
 const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
 els.get('status-filter').value = 'all';
@@ -414,8 +437,9 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
 });
 (async () => {
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(els.get('scope-badge').textContent, '群聊按成员独立隔离');
-  assert.equal(els.get('slot-matrix').children.length, 3);
+  assert.equal(els.get('scope-badge').textContent, '成员独立');
+  assert.equal(els.get('capacity-used').textContent, '1');
+  assert.equal(els.get('capacity-limit').textContent, '3');
 
   // 测试表格/卡片视图切换
   els.get('view-card-btn').dispatch('click');

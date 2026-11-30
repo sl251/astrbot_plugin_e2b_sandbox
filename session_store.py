@@ -18,6 +18,7 @@ from .constants import (
     DEFAULT_TEMPLATE,
     PLUGIN_NAME,
 )
+from .utils import config_get
 
 
 class SessionStoreMixin:
@@ -41,7 +42,7 @@ class SessionStoreMixin:
             for session_id, meta in loaded.items():
                 if not isinstance(session_id, str) or not isinstance(meta, dict):
                     raise ValueError("Invalid session record.")
-                for name in ("sandbox_id", "key_id", "request_id", "template", "status"):
+                for name in ("sandbox_id", "key_id", "request_id", "template", "status", "group_id", "usage_user"):
                     if name in meta and not isinstance(meta[name], str):
                         raise ValueError("Invalid session identity or status.")
                 if not (meta.get("sandbox_id") or meta.get("request_id")):
@@ -92,7 +93,7 @@ class SessionStoreMixin:
         return lock
 
     def _normalize_user_whitelist(self):
-        raw_value = self.config.get("user_whitelist", [])
+        raw_value = config_get(self.config, "user_whitelist", [])
         if isinstance(raw_value, str):
             entries = re.split(r"[\r\n,]+", raw_value)
         elif isinstance(raw_value, list):
@@ -112,7 +113,12 @@ class SessionStoreMixin:
         )
 
     def _is_user_allowed(self, event: AstrMessageEvent):
-        if self.config.get("enable_user_whitelist", True) is False:
+        scope, admission, _ = self._group_rule(event)
+        if scope == "disabled":
+            return False
+        if admission == "all":
+            return True
+        if config_get(self.config, "enable_user_whitelist", True) is False:
             return True
         whitelist = self._normalize_user_whitelist()
         if not whitelist:
@@ -122,6 +128,8 @@ class SessionStoreMixin:
     def _get_user_access_denied_message(self, event: AstrMessageEvent):
         if self._is_user_allowed(event):
             return ""
+        if self._group_rule(event)[0] == "disabled":
+            return "本群已停用云沙箱。"
         return (
             "Access denied: the current user is not in user_whitelist. "
             f"User ID: {self._get_user_id(event)}"
@@ -134,7 +142,7 @@ class SessionStoreMixin:
         return (time.time() - last_time) < DEFAULT_DUPLICATE_EXEC_WINDOW_SECONDS
 
     def _effective_template(self, template: str = ""):
-        return str(template or self.config.get("default_template", DEFAULT_TEMPLATE) or "").strip()
+        return str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
 
     def _extract_sandbox_id(self, sandbox):
         for attr in ("sandbox_id", "id"):
@@ -157,6 +165,8 @@ class SessionStoreMixin:
         request_id: str = "",
         key_id: str = "",
         require_persist: bool = False,
+        group_id: str = "",
+        usage_user: str = "",
     ):
         previous = self.sandbox_sessions.get(session_id, {})
         self.sandbox_sessions[session_id] = {
@@ -169,6 +179,9 @@ class SessionStoreMixin:
             # 旧版记录未保存创建时间；恢复重连不是新建，保持为 0（未知）而不伪造最近时间
             "created_at": previous.get("created_at", 0) if previous else time.time(),
         }
+        for name, value in (("group_id", group_id), ("usage_user", usage_user)):
+            if value or previous.get(name):
+                self.sandbox_sessions[session_id][name] = value or previous[name]
         if self._save_sandbox_sessions() is False and require_persist:
             # 此时尚未向云端发出激活请求，回滚内存记录并保持磁盘原文件不变
             if previous:
@@ -177,8 +190,14 @@ class SessionStoreMixin:
                 self.sandbox_sessions.pop(session_id, None)
             raise RuntimeError("Cannot persist E2B activation intent; activation was not sent.")
 
-    def _delete_sandbox_session(self, session_id: str):
+    def _delete_sandbox_session(self, session_id: str, *, require_persist=False):
         removed = self.sandbox_sessions.pop(session_id, None)
+        if self._save_sandbox_sessions() is False and require_persist:
+            if removed is not None:
+                self.sandbox_sessions[session_id] = removed
+            raise RuntimeError("Cannot persist sandbox record removal.")
+        if removed:
+            self._stop_runtime(session_id)
         if isinstance(removed, dict) and removed.get("sandbox_id"):
             verified = getattr(self, "_verified_sandbox_packages", None)
             if isinstance(verified, dict):
@@ -189,7 +208,6 @@ class SessionStoreMixin:
         uploaded = getattr(self, "uploaded_session_files", None)
         if isinstance(uploaded, dict):
             uploaded.pop(session_id, None)
-        self._save_sandbox_sessions()
 
     def _evict_session_memory_cache(self, session_id: str):
         """统一释放单个已无活跃沙箱会话的内存缓存。"""
@@ -235,15 +253,102 @@ class SessionStoreMixin:
             return True
         return ":GroupMessage:" in str(base_origin or "")
 
-    def _get_session_id(self, event: AstrMessageEvent):
-        base = (
+    def _base_origin(self, event):
+        return str(
             getattr(event, "unified_msg_origin", None)
             or getattr(event, "session_id", None)
             or event.get_sender_id()
         )
-        scope = str(getattr(self, "config", {}).get("sandbox_scope", DEFAULT_SANDBOX_SCOPE) or DEFAULT_SANDBOX_SCOPE).strip()
-        if scope == "group_member" and self._is_group_event(event, base):
+
+    def _default_scope(self):
+        value = str(config_get(self.config, "sandbox_scope") or "").strip()
+        return "group_member" if value == "group_member" else DEFAULT_SANDBOX_SCOPE
+
+    def _group_identity(self, event):
+        base = self._base_origin(event)
+        if not self._is_group_event(event, base):
+            return ""
+        message = getattr(event, "message_obj", None)
+        raw = getattr(message, "raw_message", None)
+        get_group_id = getattr(event, "get_group_id", None)
+        group = get_group_id() if callable(get_group_id) else None
+        group = group or getattr(message, "group_id", None) or (raw.get("group_id") if isinstance(raw, dict) else "")
+        platform, separator, _ = base.partition(":")
+        if group and separator:
+            return f"{platform}:GroupMessage:{group}"
+        return base
+
+    def _group_rule(self, event):
+        return getattr(self, "_group_rules", {}).get(self._group_identity(event), ("inherit", "inherit", 0))
+
+    def set_group_rule(self, group, scope, admission):
+        previous, _, epoch = self._group_rules.get(group, ("inherit", "inherit", 0))
+        default = self._default_scope()
+        if previous == "inherit":
+            epoch = max(epoch, self._default_scope_epoch)
+        changed_scope = (default if previous == "inherit" else previous) != (default if scope == "inherit" else scope)
+        epoch = self._usage.set_group(group, scope, admission, epoch, changed_scope)
+        self._group_rules[group] = (scope, admission, epoch)
+
+    def _effective_group_scope(self, group):
+        """计算群聊当前生效的隔离策略与作用域代次。"""
+        scope, _, epoch = getattr(self, "_group_rules", {}).get(group, ("inherit", "inherit", 0))
+        if scope == "inherit":
+            scope = self._default_scope()
+            epoch = max(epoch, getattr(self, "_default_scope_epoch", 0))
+        return scope, epoch
+
+    def _session_group(self, session_id, meta):
+        if meta.get("group_id"):
+            return meta["group_id"]
+        if ":GroupMessage:" not in session_id:
+            return ""
+        return session_id.split("#user:", 1)[0].split("#scope:", 1)[0]
+
+    def _is_legacy_group_session(self, session_id: str) -> bool:
+        """判断已有群聊沙箱记录是否属于切换隔离或停用前的旧作用域。"""
+        if ":GroupMessage:" not in str(session_id or ""):
+            return False
+        has_user = "#user:" in session_id
+        without_user = session_id.split("#user:", 1)[0]
+        _, sep, scope_part = without_user.partition("#scope:")
+        try:
+            session_epoch = int(scope_part) if sep else 0
+        except ValueError:
+            session_epoch = -1
+        group = self._session_group(session_id, self.sandbox_sessions.get(session_id, {}))
+        eff_scope, eff_epoch = self._effective_group_scope(group)
+        if eff_scope == "disabled":
+            return True
+        if session_epoch != eff_epoch:
+            return True
+        return (eff_scope == "group_member" and not has_user) or (eff_scope == "session" and has_user)
+
+    def _get_session_id(self, event: AstrMessageEvent):
+        base = self._group_identity(event)
+        if not base:
+            return self._base_origin(event)
+        scope, epoch = self._effective_group_scope(base)
+        if epoch:
+            base = f"{base}#scope:{epoch}"
+        if scope == "group_member":
             user_id = str(self._get_user_id(event) or "").strip()
             if user_id:
                 return f"{base}#user:{user_id}"
         return base
+
+    def _session_access_current(self, event, session_id):
+        return self._is_user_allowed(event) and self._get_session_id(event) == session_id
+
+    def _require_session_access(self, event, session_id):
+        if not self._session_access_current(event, session_id):
+            raise RuntimeError("群聊权限或隔离规则已变更，请重试。")
+
+    def _usage_subjects(self, event):
+        platform = self._base_origin(event).partition(":")[0]
+        user = self._get_user_id(event)
+        return (self._usage.ref("user", f"{platform}:{str(user).strip()}" if user else ""),
+                self._usage.ref("group", self._group_identity(event)))
+
+    def _session_usage_subjects(self, session_id, meta):
+        return meta.get("usage_user", ""), self._usage.ref("group", self._session_group(session_id, meta))

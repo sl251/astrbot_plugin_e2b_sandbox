@@ -34,6 +34,7 @@ from .tools import (
     SendFileTool,
     sandbox_action,
 )
+from .usage_store import UsageStore
 from .web_panel import WebPanel
 
 try:
@@ -74,24 +75,36 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         self._plugin_data_dir = self._get_plugin_data_dir()
         self._sandbox_state_path = self._plugin_data_dir / "sandbox_sessions.json"
         self._load_sandbox_sessions()
-        self._capacity = RuntimeCapacity(
-            occupied=(
-                session_id for session_id, meta in self.sandbox_sessions.items()
-                if meta.get("status") != "paused"
+        self._usage = UsageStore(self._plugin_data_dir / "management.sqlite3", self.config)
+        try:
+            self._usage.prune()
+            self._key_pool.retired = self._usage.retired_keys()
+            self._group_rules, self._default_scope_epoch = self._usage.load_groups(self._default_scope())
+            self._known_groups = dict.fromkeys(self._usage.load_known_groups())
+            self._active_groups = defaultdict(int)
+            self._pending_runtime = {}
+            self._capacity = RuntimeCapacity(
+                occupied=(
+                    session_id for session_id, meta in self.sandbox_sessions.items()
+                    if meta.get("status") != "paused"
+                )
             )
-        )
-        self._creation_lock = asyncio.Lock()
-        self._next_creation_time = 0.0
-        self._maintenance_task = None
-        self._cleanup_tasks = set()
-        self._inflight_tasks = set()
-        self._operation_completions = set()
-        self._session_cleanup_tasks = {}
-        self._last_expired_cleanup = None
-        self._stopping = False
-        self._register_llm_tools()
-        # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
-        self._web_panel = WebPanel(self)
+            self._creation_lock = asyncio.Lock()
+            self._next_creation_time = 0.0
+            self._maintenance_task = None
+            self._cleanup_tasks = set()
+            self._inflight_tasks = set()
+            self._operation_completions = set()
+            self._session_cleanup_tasks = {}
+            self._last_expired_cleanup = None
+            self._last_usage_cleanup = time.monotonic()
+            self._stopping = False
+            self._register_llm_tools()
+            # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
+            self._web_panel = WebPanel(self)
+        except BaseException:
+            self._usage.close()
+            raise
 
     async def initialize(self):
         await super().initialize()
@@ -101,7 +114,10 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         # 先停止接收面板新请求，再等待沙箱管理器排空进行中的锁内操作并收尾暂停
         self._stopping = True
         await self._web_panel.close()
-        await super().terminate()
+        try:
+            await super().terminate()
+        finally:
+            self._usage.close()
 
     def _track_task(self, task, bucket):
         bucket.add(task)
@@ -142,22 +158,37 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
 
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def remember_session_files(self, event: AstrMessageEvent):
+        group = self._group_identity(event)
+        if group:
+            is_new_group = group not in self._known_groups
+            self._known_groups[group] = None
+            if len(self._known_groups) > 500:
+                self._known_groups.pop(next(iter(self._known_groups)))
+            if is_new_group:
+                try:
+                    self._usage.remember_group(group)
+                except Exception:
+                    logger.warning("[E2B] Could not persist known group identity.")
         if not self._is_user_allowed(event):
             return
 
+        session_id = self._get_session_id(event)
         await self._cleanup_expired_sessions()
+        if not self._session_access_current(event, session_id):
+            return
         self._mark_session_active(event)
         files = self._extract_event_files(event)
         if not files:
             return
 
         files = await self._hydrate_component_files(event, files)
+        if not self._session_access_current(event, session_id):
+            return
         now = time.time()
         for item in files:
             item["awaiting_upload"] = True
             item["cached_at"] = now
 
-        session_id = self._get_session_id(event)
         # 保留此前消息尚未上传且未同名冲突的待传附件，支持连续发送多份文档后再发文字提问
         existing_pending = [
             prev for prev in self.session_files.get(session_id, ())
@@ -181,12 +212,17 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, event):
+            denied = self._usage.check_admit(*self._usage_subjects(event))
+            if denied:
+                return denied
             _, sandbox_meta, notice = await self._get_or_create_session_sandbox(
                 event=event,
                 template=template,
                 timeout=DEFAULT_SANDBOX_TIMEOUT,
                 create_if_missing=True,
+                session_id=session_id,
+                charge_call=True,
             )
             message = notice or "Sandbox is ready."
             return (
@@ -206,11 +242,17 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, event):
+            if session_id in self.sandbox_sessions:
+                denied = self._usage.check_admit(*self._usage_subjects(event))
+                if denied:
+                    return denied
             sandbox, sandbox_meta, notice = await self._get_or_create_session_sandbox(
                 event=event,
                 timeout=DEFAULT_SANDBOX_TIMEOUT,
                 create_if_missing=False,
+                session_id=session_id,
+                charge_call=True,
             )
             if sandbox is None:
                 return "No sandbox exists for this session. Call e2b_sandbox_create or e2b_sandbox_run_python_code first."
@@ -230,7 +272,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, event):
             sandbox_meta = self.sandbox_sessions.get(session_id)
             if not sandbox_meta:
                 return "No sandbox exists for this session."
@@ -257,7 +299,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, event):
             sandbox_meta = self.sandbox_sessions.get(session_id)
             if not sandbox_meta:
                 return "No sandbox exists for this session."
@@ -275,7 +317,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, event):
             await self._refresh_session_state(session_id)
         sandbox_meta = self.sandbox_sessions.get(session_id)
         if not sandbox_meta or not sandbox_meta.get("sandbox_id"):
@@ -364,9 +406,10 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         if signature in self.sent_file_signatures[session_id]:
             return f"File already sent in this session: {selected['name']}"
 
-        await self._send_local_file(event, local_path)
-        if signature:
-            self.sent_file_signatures[session_id].add(signature)
+        async with self._group_operation(event, session_id):
+            await self._send_local_file(event, local_path)
+            if signature:
+                self.sent_file_signatures[session_id].add(signature)
         return f"Sent file to user: {selected['name']}"
 
     @filter.on_llm_request()
@@ -375,7 +418,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         denied_message = self._get_user_access_denied_message(event)
         if denied_message:
             req.system_prompt += (
-                "\n\n[System Notice] The E2B sandbox tools are disabled for this user by user_whitelist. "
+                "\n\n[System Notice] The E2B sandbox tools are disabled for this user or group. "
                 "Do not call any E2B tools in this conversation."
             )
             return
