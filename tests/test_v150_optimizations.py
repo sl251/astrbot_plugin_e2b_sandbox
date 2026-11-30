@@ -310,8 +310,25 @@ class ConfigAndPanelEnhancementTests(unittest.TestCase):
     def test_conf_schema_and_metadata_keys_and_defaults_are_aligned(self):
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         meta_text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
+        # 所有旧版平铺配置键必须保留在顶层，避免 AstrBot 升级时按 schema 删除用户既有配置
+        for legacy_key in (
+            "e2b_api_keys", "e2b_api_key", "proxy", "sandbox_scope",
+            "enable_user_whitelist", "user_whitelist", "timeout", "max_output_length",
+            "default_template", "prefer_e2b_for_code", "hide_restricted_local_tools",
+            "max_running_sandboxes", "max_queue_size", "queue_wait_timeout",
+            "allow_keep_running", "idle_pause_seconds", "max_upload_file_size_mb",
+            "max_return_file_size_mb", "paused_sandbox_retention_hours",
+            "file_retention_hours", "execution_history_days",
+            "user_daily_calls", "group_daily_calls", "user_daily_runtime",
+            "group_daily_runtime", "user_cooldown_seconds", "group_cooldown_seconds",
+            "global_daily_runtime", "estimated_hourly_usd", "monthly_budget_usd",
+        ):
+            self.assertIn(legacy_key, schema, f"_conf_schema.json 顶层缺少既有配置键 {legacy_key}")
         for key, item in schema.items():
             self.assertIn(f"  {key}:", meta_text, f"metadata.yaml 缺少配置键 {key}")
+            if isinstance(item, dict) and isinstance(item.get("condition"), dict):
+                for cond_key in item["condition"]:
+                    self.assertIn(cond_key, schema, f"condition 引用了不存在的配置键 {cond_key}")
             if isinstance(item, dict) and item.get("type") == "object":
                 for sub_key in item.get("items", {}):
                     self.assertIn(f"      {sub_key}:", meta_text, f"metadata.yaml 缺少分组子键 {key}.{sub_key}")
