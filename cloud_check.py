@@ -1,0 +1,165 @@
+"""Manual, read-only cloud comparison with separately confirmed repairs."""
+
+import asyncio
+import re
+from collections import Counter
+
+from .constants import PLUGIN_NAME, SANDBOX_API_TIMEOUT
+
+_REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+class CloudTargetChanged(Exception):
+    pass
+
+
+class CloudCheck:
+    def __init__(self, plugin):
+        self.plugin = plugin
+
+    @property
+    def installation(self):
+        return self.plugin._usage.installation_id
+
+    def _owned(self, info):
+        tags = getattr(info, "metadata", None) or {}
+        request_id = tags.get("request_id", "")
+        return (tags.get("plugin") == PLUGIN_NAME
+                and tags.get("installation") == self.installation
+                and isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id) is not None)
+
+    @staticmethod
+    def _state(info):
+        value = getattr(info.state, "value", info.state)
+        return value if value in ("running", "paused") else "unknown"
+
+    def _matches(self, info, meta):
+        tags = getattr(info, "metadata", None) or {}
+        return bool(meta.get("request_id") and tags.get("plugin") == PLUGIN_NAME
+                    and tags.get("request_id") == meta["request_id"]
+                    and tags.get("installation", self.installation) == self.installation)
+
+    async def _info(self, key, sandbox_id):
+        try:
+            info = await self.plugin._call_sandbox_entrypoint(
+                self.plugin._sandbox_sdk.get_info,
+                {"sandbox_id": sandbox_id, **self.plugin._sdk_options(key_id=key)},
+                8, "get_info",
+            )
+        except Exception as exc:
+            if not self.plugin._is_sandbox_not_found(exc):
+                raise
+            return None
+        if getattr(info, "sandbox_id", None) != sandbox_id:
+            raise CloudTargetChanged
+        return info
+
+    async def scan(self):
+        plugin = self.plugin
+        pool = plugin._key_pool
+        records = {session: dict(meta) for session, meta in plugin.sandbox_sessions.items()}
+        bound_ids = {meta.get("sandbox_id") for meta in records.values() if meta.get("sandbox_id")}
+        requests = {meta.get("request_id") for meta in records.values() if meta.get("request_id")}
+        duplicates = Counter(meta.get("sandbox_id") for meta in records.values() if meta.get("sandbox_id"))
+        semaphore = asyncio.Semaphore(8)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 22
+
+        async def inventory(key):
+            async with semaphore:
+                remaining = min(8, deadline - loop.time())
+                if remaining <= 0:
+                    return key, {}, False
+                try:
+                    found, complete = await asyncio.wait_for(plugin._cloud_inventory(key, {}), timeout=remaining)
+                    return key, {box.sandbox_id: box for box in found}, complete
+                except Exception:
+                    return key, {}, False
+
+        inventories = await asyncio.gather(*(inventory(key) for key in pool._order))
+        per_key = {key: (boxes, complete) for key, boxes, complete in inventories}
+
+        async def inspect_local(session, meta):
+            key, sandbox_id = meta.get("key_id"), meta.get("sandbox_id")
+            if key not in per_key:
+                return ("key_missing", session, key, sandbox_id, "", None)
+            if sandbox_id and duplicates[sandbox_id] > 1:
+                return ("unverified", session, key, sandbox_id, "", None)
+            boxes, complete = per_key[key]
+            if not sandbox_id:
+                matching = [box for box in boxes.values() if self._matches(box, meta)]
+                if (complete and len(matching) == 1 and matching[0].sandbox_id not in bound_ids
+                        and self._state(matching[0]) in ("paused", "running")):
+                    box = matching[0]
+                    return ("unconfirmed", session, key, box.sandbox_id, self._state(box), meta)
+                return ("unverified", session, key, "", "", None)
+            info = boxes.get(sandbox_id)
+            if info is None:
+                async with semaphore:
+                    remaining = min(8, deadline - loop.time())
+                    if remaining <= 0:
+                        return ("unverified", session, key, sandbox_id, "", None)
+                    try:
+                        info = await asyncio.wait_for(self._info(key, sandbox_id), timeout=remaining)
+                    except Exception:
+                        return ("unverified", session, key, sandbox_id, "", None)
+            if info is None:
+                return ("expired", session, key, sandbox_id, "", meta)
+            if meta.get("request_id") and not self._matches(info, meta):
+                return ("unverified", session, key, sandbox_id, "", None)
+            state = self._state(info)
+            if state == "unknown":
+                return ("unverified", session, key, sandbox_id, state, None)
+            if state != meta.get("status"):
+                return ("mismatch", session, key, sandbox_id, state, meta)
+            return None
+
+        findings = await asyncio.gather(*(inspect_local(session, meta) for session, meta in records.items()))
+        seen = set()
+        for key, boxes, _ in inventories:
+            for sandbox_id, info in boxes.items():
+                if sandbox_id in bound_ids or sandbox_id in seen or not self._owned(info) or self._state(info) == "unknown":
+                    continue
+                request = info.metadata["request_id"]
+                if request in requests:
+                    continue
+                seen.add(sandbox_id)
+                findings.append(("orphan", "", key, sandbox_id, self._state(info), request))
+        return [row for row in findings if row is not None], [key for key, _, complete in inventories if not complete]
+
+    async def repair(self, finding):
+        kind, session, key, sandbox_id, expected_state, target = finding
+        if kind == "orphan":
+            info = await self._info(key, sandbox_id)
+            if (info is None or not self._owned(info) or info.metadata["request_id"] != target
+                    or self._state(info) != expected_state or self._is_bound(sandbox_id, target)):
+                raise CloudTargetChanged
+            await self.plugin._call_sandbox_entrypoint(
+                self.plugin._sandbox_sdk.kill,
+                {"sandbox_id": sandbox_id, **self.plugin._sdk_options(key_id=key)},
+                SANDBOX_API_TIMEOUT, "kill",
+            )
+            return
+
+        plugin = self.plugin
+        async with plugin._session_operation(session):
+            if plugin.sandbox_sessions.get(session) != target:
+                raise CloudTargetChanged
+            info = await self._info(key, sandbox_id)
+            meta = plugin.sandbox_sessions.get(session)
+            if meta != target or self._is_bound(sandbox_id, meta.get("request_id"), except_session=session):
+                raise CloudTargetChanged
+            if kind == "expired" and info is None:
+                plugin._delete_sandbox_session(session, require_persist=True)
+                plugin._evict_session_memory_cache(session)
+                await plugin._capacity.release(session)
+                return
+            if (info is None or self._state(info) != expected_state or expected_state not in ("running", "paused")
+                    or (meta.get("request_id") and not self._matches(info, meta))):
+                raise CloudTargetChanged
+            await plugin._apply_cloud_state(session, info, require_persist=True)
+
+    def _is_bound(self, sandbox_id, request, except_session=""):
+        return any(session != except_session and (meta.get("sandbox_id") == sandbox_id
+                   or (request and meta.get("request_id") == request))
+                   for session, meta in self.plugin.sandbox_sessions.items())

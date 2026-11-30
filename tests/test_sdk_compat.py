@@ -20,6 +20,7 @@ class SDKCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.plugin = main.Main(types.SimpleNamespace(add_llm_tools=lambda *tools: None), {})
 
     async def asyncTearDown(self):
+        await self.plugin.terminate()
         self.data_patch.stop()
         self.directory.cleanup()
 

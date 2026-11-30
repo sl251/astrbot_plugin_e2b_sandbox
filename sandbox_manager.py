@@ -7,6 +7,7 @@ import time
 import traceback
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
@@ -26,6 +27,7 @@ from .constants import (
     SANDBOX_API_TIMEOUT,
 )
 from .runtime_capacity import SandboxBusyError
+from .usage_store import UsageLimitReached
 
 
 class SandboxManagerMixin:
@@ -58,14 +60,29 @@ class SandboxManagerMixin:
             self._maintenance_task = asyncio.create_task(self._maintenance_loop())
 
     @asynccontextmanager
-    async def _session_operation(self, session_id):
+    async def _group_operation(self, event, session_id):
+        group = self._group_identity(event) if event is not None else ""
+        if event is not None:
+            self._require_session_access(event, session_id)
+        if group:
+            self._active_groups[group] += 1
+        try:
+            yield
+        finally:
+            if group:
+                self._active_groups[group] -= 1
+                if not self._active_groups[group]:
+                    del self._active_groups[group]
+
+    @asynccontextmanager
+    async def _session_operation(self, session_id, event=None):
         if self._stopping:
             raise SandboxBusyError("Plugin is shutting down.")
         self._start_maintenance()
         lock = self._get_session_lock(session_id)
         if lock.locked() or self._has_pending_cleanup(session_id):
             raise SandboxBusyError("Another sandbox operation is active in this session.")
-        async with lock:
+        async with lock, self._group_operation(event, session_id):
             completion = asyncio.get_running_loop().create_future()
             self._operation_completions.add(completion)
             try:
@@ -100,6 +117,12 @@ class SandboxManagerMixin:
             minimum=5, maximum=3600,
         )
         now = time.time()
+        if time.monotonic() - self._last_usage_cleanup >= 60:
+            self._last_usage_cleanup = time.monotonic()
+            try:
+                self._usage.prune(now)
+            except Exception:
+                logger.warning("[E2B] Could not prune usage data.")
         for session_id, meta in list(self.sandbox_sessions.items()):
             if meta.get("status") == "paused":
                 continue
@@ -148,6 +171,7 @@ class SandboxManagerMixin:
         if not meta:
             return True
         if meta.get("status") == "paused":
+            self._stop_runtime(session_id, meta.get("paused_at"))
             await self._capacity.release(session_id)
             return True
         try:
@@ -166,6 +190,7 @@ class SandboxManagerMixin:
                 await asyncio.wait_for(self._pause_sandbox(sandbox), SANDBOX_API_TIMEOUT)
             meta["status"] = "paused"
             meta["paused_at"] = time.time()
+            self._stop_runtime(session_id, meta["paused_at"])
             self._save_sandbox_sessions()
             await self._capacity.release(session_id)
             return True
@@ -200,26 +225,30 @@ class SandboxManagerMixin:
         request_id = meta.get("request_id")
         if not request_id or self._sandbox_sdk is None or self._sandbox_query is None or not hasattr(self._sandbox_sdk, "list"):
             raise RuntimeError("Sandbox activation is unconfirmed; its slot is retained for cleanup.")
-        paginator = self._sandbox_sdk.list(
-            query=self._sandbox_query(
-                metadata={"plugin": PLUGIN_NAME, "request_id": request_id},
-                state=[self._sandbox_state.RUNNING, self._sandbox_state.PAUSED],
-            ),
-            **{k: v for k, v in self._sdk_options(session_id=session_id).items() if v is not None},
+        matches, complete = await asyncio.wait_for(
+            self._cloud_inventory(meta.get("key_id"), {"request_id": request_id}), SANDBOX_API_TIMEOUT,
         )
-        if inspect.isawaitable(paginator):
-            paginator = await asyncio.wait_for(paginator, SANDBOX_API_TIMEOUT)
-        matches = []
-        for _ in range(10):
-            if not getattr(paginator, "has_next", False):
-                break
-            matches.extend(await asyncio.wait_for(paginator.next_items(), SANDBOX_API_TIMEOUT))
-            if matches:
-                break
-        if not matches:
+        if not complete or len(matches) != 1:
             raise RuntimeError("Sandbox activation is unconfirmed; retry cleanup later.")
         meta["sandbox_id"] = str(matches[0].sandbox_id)
         self._save_sandbox_sessions()
+
+    async def _cloud_inventory(self, key_id, tags):
+        paginator = self._sandbox_sdk.list(
+            query=self._sandbox_query(
+                metadata={"plugin": PLUGIN_NAME, **tags},
+                state=[self._sandbox_state.RUNNING, self._sandbox_state.PAUSED],
+            ),
+            **{k: v for k, v in self._sdk_options(key_id=key_id).items() if v is not None},
+        )
+        if inspect.isawaitable(paginator):
+            paginator = await paginator
+        matches = []
+        for _ in range(10):
+            if not paginator.has_next:
+                break
+            matches.extend(await paginator.next_items())
+        return matches, not paginator.has_next
 
     async def _kill_sandbox_by_id(self, session_id):
         meta = self.sandbox_sessions.get(session_id)
@@ -257,22 +286,36 @@ class SandboxManagerMixin:
                 await self._capacity.release(session_id)
                 return
             raise
+        await self._apply_cloud_state(session_id, info)
+
+    async def _apply_cloud_state(self, session_id, info, *, require_persist=False):
+        meta = self.sandbox_sessions[session_id]
+        previous = dict(meta) if require_persist else None
+        if not meta.get("sandbox_id"):
+            meta["sandbox_id"] = str(info.sandbox_id)
         state = getattr(info.state, "value", info.state)
+        meta["status"] = state if state in ("running", "paused") else "unknown"
         if state == "paused":
-            meta["status"] = "paused"
             meta.setdefault("paused_at", time.time())
-            await self._capacity.release(session_id)
-        elif state == "running":
-            meta["status"] = "running"
-            # 云端外部恢复运行后开启新一轮暂停保留计时
-            meta.pop("paused_at", None)
-            self._capacity.occupied.add(session_id)
         else:
-            # 未识别的云端状态不能视为已暂停，继续保留运行名额
-            meta["status"] = "unknown"
             meta.pop("paused_at", None)
-            self._capacity.occupied.add(session_id)
-        self._save_sandbox_sessions()
+        if self._save_sandbox_sessions() is False and require_persist:
+            meta.clear()
+            meta.update(previous)
+            raise RuntimeError("Cannot persist reconciled sandbox state.")
+
+        if state == "paused":
+            self._stop_runtime(session_id, meta["paused_at"])
+            await self._capacity.release(session_id)
+            return
+        # 未识别的云端状态继续保留运行名额。
+        self._capacity.occupied.add(session_id)
+        end_at = getattr(info, "end_at", None)
+        if state == "running" and isinstance(end_at, datetime):
+            try:
+                self._usage.observe_running(session_id, end_at.timestamp(), time.time())
+            except Exception:
+                logger.warning("[E2B] Could not update the runtime estimate from cloud state.")
 
     async def _cleanup_expired_sessions(self):
         if self._last_expired_cleanup is not None and time.monotonic() - self._last_expired_cleanup < 60:
@@ -320,8 +363,9 @@ class SandboxManagerMixin:
         template: str = "",
         timeout: int = DEFAULT_SANDBOX_TIMEOUT,
         create_if_missing: bool = True,
+        session_id: str = "",
     ):
-        session_id = self._get_session_id(event)
+        session_id = session_id or self._get_session_id(event)
         sandbox_meta = self.sandbox_sessions.get(session_id, {})
         requested_template = self._effective_template(template)
         existing_template = str(sandbox_meta.get("template") or "")
@@ -345,7 +389,9 @@ class SandboxManagerMixin:
             if getattr(self._sandbox_sdk, "connect", None) is None:
                 raise RuntimeError("Current E2B SDK does not support reconnecting sandboxes.")
             await self._capacity.acquire(session_id)
+            subjects = self._usage_subjects(event)
             try:
+                self._check_runtime_limit(subjects)
                 self._update_sandbox_session(
                     session_id, sandbox_meta["sandbox_id"], template=existing_template,
                     status="starting", key_id=owner, require_persist=True,
@@ -356,6 +402,7 @@ class SandboxManagerMixin:
                     await self._capacity.release(session_id)
                 raise
             try:
+                started = time.time()
                 sandbox = await self._connect_to_existing_sandbox(
                     sandbox_meta["sandbox_id"], timeout=timeout,
                     key_id=owner,
@@ -371,6 +418,7 @@ class SandboxManagerMixin:
                     await self._capacity.release(session_id)
                     raise
                 else:
+                    self._begin_runtime(session_id, subjects, started, timeout)
                     self.sandbox_sessions[session_id]["status"] = "unknown"
                     self._save_sandbox_sessions()
                     await self._finish_pause(session_id)
@@ -380,6 +428,7 @@ class SandboxManagerMixin:
                     session_id, sandbox_meta["sandbox_id"],
                     template=existing_template, status="running",
                 )
+                self._begin_runtime(session_id, subjects, started, timeout)
                 return (
                     sandbox, self.sandbox_sessions[session_id],
                     f"Connected to existing sandbox {sandbox_meta['sandbox_id']}.",
@@ -391,27 +440,31 @@ class SandboxManagerMixin:
         self._key_pool.ensure_any_available()
         proxy = str(self.config.get("proxy", DEFAULT_PROXY) or "").strip()
         await self._capacity.acquire(session_id)
+        subjects = self._usage_subjects(event)
         last_rejection = None
         try:
             # 排队获得运行槽位后再领取轮询候选，避免排队超时/取消白消耗轮换次序
             candidates = await self._key_pool.candidates()
             for key_id, api_key in candidates:
                 request_id = uuid.uuid4().hex
-                request_started = False
+                request_started = None
 
                 def mark_starting():
                     nonlocal request_started
+                    self._key_pool.ensure_available(key_id)
+                    self._check_runtime_limit(subjects)
                     self._update_sandbox_session(
                         session_id, "", template=requested_template, status="starting",
                         request_id=request_id, key_id=key_id,
                         require_persist=True,
                     )
-                    request_started = True
+                    request_started = time.time()
 
                 try:
                     sandbox = await self._create_sandbox(
                         api_key=api_key, timeout=timeout, proxy=proxy, template=requested_template,
-                        metadata={"plugin": PLUGIN_NAME, "request_id": request_id},
+                        metadata={"plugin": PLUGIN_NAME, "request_id": request_id,
+                                  "installation": self._usage.installation_id},
                         on_start=mark_starting,
                     )
                     sandbox_id = self._extract_sandbox_id(sandbox)
@@ -419,6 +472,8 @@ class SandboxManagerMixin:
                         raise RuntimeError("Sandbox created, but the SDK did not expose a sandbox ID.")
                 except KeyInCooldownError:
                     # 在创建锁内重检发现该 Key 已进入冷却，尚未写状态也未发请求，直接换下一把
+                    if request_started is not None:
+                        self._delete_sandbox_session(session_id)
                     continue
                 except BaseException as exc:
                     status = self._api_error_status(exc)
@@ -434,6 +489,7 @@ class SandboxManagerMixin:
                             continue
                     else:
                         # 请求已发出但响应丢失（如超时/5xx）可能已在云端建出实例，保留归属等待找回，绝不跨账号重开
+                        self._begin_runtime(session_id, subjects, request_started or time.time(), timeout)
                         self.sandbox_sessions[session_id]["status"] = "unknown"
                         self._save_sandbox_sessions()
                         await self._finish_pause(session_id)
@@ -443,12 +499,14 @@ class SandboxManagerMixin:
                     session_id, sandbox_id, template=requested_template,
                     status="running", key_id=key_id,
                 )
+                self._begin_runtime(session_id, subjects, request_started or time.time(), timeout)
                 return (
                     sandbox, self.sandbox_sessions[session_id],
                     f"Created sandbox {sandbox_id} for this session.",
                 )
 
             if last_rejection is None:
+                self._key_pool.ensure_any_available()
                 raise RuntimeError("All candidate E2B API Keys entered cooldown while waiting.")
             raise RuntimeError(
                 "All configured E2B API Keys rejected sandbox creation or entered cooldown. "
@@ -458,6 +516,23 @@ class SandboxManagerMixin:
             # 若最终未保留任何沙箱记录（取消、明确拒绝或全部冷却），立即归还预留容量
             if session_id not in self.sandbox_sessions:
                 await self._capacity.release(session_id)
+
+    def _check_runtime_limit(self, subjects):
+        denied = self._usage.runtime_limit(*subjects)
+        if denied:
+            raise UsageLimitReached(denied)
+
+    def _begin_runtime(self, session_id, subjects, start, timeout):
+        try:
+            self._usage.begin_runtime(session_id, *subjects, time.time() + timeout, now=start)
+        except Exception:
+            logger.warning("[E2B] Could not record runtime start.")
+
+    def _stop_runtime(self, session_id, now=None):
+        try:
+            self._usage.stop_runtime(session_id, now)
+        except Exception:
+            logger.warning("[E2B] Could not record runtime end.")
 
     async def _connect_to_existing_sandbox(self, sandbox_id: str, timeout: int = DEFAULT_SANDBOX_TIMEOUT, key_id: str = None):
         if self._sandbox_sdk is None:
@@ -511,6 +586,8 @@ class SandboxManagerMixin:
                 if attempt == 0 and on_start:
                     # 在实际执行 RPC 边界持久化激活意图
                     on_start()
+                elif on_start and action_name in ("create", "beta_create"):
+                    self._key_pool.ensure_available(self._key_pool.identifier(kwargs["api_key"]))
                 activation_rejected = False
                 try:
                     result = method(**filtered_kwargs)

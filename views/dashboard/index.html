@@ -33,6 +33,7 @@
       </div>
 
       <div class="header-actions">
+        <button class="btn btn--text" id="export-diagnostics" type="button">导出诊断</button>
         <label class="sync-pill" id="poll-pill" for="auto-refresh" title="每 10 秒同步本地追踪快照">
           <input id="auto-refresh" type="checkbox" checked>
           <span class="sync-dot" aria-hidden="true"></span>
@@ -160,6 +161,35 @@
       </button>
     </section>
 
+    <details class="surface-card panel-padded management-panel">
+      <summary>运行统计</summary>
+      <div class="management-controls">
+        <select class="select" id="usage-window" aria-label="统计时间范围">
+          <option value="day">近 24 小时</option><option value="week">近 7 天</option>
+        </select>
+        <span id="usage-summary" class="small"></span>
+      </div>
+      <p id="usage-cost" class="muted small"></p>
+      <details id="history-panel">
+        <summary>执行历史</summary>
+        <div class="management-controls">
+          <input class="select" id="history-session" placeholder="会话编号" maxlength="24" aria-label="按会话编号筛选">
+          <select class="select" id="history-key" aria-label="按 Key 筛选"><option value="">所有 Key</option></select>
+          <select class="select" id="history-result" aria-label="按执行结果筛选">
+            <option value="">所有结果</option><option value="success">成功</option>
+            <option value="failure">失败</option><option value="timeout">超时</option>
+          </select>
+          <button class="btn btn--sm btn--tonal" id="history-search" type="button">筛选</button>
+        </div>
+        <ul id="history-rows" class="management-list small"></ul>
+        <div class="management-controls">
+          <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
+          <span id="history-page" aria-live="polite"></span>
+          <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
+        </div>
+      </details>
+    </details>
+
     <!-- 官方 DataPage 风格分段导航栏 -->
     <div class="workspace-bar">
       <div class="tabs-scroll">
@@ -205,6 +235,11 @@
 
     <!-- Tab 1：云沙箱实例（全宽） -->
     <div id="tabpanel-sessions" role="tabpanel" aria-labelledby="tab-sessions">
+      <div class="management-controls">
+        <button class="btn btn--sm btn--tonal" id="cloud-check" type="button">核对云端</button>
+        <span class="muted small" id="cloud-summary" role="status"></span>
+      </div>
+      <ul id="cloud-findings" class="management-list small" hidden></ul>
       <section class="surface-card sessions-card" id="sessions-section" aria-label="云沙箱实例列表" tabindex="-1">
         <div class="card-toolbar">
           <div class="toolbar-top">
@@ -290,6 +325,23 @@
           </div>
         </nav>
       </section>
+      <details class="surface-card panel-padded management-panel" id="group-policy">
+        <summary>群聊例外</summary>
+        <div class="management-controls">
+          <select class="select" id="group-known" aria-label="选择已知群聊"><option value="">选择已知群聊</option></select>
+          <input class="select" id="group-platform" maxlength="80" placeholder="平台标识" aria-label="群聊所在平台标识">
+          <input class="select" id="group-name" maxlength="160" placeholder="群号" aria-label="群号">
+          <select class="select" id="group-scope" aria-label="沙箱隔离">
+            <option value="inherit">继承全局隔离</option><option value="session">全群共享</option>
+            <option value="group_member">成员独立</option><option value="disabled">禁用沙箱</option>
+          </select>
+          <select class="select" id="group-admission" aria-label="用户准入">
+            <option value="inherit">继承全局白名单</option><option value="all">允许全群成员</option>
+          </select>
+          <button class="btn btn--sm btn--tonal" id="group-save" type="button">保存</button>
+        </div>
+        <ul id="group-rules" class="management-list small"></ul>
+      </details>
     </div>
 
     <!-- Tab 2：API Key 池与运行配额 -->
@@ -377,6 +429,17 @@
       <div class="dialog-actions">
         <button id="cancel-action" class="btn btn--text btn--pill" type="button">取消</button>
         <button id="confirm-action" class="btn btn--flat btn--pill" type="button" disabled>确认</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="management-confirm" aria-labelledby="management-confirm-title">
+    <div class="dialog-body">
+      <h2 id="management-confirm-title">确认操作</h2>
+      <p id="management-confirm-message" class="dialog-desc"></p>
+      <div class="dialog-actions">
+        <button id="management-cancel" class="btn btn--text btn--pill" type="button" autofocus>取消</button>
+        <button id="management-approve" class="btn btn--flat btn--pill" type="button">确认</button>
       </div>
     </div>
   </dialog>

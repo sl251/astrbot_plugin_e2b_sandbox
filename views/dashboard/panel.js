@@ -130,6 +130,8 @@
   let isLoading = false;
   let bridgeUnavailable = false;
   let disposed = false;
+  let historyPage = 0;
+  let managementBusy = false;
 
   const keyCountdowns = [];
   const keyCooldownPeaks = Object.create(null);
@@ -179,6 +181,7 @@
       mainPart = raw.slice(0, memberSplit);
       memberId = raw.slice(memberSplit + 6).trim();
     }
+    mainPart = mainPart.replace(/#scope:\d+$/, '');
     const parts = mainPart.split(':');
     if (parts.length >= 3) {
       const rawPlatform = parts[0].trim();
@@ -717,7 +720,196 @@
 
     renderSessions();
     renderKeys(limitMismatch);
+    renderManagement();
     startTicker();
+  }
+
+  function managementButton(label, click, destructive = false) {
+    const button = element('button', `btn btn--sm ${destructive ? 'btn--text-danger' : 'btn--text'}`, label);
+    button.type = 'button';
+    button.addEventListener('click', click);
+    return button;
+  }
+
+  function confirmManagement(message, callback) {
+    const dialog = $('management-confirm');
+    if (managementBusy || actionBusy || dialog.open) return;
+    dialog.returnValue = '';
+    text($('management-confirm-message'), message);
+    dialog.addEventListener('close', () => {
+      if (dialog.returnValue === 'confirm' && !disposed) callback();
+    }, {once: true});
+    dialog.showModal();
+  }
+
+  async function manage(body, apply, updateSnapshot = false) {
+    if (!client || disposed || managementBusy || actionBusy) return;
+    managementBusy = true;
+    try {
+      const value = await client.act(body);
+      if (disposed) return;
+      apply(value);
+      if (updateSnapshot) await refresh(true, false);
+    } catch (error) {
+      if (!disposed) showToast(safeFailure(error), 'error');
+    } finally {
+      managementBusy = false;
+    }
+  }
+
+  function renderManagement() {
+    const windowSelect = $('usage-window');
+    if (!windowSelect || !snapshot.usage) return;
+    const usage = snapshot.usage;
+    const metrics = usage[windowSelect.value === 'week' ? 'week' : 'day'];
+    const rate = (value) => isFiniteNum(value) ? `${Math.round(value * 100)}%` : '—';
+    const seconds = (value) => isFiniteNum(value) ? `${value.toFixed(1)} 秒` : '—';
+    text($('usage-summary'), `${metrics.count} 次 · 成功率 ${rate(metrics.success_rate)} · 失败 ${metrics.failure} · 超时 ${metrics.timeout} · 平均 ${seconds(metrics.average_seconds)} · 复用率 ${rate(metrics.reuse_rate)}`);
+    const money = (value) => isFiniteNum(value) ? `$${value.toFixed(4)}` : '未设置费率';
+    text($('usage-cost'), `累计运行 ${formatDuration(usage.runtime_seconds)} · 预估累计 ${money(usage.estimated_total_usd)} · 本月 ${money(usage.estimated_month_usd)}（仅供参考）`);
+    renderGroupRules();
+  }
+
+  const executionLabels = Object.freeze({success: '成功', failure: '失败', timeout: '超时'});
+
+  function loadHistory(page) {
+    if (!snapshot) return;
+    const session = $('history-session').value.trim().toLowerCase();
+    if (session && !/^[0-9a-f]{24}$/.test(session)) {
+      showToast('请选择记录中的会话编号，或输入完整编号。', 'error');
+      return;
+    }
+    const select = $('history-key');
+    void manage({action: 'history', session, key_ref: select.value, result: $('history-result').value, page}, (data) => {
+      historyPage = page;
+      const labels = new Map(snapshot.keys.map((key) => [key.key_ref, formatKeyDisplay(key.label, key.alias)]));
+      const keyLabel = (key) => labels.get(key) || (key ? `已移除 Key · ${key.slice(0, 8)}` : '—');
+      const selected = select.value;
+      const options = [...new Set([...labels.keys(), ...data.keys])].filter(Boolean);
+      const all = element('option', '', '所有 Key');
+      all.value = '';
+      select.replaceChildren(all);
+      options.forEach((key) => {
+        const option = element('option', '', keyLabel(key));
+        option.value = key;
+        select.appendChild(option);
+      });
+      select.value = options.includes(selected) ? selected : '';
+      const items = data.rows.map((row) => {
+        const item = element('li');
+        item.appendChild(element('span', 'mono', formatLocalTime(row.started)));
+        const filter = managementButton(row.session, () => {
+          $('history-session').value = row.session;
+          loadHistory(0);
+        });
+        filter.title = '只看这个会话';
+        item.appendChild(filter);
+        const reuse = row.reused == null ? '' : row.reused ? ' · 复用' : ' · 新建';
+        item.appendChild(element('span', '', `${keyLabel(row.key_ref)} · ${executionLabels[row.result]} · ${row.seconds.toFixed(1)} 秒${reuse}`));
+        return item;
+      });
+      $('history-rows').replaceChildren(...(items.length ? items : [element('li', 'muted', '没有符合条件的记录。')]));
+      $('history-prev').disabled = page === 0;
+      $('history-next').disabled = !data.more;
+      text($('history-page'), `第 ${page + 1} 页`);
+    });
+  }
+
+  const groupScopes = Object.freeze({inherit: '继承全局', session: '全群共享', group_member: '成员独立', disabled: '禁用沙箱'});
+
+  function editGroup(group) {
+    const [platform, groupId] = group.split(/:GroupMessage:(.*)/);
+    $('group-platform').value = platform;
+    $('group-name').value = groupId || '';
+    const rule = snapshot.group_rules.find((row) => row.group === group);
+    $('group-scope').value = rule ? rule.scope : 'inherit';
+    $('group-admission').value = rule ? rule.admission : 'inherit';
+    $('group-admission').hidden = $('group-scope').value === 'disabled';
+  }
+
+  function saveGroup(group, scope, admission, deleted = false) {
+    if (!group) {
+      showToast('请选择群聊或填写群聊标识。', 'error');
+      return;
+    }
+    void manage({action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission}, () => {
+      showToast(deleted ? '已恢复全局规则' : '群聊规则已保存', 'success');
+    }, true);
+  }
+
+  function renderGroupRules() {
+    const list = $('group-rules');
+    if (!list || !$('group-policy').open || !Array.isArray(snapshot.group_rules)) return;
+    const select = $('group-known');
+    const selected = select.value;
+    const known = [...new Set([...snapshot.known_groups, ...snapshot.group_rules.map((row) => row.group)])].sort();
+    const first = element('option', '', '选择已知群聊');
+    first.value = '';
+    select.replaceChildren(first, ...known.map((group) => {
+      const label = parseSessionIdentity(group);
+      const option = element('option', '', `${label.title} · ${label.platform}`);
+      option.value = group;
+      return option;
+    }));
+    select.value = known.includes(selected) ? selected : '';
+    list.replaceChildren(...snapshot.group_rules.map((rule) => {
+      const row = element('li');
+      const admission = rule.scope === 'disabled' ? '' : rule.admission === 'all' ? ' · 允许全群成员' : ' · 继承白名单';
+      const label = parseSessionIdentity(rule.group);
+      row.appendChild(element('span', '', `${label.title} · ${label.platform} · ${groupScopes[rule.scope]}${admission}`));
+      row.appendChild(managementButton('编辑', () => { editGroup(rule.group); $('group-name').focus(); }));
+      row.appendChild(managementButton('删除', () => {
+        confirmManagement(`删除 ${label.title} 的例外规则并恢复全局设置？`, () => {
+          saveGroup(rule.group, 'inherit', 'inherit', true);
+        });
+      }));
+      return row;
+    }));
+  }
+
+  const cloudLabels = Object.freeze({
+    key_missing: '原 Key 缺失', expired: '实例已失效', mismatch: '状态不一致', orphan: '未绑定实例',
+    unconfirmed: '找到待确认实例', unverified: '暂无法确认',
+  });
+
+  function showCloudCheck(result) {
+    const rows = $('cloud-findings');
+    const incomplete = result.incomplete_keys.length ? ` · ${result.incomplete_keys.join('、')} 未完成核对` : '';
+    text($('cloud-summary'), `${result.findings.length ? `发现 ${result.findings.length} 项需检查` : '未发现异常'}${incomplete}`);
+    rows.hidden = !result.findings.length;
+    rows.replaceChildren(...result.findings.map((finding) => {
+      const row = element('li');
+      const detail = [cloudLabels[finding.kind], finding.key_label, finding.sandbox_id || finding.session,
+        finding.kind === 'key_missing' ? '请恢复原 Key 后重新核对' : '',
+        STATUS_LABELS[finding.cloud_state]].filter(Boolean).join(' · ');
+      row.appendChild(element('span', '', detail));
+      if (finding.finding_ref) {
+        const orphan = finding.kind === 'orphan';
+        const label = orphan ? '销毁' : finding.kind === 'expired' ? '清理记录' : '同步状态';
+        row.appendChild(managementButton(label, () => {
+          confirmManagement(`${label} ${finding.sandbox_id}？${orphan ? '销毁后不可恢复。' : ''}`, () => {
+            void manage({action: 'cloud_repair', finding_ref: finding.finding_ref, confirm: true}, () => {
+              result.findings = result.findings.filter((item) => item !== finding);
+              showCloudCheck(result);
+              showToast('已处理', 'success');
+            }, true);
+          });
+        }, orphan));
+      }
+      return row;
+    }));
+  }
+
+  function exportDiagnostics(report) {
+    const file = new Blob([JSON.stringify(report, null, 2)], {type: 'application/json'});
+    const url = window.URL.createObjectURL(file);
+    const link = element('a');
+    link.href = url;
+    link.download = 'e2b-sandbox-diagnostics.json';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => window.URL.revokeObjectURL(url), 5000);
   }
 
   function getPageSize() {
@@ -1001,8 +1193,9 @@
     const validKeys = snapshot.keys.filter((key) => key && typeof key === 'object');
     const availableCount = validKeys.filter((key) => key.available !== false && number(key.cooldown_seconds) <= 0).length;
     const cooldownCount = validKeys.filter((key) => isFiniteNum(key.cooldown_seconds) && key.cooldown_seconds > 0).length;
+    const retiredCount = validKeys.filter((key) => key.retired).length;
 
-    text($('key-count'), validKeys.length ? `${availableCount} / ${validKeys.length} 可用` : '0 把');
+    text($('key-count'), validKeys.length ? `${availableCount} / ${validKeys.length} 可轮询` : '0 把');
     text($('kpi-keys-available'), displayNumber(availableCount));
     text($('kpi-keys-total'), displayNumber(validKeys.length));
 
@@ -1014,9 +1207,12 @@
       } else if (cooldownCount > 0) {
         kpiStatus.className = 'chip chip--paused';
         text(kpiStatus, `${cooldownCount} 冷却中`);
+      } else if (retiredCount > 0) {
+        kpiStatus.className = 'chip chip--neutral';
+        text(kpiStatus, `${retiredCount} 停止分配`);
       } else {
         kpiStatus.className = 'chip chip--running';
-        text(kpiStatus, '全部可用');
+        text(kpiStatus, '全部可轮询');
       }
     }
     if (dom.tabKeysDot) {
@@ -1064,6 +1260,17 @@
       const countdown = element('span', 'mono');
       bottom.appendChild(countdown);
       item.appendChild(bottom);
+      if (key.key_ref) {
+        const controls = element('div', 'management-controls');
+        controls.appendChild(managementButton(key.retired ? '恢复轮询' : '停止分配', () => {
+          void manage({action: 'set_key', key_ref: key.key_ref, retired: !key.retired}, () => {
+            showToast(key.retired ? '已恢复轮询' : '已停止分配新沙箱', 'success');
+          }, true);
+        }));
+        if (key.pending_creations) controls.appendChild(element('span', 'muted small', `${key.pending_creations} 台待确认`));
+        if (key.can_remove) controls.appendChild(element('span', 'muted small', '可在 AstrBot 设置中移除'));
+        item.appendChild(controls);
+      }
 
       let cooldownFill = null;
       if (validCooldown && initialRemaining > 0) {
@@ -1082,6 +1289,7 @@
         initialTotal: keyCooldownPeaks[label] || Math.max(60, initialRemaining),
         remaining: initialRemaining,
         availableFlag: key.available !== false,
+        retired: key.retired === true,
       });
       fragment.appendChild(item);
     });
@@ -1136,6 +1344,15 @@
     }
 
     keyCountdowns.forEach((item) => {
+      const remaining = Math.max(0, Math.ceil(item.remaining - elapsedSec));
+      if (item.retired) {
+          item.card.className = 'key-item';
+          item.badge.className = 'chip chip--neutral';
+          text(item.badge, '停止分配');
+          text(item.countdown, remaining > 0 ? `冷却剩 ${formatDuration(remaining)}` : '未冷却');
+        if (item.fill && item.fill.style) item.fill.style.width = `${Math.round(remaining / item.initialTotal * 100)}%`;
+        return;
+      }
       if (!item.valid) {
         item.badge.className = 'chip chip--neutral';
         text(item.badge, item.availableFlag ? '未知' : '不可用');
@@ -1143,7 +1360,6 @@
         text(item.countdown, '—');
         return;
       }
-      const remaining = Math.max(0, Math.ceil(item.remaining - elapsedSec));
       if (remaining > 0) {
         item.card.className = 'key-item key-item--cooldown';
         item.badge.className = 'chip chip--paused';
@@ -1174,7 +1390,7 @@
         item.badge.className = 'chip chip--running';
         text(item.badge, '可轮询');
         item.countdown.className = 'mono key-ready';
-        text(item.countdown, '正常');
+        text(item.countdown, '未冷却');
       }
     });
 
@@ -1435,6 +1651,32 @@
   }
 
   /* 事件绑定 */
+  $('usage-window')?.addEventListener('change', () => { if (snapshot) renderManagement(); });
+  $('history-panel')?.addEventListener('toggle', () => { if ($('history-panel').open && snapshot) loadHistory(0); });
+  $('history-search')?.addEventListener('click', () => loadHistory(0));
+  $('history-prev')?.addEventListener('click', () => loadHistory(Math.max(0, historyPage - 1)));
+  $('history-next')?.addEventListener('click', () => loadHistory(historyPage + 1));
+  $('group-policy')?.addEventListener('toggle', () => { if (snapshot) renderGroupRules(); });
+  $('group-known')?.addEventListener('change', () => { if (snapshot) editGroup($('group-known').value); });
+  $('group-scope')?.addEventListener('change', () => { $('group-admission').hidden = $('group-scope').value === 'disabled'; });
+  $('group-save')?.addEventListener('click', () => {
+    const platform = $('group-platform').value.trim();
+    const name = $('group-name').value.trim();
+    saveGroup(platform && name ? `${platform}:GroupMessage:${name}` : '', $('group-scope').value, $('group-admission').value);
+  });
+  $('management-cancel')?.addEventListener('click', () => $('management-confirm').close('cancel'));
+  $('management-approve')?.addEventListener('click', () => $('management-confirm').close('confirm'));
+  $('export-diagnostics')?.addEventListener('click', () => { void manage({action: 'diagnostics'}, exportDiagnostics); });
+  $('cloud-check')?.addEventListener('click', async () => {
+    if (!client || managementBusy || actionBusy) return;
+    const button = $('cloud-check');
+    button.disabled = true;
+    $('cloud-findings').hidden = true;
+    text($('cloud-summary'), '正在核对…');
+    await manage({action: 'cloud_check'}, showCloudCheck);
+    if ($('cloud-summary').textContent === '正在核对…') text($('cloud-summary'), '核对未完成，请重试。');
+    button.disabled = false;
+  });
   if (dom.refresh) dom.refresh.addEventListener('click', () => { void refresh(true, true); });
   if (dom.retry) dom.retry.addEventListener('click', () => { void refresh(true, true); });
   if (dom.auto) {

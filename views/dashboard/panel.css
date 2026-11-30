@@ -1980,3 +1980,39 @@ dialog::backdrop {
     scroll-behavior: auto !important;
   }
 }
+.management-panel {
+  margin-block: 12px;
+}
+
+.management-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.management-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 8px;
+}
+
+.management-controls > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.management-list {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+}
+
+.management-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block: 4px;
+  overflow-wrap: anywhere;
+}

@@ -23,6 +23,9 @@
     operation_failed: '云端操作未确认，请刷新检查，不要重复提交。',
     snapshot_failed: '暂时无法读取本地快照，请手动重试。',
     invalid_body: '操作请求格式无效，请刷新面板。',
+    group_busy: '该群还有操作进行中，请稍后保存。',
+    cloud_busy: '已有云端核对或处理正在进行，请稍后再试。',
+    cloud_timeout: '云端核对超时，请稍后重试。',
   });
 
   // 宿主 PluginViewFrame 对 4xx/5xx 响应会将后端公开文案折叠进 ok:false 的纯字符串 error。
@@ -34,6 +37,11 @@
     '操作请求必须使用 JSON。': 'invalid_body',
     '操作请求体过大或无效。': 'invalid_body',
     '操作请求格式无效。': 'invalid_body',
+    '该群还有操作进行中，请稍后保存。': 'group_busy',
+    '已有云端核对或处理正在进行，请稍后再试。': 'cloud_busy',
+    '云端核对超时，请稍后重试。': 'cloud_timeout',
+    '核对结果已失效，请重新核对。': 'stale_target',
+    '该 Key 已不存在，请刷新面板。': 'target_missing',
     '请明确确认目标沙箱后再操作。': 'confirmation_required',
     '面板仅支持暂停或销毁已有沙箱。': 'unsupported_action',
     '目标版本无效，请刷新面板。': 'invalid_target',

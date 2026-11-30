@@ -84,6 +84,10 @@ class ApiKeyPool:
         self._lock = asyncio.Lock()
         self._creation_locks = {}
         self._cooldown_until = {}
+        self.retired = set()
+
+    def _can_allocate(self, key_id, now):
+        return key_id not in self.retired and self._cooldown_until.get(key_id, 0) <= now
 
     def alias(self, key_id):
         """返回配置中为该 Key 附加的非敏感可读备注（未设置时返回空字符串）。"""
@@ -102,7 +106,9 @@ class ApiKeyPool:
         if not self._order:
             raise RuntimeError("E2B API Key is missing.")
         now = time.monotonic()
-        if not any(self._cooldown_until.get(key_id, 0) <= now for key_id in self._order):
+        if all(key_id in self.retired for key_id in self._order):
+            raise RuntimeError("所有 Key 均已停止分配，无法新建沙箱。")
+        if not any(self._can_allocate(key_id, now) for key_id in self._order):
             raise RuntimeError("All configured E2B API Keys are in cooldown.")
 
     @staticmethod
@@ -140,17 +146,18 @@ class ApiKeyPool:
             start = self._cursor % len(self._order)
             ordered = self._order[start:] + self._order[:start]
             now = time.monotonic()
-            active = [key_id for key_id in ordered
-                      if self._cooldown_until.get(key_id, 0) <= now]
+            active = [key_id for key_id in ordered if self._can_allocate(key_id, now)]
             if active:
                 self._cursor = (self._order.index(active[0]) + 1) % len(self._order)
         if not active:
-            raise RuntimeError("All configured E2B API Keys are in cooldown.")
+            self.ensure_any_available()
         return [(key_id, self._keys[key_id]) for key_id in active]
 
     def ensure_available(self, key_id):
         """在容量排队、创建锁或限速等待结束后、真正发出 CREATE 前再次核对冷却状态。"""
-        if self._cooldown_until.get(key_id, 0) > time.monotonic():
+        if key_id in self.retired:
+            raise KeyInCooldownError("This E2B API Key stopped allocation while waiting.")
+        if not self._can_allocate(key_id, time.monotonic()):
             raise KeyInCooldownError("This E2B API Key entered cooldown while waiting.")
 
     @staticmethod

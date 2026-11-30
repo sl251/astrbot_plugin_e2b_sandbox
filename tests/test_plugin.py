@@ -317,8 +317,11 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin._pause_session_safely(self.session)
         paused_at = self.plugin.sandbox_sessions[self.session]["paused_at"]
         other = main.Main(self.context, self.plugin.config)
-        self.assertEqual(other.sandbox_sessions[self.session]["paused_at"], paused_at)
-        self.assertFalse(other._capacity.occupied)
+        try:
+            self.assertEqual(other.sandbox_sessions[self.session]["paused_at"], paused_at)
+            self.assertFalse(other._capacity.occupied)
+        finally:
+            await other.terminate()
 
     async def test_status_queries_cloud_without_resuming(self):
         box = await self.make_box(state=State.RUNNING)

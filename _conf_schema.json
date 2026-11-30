@@ -121,5 +121,35 @@
     "description": "导出文件保留（小时）",
     "hint": "本地导出文件缓存的保留时长，范围 1–168 小时；与云端沙箱保留时间独立。",
     "default": 24
+  },
+  "execution_history_days": {
+    "type": "int", "description": "执行历史保留（天）", "hint": "7–365 天，不保存代码和附件。", "default": 30
+  },
+  "user_daily_calls": {
+    "type": "int", "description": "个人每日调用上限", "hint": "0 不限制；按 UTC 日期重置。", "default": 0
+  },
+  "group_daily_calls": {
+    "type": "int", "description": "群聊每日调用上限", "hint": "0 不限制；每个群单独计数。", "default": 0
+  },
+  "user_daily_runtime": {
+    "type": "int", "description": "个人每日运行时长上限（秒）", "hint": "0 不限制。", "default": 0
+  },
+  "group_daily_runtime": {
+    "type": "int", "description": "群聊每日运行时长上限（秒）", "hint": "0 不限制。", "default": 0
+  },
+  "user_cooldown_seconds": {
+    "type": "int", "description": "个人调用冷却（秒）", "hint": "0 不限制。", "default": 0
+  },
+  "group_cooldown_seconds": {
+    "type": "int", "description": "群聊调用冷却（秒）", "hint": "0 不限制。", "default": 0
+  },
+  "global_daily_runtime": {
+    "type": "int", "description": "全局每日运行时长上限（秒）", "hint": "0 不限制。", "default": 0
+  },
+  "estimated_hourly_usd": {
+    "type": "float", "description": "每台沙箱每小时预估费用（美元）", "hint": "按所用模板估算；0 表示未设置。", "default": 0.0
+  },
+  "monthly_budget_usd": {
+    "type": "float", "description": "全局每月预估预算（美元）", "hint": "0 不限制；启用时请同时设置每小时预估费用。", "default": 0.0
   }
 }

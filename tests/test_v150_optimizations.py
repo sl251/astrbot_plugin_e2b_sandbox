@@ -99,7 +99,10 @@ class SecurityBoundaryTests(unittest.IsolatedAsyncioTestCase):
             }
             files = self.plugin._extract_event_files(event)
             self.assertTrue(files[0].get("_untrusted_raw"))
-            with self.assertRaises(ValueError):
+            # The harness can clone the repository under the system temp directory.
+            with patch.object(media_handler.tempfile, "gettempdir", return_value=self.directory.name), \
+                 patch.object(media_handler, "_SAFE_CACHE_DIR_HINTS", {"test-attachment-cache"}), \
+                 self.assertRaises(ValueError):
                 await self.plugin._resolve_file_payload(event, files[0])
         finally:
             outside_dir.unlink(missing_ok=True)

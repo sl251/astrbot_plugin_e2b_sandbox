@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from helpers import FakeSDK, FakeSandbox, Query, State, load_main
+from helpers import Event, FakeSDK, FakeSandbox, Query, State, TestDirectory, load_main
 
 main = load_main()
 panel_module = importlib.import_module("sandbox_plugin_test.web_panel")
@@ -104,6 +104,8 @@ class FakeRequest:
 class WebPanelTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         FakeSDK.reset()
+        directory = TestDirectory()
+        self.addCleanup(directory.cleanup)
         self.context = types.SimpleNamespace(add_llm_tools=lambda *tools: None, registered_web_apis=[])
 
         def register(route, handler, methods, desc):
@@ -116,7 +118,7 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, "AsyncSandbox", FakeSDK),
             patch.object(main, "SandboxQuery", Query),
             patch.object(main, "SandboxState", State),
-            patch.object(main.SessionStoreMixin, "_get_plugin_data_dir", lambda plugin: ROOT / "webui"),
+            patch.object(main, "get_astrbot_data_path", lambda: directory.name),
             patch.object(main.SessionStoreMixin, "_load_sandbox_sessions", lambda plugin: None),
             patch.object(main.SessionStoreMixin, "_save_sandbox_sessions", lambda plugin: None),
         ]
@@ -168,6 +170,150 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
 
     def code(self, response):
         return response.content.get("data", {}).get("code")
+
+    async def manage(self, action, **fields):
+        return await self.panel.handle_action(FakeRequest("POST", {"action": action, **fields}))
+
+    async def test_cloud_check_waits_for_confirmation_and_revalidates_ownership(self):
+        stale, stale_box = await self.existing("expired")
+        session, box = await self.existing("mismatch")
+        box.state = State.PAUSED
+        await self.existing("missing-key", owner=False)
+        FakeSDK.boxes.pop(stale_box.sandbox_id)
+        installation = self.plugin._usage.installation_id
+        orphan = FakeSandbox("orphan", {"plugin": main.PLUGIN_NAME, "installation": installation, "request_id": "a" * 32})
+        unrelated = FakeSandbox("unrelated", {**orphan.metadata, "installation": "another-deployment"})
+        FakeSDK.boxes.update({row.sandbox_id: row for row in (orphan, unrelated)})
+        response = await self.manage("cloud_check")
+        self.assertEqual(response.status_code, 200)
+        findings = {row["kind"]: row for row in response.content["data"]["findings"]}
+        self.assertEqual(set(findings), {"expired", "mismatch", "key_missing", "orphan"})
+        self.assertFalse(findings["key_missing"]["finding_ref"])
+        self.assertIn(stale, self.plugin.sandbox_sessions)
+        self.assertEqual(FakeSDK.connect_count + FakeSDK.kill_count + FakeSDK.pause_count, 0)
+
+        orphan_ref = findings["orphan"]["finding_ref"]
+        orphan.metadata["installation"] = "another-deployment"
+        self.assertEqual(self.code(await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=True)), "stale_target")
+        orphan.metadata["installation"] = installation
+        self.assertEqual((await self.manage("cloud_repair", finding_ref=orphan_ref, confirm=False)).status_code, 422)
+        self.assertEqual(FakeSDK.kill_count, 0)
+        for kind in ("mismatch", "expired", "orphan"):
+            response = await self.manage("cloud_repair", finding_ref=findings[kind]["finding_ref"], confirm=True)
+            self.assertEqual(response.status_code, 200)
+        self.assertNotIn(stale, self.plugin.sandbox_sessions)
+        self.assertEqual(self.plugin.sandbox_sessions[session]["status"], "paused")
+        self.assertNotIn(orphan.sandbox_id, FakeSDK.boxes)
+        self.assertIn(unrelated.sandbox_id, FakeSDK.boxes)
+        self.assertEqual(FakeSDK.connect_count, 0)
+
+    async def test_retired_keys_keep_bound_sandboxes_and_survive_reload(self):
+        event = Event("owner")
+        session, box = await self.existing(event.unified_msg_origin, status="paused")
+        for key in self.panel.snapshot()["keys"]:
+            self.assertEqual((await self.manage("set_key", key_ref=key["key_ref"], retired=True)).status_code, 200)
+        owner, unused = self.panel.snapshot()["keys"]
+        self.assertFalse(owner["can_remove"])
+        self.assertTrue(unused["can_remove"])
+        self.plugin.sandbox_sessions["pending"] = {"key_id": self.plugin._key_pool._order[1], "request_id": "pending"}
+        try:
+            self.assertFalse(self.panel.snapshot()["keys"][1]["can_remove"])
+        finally:
+            del self.plugin.sandbox_sessions["pending"]
+        self.assertIn("停止分配", await self.plugin.create_session_sandbox(Event("new")))
+        self.assertIn(box.sandbox_id, await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(FakeSDK.create_count, 0)
+        other = main.Main(self.context, {"e2b_api_keys": list(reversed(list(self.plugin._key_pool._keys.values())))})
+        try:
+            self.assertEqual(other._key_pool.retired, set(other._key_pool._order))
+            self.assertEqual(other._web_panel.snapshot()["keys"][0]["key_ref"], unused["key_ref"])
+        finally:
+            await other.terminate()
+        await self.plugin.kill_session_sandbox(event)
+        self.assertTrue(self.panel.snapshot()["keys"][0]["can_remove"])
+
+    async def test_retiring_key_while_creation_waits_skips_that_key(self):
+        pool = self.plugin._key_pool
+        first, second = pool._order
+        candidates_ready = asyncio.Event()
+        candidates = pool.candidates
+
+        async def ordered_candidates():
+            selected = await candidates()
+            candidates_ready.set()
+            return selected
+
+        with patch.object(pool, "candidates", ordered_candidates):
+            async with pool.creation_lock(first):
+                creation = asyncio.create_task(self.plugin.create_session_sandbox(Event()))
+                await asyncio.wait_for(candidates_ready.wait(), timeout=3)
+                response = await self.manage("set_key", key_ref=self.panel._key_ref(first), retired=True)
+            self.assertIn("Created sandbox", await asyncio.wait_for(creation, timeout=3))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(FakeSDK.create_count, 1)
+        self.assertEqual(next(iter(self.plugin.sandbox_sessions.values()))["key_id"], second)
+
+    async def test_usage_limit_blocks_activation_but_not_pause_or_kill(self):
+        self.plugin.config.update(user_daily_calls=1)
+        event = Event("budget-test")
+        self.assertIn("Created sandbox", await self.plugin.create_session_sandbox(event))
+        self.assertIn("调用次数已达上限", await self.plugin.run_python_code(event, "print(1)"))
+        self.assertIn("Sandbox paused.", await self.plugin.pause_session_sandbox(event))
+        self.assertIn("调用次数已达上限", await self.plugin.resume_session_sandbox(event))
+        self.assertEqual(FakeSDK.connect_count, 0)
+        await self.plugin.kill_session_sandbox(event)
+        self.assertEqual(FakeSDK.kill_count, 1)
+
+    async def test_group_rule_switch_does_not_restore_previous_scope_or_access(self):
+        self.plugin.config.update(enable_user_whitelist=True, user_whitelist=["user"])
+        first, second = Event(), Event("nonmember")
+        group = "test:GroupMessage:known-group"
+        for event in (first, second):
+            event.unified_msg_origin = group
+        await self.plugin.remember_session_files(second)
+        self.assertIn(group, self.panel.snapshot()["known_groups"])
+        session, box = await self.existing(group, status="paused")
+        self.plugin.generated_files[session] = [{"name": "private-file", "size": 1, "remote_path": "/home/user/private-file"}]
+        result = await self.manage("set_group", group=group, scope="group_member", admission="all")
+        self.assertEqual(result.status_code, 200)
+        self.assertNotEqual(self.plugin._get_session_id(first), self.plugin._get_session_id(second))
+        self.assertEqual(await self.plugin.e2b_list_files(first), "No generated files are currently cached for this session.")
+        self.assertTrue(self.plugin._is_user_allowed(second))
+        self.assertFalse(self.plugin._is_user_allowed(Event("nonmember")))
+        async with self.plugin._group_operation(first, self.plugin._get_session_id(first)):
+            result = await self.manage("set_group", group=group, scope="disabled", admission="inherit")
+            self.assertEqual(self.code(result), "group_busy")
+        result = await self.manage("set_group", group=group, scope="disabled", admission="inherit")
+        self.assertEqual(result.status_code, 200)
+        self.assertIn("已停用", await self.plugin.e2b_send_file(second))
+        result = await self.manage("set_group", group=group, scope="inherit", admission="inherit")
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(self.panel.snapshot()["group_rules"])
+        self.assertFalse(self.plugin._is_user_allowed(second))
+        self.assertNotEqual(self.plugin._get_session_id(first), session)
+        self.assertIn(box.sandbox_id, FakeSDK.boxes)
+        self.assertEqual(FakeSDK.kill_count, 0)
+
+    async def test_execution_history_is_filtered_and_diagnostics_are_aggregate_only(self):
+        event = Event("personal-identifier")
+        code = "print('private code marker')"
+        await self.plugin.run_python_code(event, code)
+        box = next(iter(FakeSDK.boxes.values()))
+        box.run_error = asyncio.TimeoutError()
+        await self.plugin.run_python_code(event, "print(2)")
+        key = self.panel.snapshot()["keys"][0]["key_ref"]
+        data = (await self.manage("history", session="", key_ref=key, result="timeout", page=0)).content["data"]
+        self.assertEqual(len(data["rows"]), 1)
+        self.assertEqual(data["rows"][0]["reused"], 1)
+        ref = data["rows"][0]["session"]
+        data = (await self.manage("history", session=ref, key_ref="", result="", page=0)).content["data"]
+        self.assertEqual([row["result"] for row in data["rows"]], ["timeout", "success"])
+        response = await self.manage("diagnostics")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content["data"]["recent_execution"]["day"]["count"], 2)
+        encoded = json.dumps(response.content)
+        for secret in (code, event.user, key, box.sandbox_id, *self.plugin._key_pool._keys.values()):
+            self.assertNotIn(secret, encoded)
 
     async def test_registered_route_shape_and_authentication(self):
         with patch.object(panel_module, "import_module", side_effect=lambda name: self.web if name == "astrbot.api.web" else ContractJWT):
