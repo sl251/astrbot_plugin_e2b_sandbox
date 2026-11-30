@@ -34,6 +34,7 @@ from .constants import (
     PENDING_UPLOAD_TTL_SECONDS,
     SANDBOX_PATH_PATTERN,
 )
+from .utils import config_get
 from .file_transfer import download_http, read_limited
 from .utils import shlex_quote
 
@@ -645,7 +646,7 @@ class MediaMixin:
             return []
 
         max_bytes = self._safe_int(
-            self.config.get("max_return_file_size_mb"),
+            config_get(self.config, "max_return_file_size_mb"),
             DEFAULT_MAX_RETURN_FILE_SIZE_MB,
             minimum=1,
             maximum=MAX_RETURN_FILE_SIZE_MB,
@@ -888,12 +889,12 @@ class MediaMixin:
 
     def _download_url(self, url: str):
         config = getattr(self, "config", None) or {}
-        proxy = str(config.get("proxy", DEFAULT_PROXY) or "").strip() or None
+        proxy = str(config_get(config, "proxy", DEFAULT_PROXY) or "").strip() or None
         return download_http(url, self._max_upload_bytes(), proxy=proxy)
 
     def _max_upload_bytes(self):
         return self._safe_int(
-            self.config.get("max_upload_file_size_mb"), DEFAULT_MAX_UPLOAD_FILE_SIZE_MB,
+            config_get(self.config, "max_upload_file_size_mb"), DEFAULT_MAX_UPLOAD_FILE_SIZE_MB,
             minimum=1, maximum=100,
         ) * 1024 * 1024
 
@@ -1020,7 +1021,7 @@ class MediaMixin:
             return
 
         retention_hours = self._safe_int(
-            self.config.get("file_retention_hours"),
+            config_get(self.config, "file_retention_hours"),
             DEFAULT_FILE_RETENTION_HOURS,
             minimum=1,
             maximum=168,

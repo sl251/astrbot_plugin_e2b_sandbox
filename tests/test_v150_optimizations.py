@@ -310,8 +310,11 @@ class ConfigAndPanelEnhancementTests(unittest.TestCase):
     def test_conf_schema_and_metadata_keys_and_defaults_are_aligned(self):
         schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
         meta_text = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
-        for key in schema:
+        for key, item in schema.items():
             self.assertIn(f"  {key}:", meta_text, f"metadata.yaml 缺少配置键 {key}")
+            if isinstance(item, dict) and item.get("type") == "object":
+                for sub_key in item.get("items", {}):
+                    self.assertIn(f"      {sub_key}:", meta_text, f"metadata.yaml 缺少分组子键 {key}.{sub_key}")
         self.assertRegex(meta_text, r'version:\s*"\d+\.\d+\.\d+"')
 
     @unittest.skipUnless(shutil.which("node"), "Node unavailable; IME & view mode check skipped")
@@ -359,7 +362,7 @@ const ids = [
   'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'fill-kill-id', 'kill-match-hint',
   'action-feedback', 'sessions-section', 'sessions-region', 'view-table-btn', 'view-card-btn',
   'confirm-title', 'confirm-description', 'confirm-session', 'confirm-sandbox', 'confirm-key',
-  'pause-ack-label', 'kill-input-label', 'slot-matrix', 'scope-badge'
+  'pause-ack-label', 'kill-input-label', 'capacity-used', 'capacity-limit', 'scope-badge'
 ];
 const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
 els.get('status-filter').value = 'all';
@@ -417,8 +420,9 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
 });
 (async () => {
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(els.get('scope-badge').textContent, '群聊按成员独立隔离');
-  assert.equal(els.get('slot-matrix').children.length, 3);
+  assert.equal(els.get('scope-badge').textContent, '成员独立');
+  assert.equal(els.get('capacity-used').textContent, '1');
+  assert.equal(els.get('capacity-limit').textContent, '3');
 
   // 测试表格/卡片视图切换
   els.get('view-card-btn').dispatch('click');

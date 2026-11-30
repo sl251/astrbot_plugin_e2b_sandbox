@@ -18,120 +18,136 @@ configs:
   e2b_api_keys:
     type: list
     default: []
-    description: "E2B API Keys（主入口，支持多账户轮询与 `e2b_xxx # 备注名` 别名语法）"
-  e2b_api_key:
-    type: string
-    default: ""
-    description: "旧版单 Key（仅用于升级前创建的旧沙箱归属迁移，新安装留空）"
-  timeout:
-    type: int
-    default: 60
-    description: "单次 Python 代码执行超时（秒，最小 5）"
-  max_output_length:
-    type: int
-    default: 2000
-    description: "返回给 LLM 的最大文本长度（字符，范围 200–20000）"
+    description: "E2B API Keys（每行一个 Key，支持末尾 # 备注名，多把 Key 自动轮询）"
   proxy:
     type: string
     default: ""
-    description: "可选代理地址，例如 http://127.0.0.1:10809"
-  default_template:
-    type: string
-    default: ""
-    description: "默认使用的 E2B Template ID，留空时使用默认环境"
+    description: "代理地址（留空直连，如 http://127.0.0.1:7890）"
   sandbox_scope:
     type: string
     default: "session"
-    description: "沙箱隔离粒度：session（群聊全员共用）或 group_member（群聊按成员独立沙箱）"
-  prefer_e2b_for_code:
-    type: bool
-    default: true
-    description: "本轮 E2B 执行工具可用时，提示日常代码优先走云沙箱；不把宿主机任务静默转移到云端"
-  hide_restricted_local_tools:
-    type: bool
-    default: true
-    description: "local 模式要求管理员时，为通过插件准入的非管理员隐藏当前请求的本机执行工具"
+    description: "群聊沙箱模式：session（全群共享）或 group_member（成员独立）"
   enable_user_whitelist:
     type: bool
     default: true
-    description: "开启后仅白名单用户可使用所有 E2B 工具；关闭后所有用户可用，全局容量限制仍生效"
+    description: "启用用户白名单；关闭后对所有人开放"
   user_whitelist:
     type: list
     default: []
-    description: "允许使用插件的用户 ID；启用白名单时，留空表示禁止所有用户使用"
-  max_running_sandboxes:
-    type: int
-    default: 3
-    description: "本插件实例中所有会话合计的运行/待确认沙箱上限（1–20）；暂停的沙箱不占名额"
-  max_queue_size:
-    type: int
-    default: 10
-    description: "容量已满时最多允许等待的请求数（0–100）；0 表示不排队"
-  queue_wait_timeout:
-    type: int
-    default: 15
-    description: "等待运行名额的最长时间（1–120 秒）；超时后返回繁忙"
-  allow_keep_running:
-    type: bool
-    default: false
-    description: "默认执行后强制暂停；开启后才允许 auto_pause=false，空闲自动暂停仍生效"
-  idle_pause_seconds:
-    type: int
-    default: 30
-    description: "空闲沙箱自动暂停时间（5–3600 秒）；正在执行的任务不会被空闲清理中断"
-  max_upload_file_size_mb:
-    type: int
-    default: 20
-    description: "单个公网 HTTP(S) 或本地附件上传上限（1–100 MB）；超限终止本次执行"
-  max_return_file_size_mb:
-    type: int
-    default: 5
-    description: "允许下载并发送给用户的单个生成文件大小上限（1–50 MB）"
-  paused_sandbox_retention_hours:
-    type: int
-    default: 12
-    description: "后台每分钟检查，暂停超过此时长的沙箱会销毁（1–720 小时）；销毁后变量和文件无法恢复"
-  file_retention_hours:
-    type: int
-    default: 24
-    description: "data/plugin_data 中导出缓存文件的保留时长（1–168 小时）"
-  execution_history_days:
-    type: int
-    default: 30
-    description: "执行历史保留天数（7–365）"
-  user_daily_calls:
-    type: int
-    default: 0
-    description: "个人每日调用上限（0 不限制）"
-  group_daily_calls:
-    type: int
-    default: 0
-    description: "群聊每日调用上限（0 不限制）"
-  user_daily_runtime:
-    type: int
-    default: 0
-    description: "个人每日运行秒数上限（0 不限制）"
-  group_daily_runtime:
-    type: int
-    default: 0
-    description: "群聊每日运行秒数上限（0 不限制）"
-  user_cooldown_seconds:
-    type: int
-    default: 0
-    description: "个人冷却秒数（0 不限制）"
-  group_cooldown_seconds:
-    type: int
-    default: 0
-    description: "群聊冷却秒数（0 不限制）"
-  global_daily_runtime:
-    type: int
-    default: 0
-    description: "全局每日运行秒数上限（0 不限制）"
-  estimated_hourly_usd:
-    type: float
-    default: 0.0
-    description: "每台沙箱每小时预估费用（美元，0 表示未设置）"
-  monthly_budget_usd:
-    type: float
-    default: 0.0
-    description: "全局每月预估预算（美元，0 不限制）"
+    description: "白名单用户 ID（如 QQ 号）"
+  billing_preset:
+    type: string
+    default: "off"
+    description: "费用估算规格预设（off / e2b_2c512m / e2b_2c1g / e2b_2c4g / e2b_4c8g / e2b_8c8g / custom）"
+  quota_settings:
+    type: object
+    description: "用量限制与预算"
+    items:
+      monthly_budget_usd:
+        type: float
+        default: 0.0
+        description: "每月预估预算上限（美元，0 不限制）"
+      estimated_hourly_usd:
+        type: float
+        default: 0.0
+        description: "自定义每小时费率（美元，仅 custom 预设生效）"
+      user_daily_calls:
+        type: int
+        default: 0
+        description: "个人每日调用上限（次，0 不限制）"
+      group_daily_calls:
+        type: int
+        default: 0
+        description: "群聊每日调用上限（次，0 不限制）"
+      user_daily_runtime:
+        type: int
+        default: 0
+        description: "个人每日运行时长上限（秒，0 不限制）"
+      group_daily_runtime:
+        type: int
+        default: 0
+        description: "群聊每日运行时长上限（秒，0 不限制）"
+      global_daily_runtime:
+        type: int
+        default: 0
+        description: "全局每日运行时长上限（秒，0 不限制）"
+      user_cooldown_seconds:
+        type: int
+        default: 0
+        description: "个人调用冷却（秒，0 不限制）"
+      group_cooldown_seconds:
+        type: int
+        default: 0
+        description: "群聊调用冷却（秒，0 不限制）"
+  runtime_settings:
+    type: object
+    description: "并发与休眠策略"
+    items:
+      max_running_sandboxes:
+        type: int
+        default: 3
+        description: "同时运行上限（1–20 台）"
+      timeout:
+        type: int
+        default: 60
+        description: "单次执行超时（秒，至少 5）"
+      idle_pause_seconds:
+        type: int
+        default: 30
+        description: "空闲自动休眠（5–3600 秒）"
+      paused_sandbox_retention_hours:
+        type: int
+        default: 12
+        description: "休眠保留时长（1–720 小时，到期销毁）"
+      max_queue_size:
+        type: int
+        default: 10
+        description: "排队请求上限（0–100，0 表示不排队）"
+      queue_wait_timeout:
+        type: int
+        default: 15
+        description: "排队等待超时（1–120 秒）"
+      allow_keep_running:
+        type: bool
+        default: false
+        description: "允许执行后保持运行"
+  advanced_settings:
+    type: object
+    description: "文件、模板与高级选项"
+    items:
+      default_template:
+        type: string
+        default: ""
+        description: "默认模板 ID，留空使用 E2B 默认环境"
+      max_output_length:
+        type: int
+        default: 2000
+        description: "最大输出长度（200–20000 字符）"
+      max_upload_file_size_mb:
+        type: int
+        default: 20
+        description: "上传文件上限（1–100 MB）"
+      max_return_file_size_mb:
+        type: int
+        default: 5
+        description: "回传文件上限（1–50 MB）"
+      file_retention_hours:
+        type: int
+        default: 24
+        description: "导出缓存保留（1–168 小时）"
+      execution_history_days:
+        type: int
+        default: 30
+        description: "执行历史保留（7–365 天，不保存代码与附件）"
+      prefer_e2b_for_code:
+        type: bool
+        default: true
+        description: "优先使用云沙箱执行代码"
+      hide_restricted_local_tools:
+        type: bool
+        default: true
+        description: "对非管理员隐藏本机执行工具"
+      e2b_api_key:
+        type: string
+        default: ""
+        description: "旧版单 Key（迁移用，新安装留空）"

@@ -28,6 +28,7 @@ from .constants import (
 from .runtime_capacity import SandboxBusyError
 from .cloud_check import CloudCheck, CloudTargetChanged
 from .usage_store import LIMITS, nonnegative
+from .utils import config_get
 
 SNAPSHOT_ROUTE = f"/{PLUGIN_NAME}/dashboard/snapshot"
 ACTION_ROUTE = f"/{PLUGIN_NAME}/dashboard/action"
@@ -398,10 +399,10 @@ class WebPanel:
         } for identifier in order]
         capacity = getattr(plugin, "_capacity", None)
         config = getattr(plugin, "config", None) or {}
-        limit = _bounded_int(config.get("max_running_sandboxes"),
+        limit = _bounded_int(config_get(config, "max_running_sandboxes"),
                              DEFAULT_MAX_RUNNING_SANDBOXES, 1, 20)
         occupied = len(getattr(capacity, "occupied", ()))
-        raw_scope = str(config.get("sandbox_scope", DEFAULT_SANDBOX_SCOPE) or DEFAULT_SANDBOX_SCOPE).strip()
+        raw_scope = str(config_get(config, "sandbox_scope", DEFAULT_SANDBOX_SCOPE) or DEFAULT_SANDBOX_SCOPE).strip()
         scope = raw_scope if raw_scope in _SAFE_SCOPES else DEFAULT_SANDBOX_SCOPE
         return {
             "generated_at": time.time(),
@@ -412,20 +413,31 @@ class WebPanel:
                 "occupied": occupied,
                 "available": max(0, limit - occupied),
                 "waiting": _bounded_int(getattr(capacity, "waiting", 0), 0, 0, 100),
-                "max_queue": _bounded_int(config.get("max_queue_size"),
+                "max_queue": _bounded_int(config_get(config, "max_queue_size"),
                                           DEFAULT_MAX_QUEUE_SIZE, 0, 100),
-                "wait_timeout_seconds": _bounded_int(config.get("queue_wait_timeout"),
+                "wait_timeout_seconds": _bounded_int(config_get(config, "queue_wait_timeout"),
                                                      DEFAULT_QUEUE_WAIT_TIMEOUT, 1, 120),
                 "runtime_limit": _bounded_int(getattr(capacity, "limit", limit), limit, 1, 20),
-                "idle_pause_seconds": _bounded_int(config.get("idle_pause_seconds"),
+                "idle_pause_seconds": _bounded_int(config_get(config, "idle_pause_seconds"),
                                                    DEFAULT_IDLE_PAUSE_SECONDS, 5, 3600),
-                "paused_retention_hours": _bounded_int(config.get("paused_sandbox_retention_hours"),
+                "paused_retention_hours": _bounded_int(config_get(config, "paused_sandbox_retention_hours"),
                                                        DEFAULT_PAUSED_RETENTION_HOURS, 1, 720),
-                "upload_limit_mb": _bounded_int(config.get("max_upload_file_size_mb"),
+                "upload_limit_mb": _bounded_int(config_get(config, "max_upload_file_size_mb"),
                                                 DEFAULT_MAX_UPLOAD_FILE_SIZE_MB, 1, 100),
-                "return_file_limit_mb": _bounded_int(config.get("max_return_file_size_mb"),
+                "return_file_limit_mb": _bounded_int(config_get(config, "max_return_file_size_mb"),
                                                      DEFAULT_MAX_RETURN_FILE_SIZE_MB, 1, MAX_RETURN_FILE_SIZE_MB),
                 "sandbox_scope": scope,
+            },
+            "limits": {
+                "whitelist_enabled": config_get(config, "enable_user_whitelist", True) is not False,
+                "user_daily_calls": int(nonnegative(config_get(config, "user_daily_calls"))),
+                "group_daily_calls": int(nonnegative(config_get(config, "group_daily_calls"))),
+                "user_daily_runtime": int(nonnegative(config_get(config, "user_daily_runtime"))),
+                "group_daily_runtime": int(nonnegative(config_get(config, "group_daily_runtime"))),
+                "global_daily_runtime": int(nonnegative(config_get(config, "global_daily_runtime"))),
+                "user_cooldown_seconds": int(nonnegative(config_get(config, "user_cooldown_seconds"))),
+                "group_cooldown_seconds": int(nonnegative(config_get(config, "group_cooldown_seconds"))),
+                "monthly_budget_usd": nonnegative(config_get(config, "monthly_budget_usd")),
             },
             "plugin": {
                 "version": self._plugin_version(),
@@ -588,20 +600,31 @@ class WebPanel:
         except ImportError:
             host_version = ""
         sdk = plugin._sandbox_sdk
+        usage = snapshot["usage"]
+        # 诊断导出仅保留汇总指标，严格剔除含 key_ref 的分 Key 列表与单轮明细分项
+        aggregate_usage = {
+            k: v for k, v in usage.items() if k != "recent"
+        }
+        for win in ("day", "week"):
+            if isinstance(aggregate_usage.get(win), dict):
+                aggregate_usage[win] = {
+                    k: v for k, v in aggregate_usage[win].items() if k != "keys"
+                }
         return {
             "generated_at": snapshot["generated_at"],
             "versions": {"plugin": self._plugin_version(), "astrbot": self._public_text(host_version, 40) or installed("astrbot"),
                          "python": py_platform.python_version(),
                          "e2b": installed("e2b"), "e2b_code_interpreter": installed("e2b-code-interpreter")},
             "configuration": {
-                "whitelist_enabled": plugin.config.get("enable_user_whitelist", True) is not False,
+                "whitelist_enabled": config_get(plugin.config, "enable_user_whitelist", True) is not False,
                 "whitelist_size": len(plugin._normalize_user_whitelist()),
                 "default_scope": plugin._default_scope(),
                 "history_retention_days": plugin._usage.history_retention_days,
                 "group_rule_count": len(snapshot["group_rules"]),
-                "proxy_configured": bool(str(plugin.config.get("proxy") or "").strip()),
-                "custom_template_configured": bool(str(plugin.config.get("default_template") or "").strip()),
-                "limits": {name: nonnegative(plugin.config.get(name)) for name, _, _, _ in LIMITS},
+                "proxy_configured": bool(str(config_get(plugin.config, "proxy") or "").strip()),
+                "custom_template_configured": bool(str(config_get(plugin.config, "default_template") or "").strip()),
+                "limits": {name: nonnegative(config_get(plugin.config, name)) for name, _, _, _ in LIMITS},
+                "billing_preset": plugin._usage.billing_preset,
                 "estimated_hourly_usd": plugin._usage.rate,
             },
             "runtime": {"uptime_seconds": snapshot["plugin"]["uptime_seconds"],
@@ -618,7 +641,7 @@ class WebPanel:
                             ),
                             "pause": bool(sdk is not None and (hasattr(sdk, "pause") or hasattr(sdk, "beta_pause"))),
                         }},
-            "recent_execution": snapshot["usage"],
+            "recent_execution": aggregate_usage,
         }
 
     async def _run_cloud_check(self):

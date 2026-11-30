@@ -1,155 +1,238 @@
 {
   "e2b_api_keys": {
     "type": "list",
-    "description": "E2B API Keys（多账户轮询）",
-    "hint": "推荐在这里填。每行一个 Key（支持 `e2b_xxx # 主力号` 语法为面板添加备注名），只填一把也可以。新沙箱按顺序轮询；已有沙箱始终沿用创建时的那把 Key。",
+    "description": "E2B API Keys",
+    "hint": "每行一个 Key，可在末尾加 # 备注名；多把 Key 自动轮询。",
     "default": []
-  },
-  "e2b_api_key": {
-    "type": "string",
-    "description": "旧版单 Key（升级迁移用）",
-    "hint": "仅用于识别旧版本创建的沙箱归属。曾用单 Key 创建过沙箱的，升级后先保留原值并重载，完成归属迁移后再把 Key 移到上面的列表并清空这里；新配置留空即可。",
-    "default": ""
-  },
-  "timeout": {
-    "type": "int",
-    "description": "执行超时（秒）",
-    "hint": "单次 Python 执行最长等待时间，至少 5 秒；超时后尝试暂停沙箱。",
-    "default": 60
-  },
-  "max_output_length": {
-    "type": "int",
-    "description": "最大输出长度（字符）",
-    "hint": "返回给模型的执行结果文本上限，范围 200–20000 字符。",
-    "default": 2000
   },
   "proxy": {
     "type": "string",
     "description": "代理地址",
-    "hint": "留空表示直连；国内服务器请填写代理地址，示例：http://127.0.0.1:10809。",
-    "default": ""
-  },
-  "default_template": {
-    "type": "string",
-    "description": "默认模板 ID",
-    "hint": "留空使用 E2B 默认环境；填写后从指定模板创建沙箱。",
+    "hint": "留空直连；如 http://127.0.0.1:7890。",
     "default": ""
   },
   "sandbox_scope": {
     "type": "string",
-    "description": "群聊沙箱隔离粒度",
-    "hint": "session 表示同一群聊全员共用一台协作沙箱；group_member 表示群聊中每位成员分配独立沙箱（互不干扰、不串文件，但各自计算配额）。私聊不受影响。",
+    "description": "群聊沙箱模式",
+    "hint": "私聊不受影响。",
     "options": ["session", "group_member"],
-    "labels": ["按会话共享（群聊共用）", "群聊按成员独立隔离"],
+    "labels": ["全群共享", "成员独立"],
     "default": "session"
-  },
-  "prefer_e2b_for_code": {
-    "type": "bool",
-    "description": "默认使用云端执行",
-    "hint": "本轮有 E2B 执行工具且用户通过插件准入时，提示日常代码、计算、绘图和附件处理优先使用 E2B；明确针对宿主机的任务仍按宿主机权限处理。",
-    "default": true
-  },
-  "hide_restricted_local_tools": {
-    "type": "bool",
-    "description": "隐藏无权本机执行",
-    "hint": "用户通过插件准入、会话使用 local 且本机执行要求管理员时，对非管理员隐藏当前主 agent 请求中的 Shell、Python 和 Shell 会话工具；保留文件工具及原有权限校验。",
-    "default": true
   },
   "enable_user_whitelist": {
     "type": "bool",
     "description": "启用用户白名单",
-    "hint": "开启仅允许名单内用户，空名单禁止所有人；关闭对所有用户开放。",
+    "hint": "开启后仅允许下方名单使用，关闭则对所有人开放。",
     "default": true
   },
   "user_whitelist": {
     "type": "list",
-    "description": "用户白名单",
-    "hint": "每项填写一个用户 ID，例如 QQ 号；仅在白名单开关开启时生效。",
+    "description": "白名单用户 ID",
+    "hint": "每项填写一个用户 ID（如 QQ 号）。",
     "default": []
   },
-  "max_running_sandboxes": {
-    "type": "int",
-    "description": "全局运行上限",
-    "hint": "单个插件实例的所有会话共用，范围 1–20；暂停沙箱不占名额。",
-    "default": 3
+  "billing_preset": {
+    "type": "string",
+    "description": "费用估算规格",
+    "hint": "按 E2B 官方每秒费率估算，仅供参考。",
+    "options": [
+      "off",
+      "e2b_2c512m",
+      "e2b_2c1g",
+      "e2b_2c4g",
+      "e2b_4c8g",
+      "e2b_8c8g",
+      "custom"
+    ],
+    "labels": [
+      "不估算费用",
+      "E2B 基础 · 2 vCPU / 512 MB（约 $0.000030/秒 · $0.109/时）",
+      "E2B 轻量 · 2 vCPU / 1 GB（约 $0.000033/秒 · $0.117/时）",
+      "E2B 标准 · 2 vCPU / 4 GB（约 $0.000046/秒 · $0.166/时）",
+      "E2B 进阶 · 4 vCPU / 8 GB（约 $0.000092/秒 · $0.331/时）",
+      "E2B 高性能 · 8 vCPU / 8 GB（约 $0.000148/秒 · $0.533/时）",
+      "自定义费率（在下方用量与预算中填写）"
+    ],
+    "default": "off"
   },
-  "max_queue_size": {
-    "type": "int",
-    "description": "排队请求上限",
-    "hint": "运行名额满时最多等待 0–100 个请求；设为 0 则直接返回繁忙。",
-    "default": 10
+  "quota_settings": {
+    "type": "object",
+    "description": "用量限制与预算",
+    "hint": "默认均为 0（不限制），按需开启。",
+    "collapsed": true,
+    "items": {
+      "monthly_budget_usd": {
+        "type": "float",
+        "description": "每月预估预算上限（美元）",
+        "hint": "0 不限制；需先在上方选择费用规格或填写自定义费率。",
+        "default": 0.0
+      },
+      "estimated_hourly_usd": {
+        "type": "float",
+        "description": "自定义每小时费率（美元）",
+        "hint": "仅当上方规格选「自定义费率」时生效。",
+        "default": 0.0
+      },
+      "user_daily_calls": {
+        "type": "int",
+        "description": "个人每日调用上限（次）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "group_daily_calls": {
+        "type": "int",
+        "description": "群聊每日调用上限（次）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "user_daily_runtime": {
+        "type": "int",
+        "description": "个人每日运行时长上限（秒）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "group_daily_runtime": {
+        "type": "int",
+        "description": "群聊每日运行时长上限（秒）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "global_daily_runtime": {
+        "type": "int",
+        "description": "全局每日运行时长上限（秒）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "user_cooldown_seconds": {
+        "type": "int",
+        "description": "个人调用冷却（秒）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "group_cooldown_seconds": {
+        "type": "int",
+        "description": "群聊调用冷却（秒）",
+        "hint": "0 不限制。",
+        "default": 0
+      }
+    }
   },
-  "queue_wait_timeout": {
-    "type": "int",
-    "description": "排队超时（秒）",
-    "hint": "等待运行名额的最长时间，范围 1–120 秒；超时后返回繁忙。",
-    "default": 15
+  "runtime_settings": {
+    "type": "object",
+    "description": "并发与休眠策略",
+    "hint": "控制同时运行数量、超时与自动省费休眠。",
+    "collapsed": true,
+    "items": {
+      "max_running_sandboxes": {
+        "type": "int",
+        "description": "同时运行上限（台）",
+        "hint": "范围 1–20；休眠中的沙箱不占名额。",
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        },
+        "default": 3
+      },
+      "timeout": {
+        "type": "int",
+        "description": "单次执行超时（秒）",
+        "hint": "至少 5 秒。",
+        "default": 60
+      },
+      "idle_pause_seconds": {
+        "type": "int",
+        "description": "空闲自动休眠（秒）",
+        "hint": "范围 5–3600；休眠后停止计费。",
+        "default": 30
+      },
+      "paused_sandbox_retention_hours": {
+        "type": "int",
+        "description": "休眠保留时长（小时）",
+        "hint": "范围 1–720；到期销毁且无法恢复。",
+        "obvious_hint": true,
+        "default": 12
+      },
+      "max_queue_size": {
+        "type": "int",
+        "description": "排队请求上限",
+        "hint": "范围 0–100；0 表示不排队。",
+        "default": 10
+      },
+      "queue_wait_timeout": {
+        "type": "int",
+        "description": "排队等待超时（秒）",
+        "hint": "范围 1–120。",
+        "default": 15
+      },
+      "allow_keep_running": {
+        "type": "bool",
+        "description": "允许执行后保持运行",
+        "hint": "关闭更省费；开启后仍受空闲休眠控制。",
+        "default": false
+      }
+    }
   },
-  "allow_keep_running": {
-    "type": "bool",
-    "description": "执行后保持运行",
-    "hint": "开启后才允许模型传 auto_pause=false；空闲自动暂停仍生效。",
-    "default": false
-  },
-  "idle_pause_seconds": {
-    "type": "int",
-    "description": "空闲暂停（秒）",
-    "hint": "空闲超过此时长自动暂停，范围 5–3600 秒；正在执行的任务不受影响。",
-    "default": 30
-  },
-  "max_upload_file_size_mb": {
-    "type": "int",
-    "description": "上传文件上限（MB）",
-    "hint": "单个附件上传到沙箱前的大小上限，范围 1–100 MB；同时限制公网 HTTP(S) 下载和本地附件读取，超限会终止本次执行。",
-    "default": 20
-  },
-  "max_return_file_size_mb": {
-    "type": "int",
-    "description": "回传文件上限（MB）",
-    "hint": "从沙箱下载并发送给用户的单个文件大小上限，范围 1–50 MB；过大的文件会跳过。",
-    "default": 5
-  },
-  "paused_sandbox_retention_hours": {
-    "type": "int",
-    "description": "暂停保留（小时）",
-    "hint": "范围 1–720 小时，后台每分钟检查；到期销毁文件和变量，无法恢复，聊天不续期。",
-    "obvious_hint": true,
-    "default": 12
-  },
-  "file_retention_hours": {
-    "type": "int",
-    "description": "导出文件保留（小时）",
-    "hint": "本地导出文件缓存的保留时长，范围 1–168 小时；与云端沙箱保留时间独立。",
-    "default": 24
-  },
-  "execution_history_days": {
-    "type": "int", "description": "执行历史保留（天）", "hint": "7–365 天，不保存代码和附件。", "default": 30
-  },
-  "user_daily_calls": {
-    "type": "int", "description": "个人每日调用上限", "hint": "0 不限制；按 UTC 日期重置。", "default": 0
-  },
-  "group_daily_calls": {
-    "type": "int", "description": "群聊每日调用上限", "hint": "0 不限制；每个群单独计数。", "default": 0
-  },
-  "user_daily_runtime": {
-    "type": "int", "description": "个人每日运行时长上限（秒）", "hint": "0 不限制。", "default": 0
-  },
-  "group_daily_runtime": {
-    "type": "int", "description": "群聊每日运行时长上限（秒）", "hint": "0 不限制。", "default": 0
-  },
-  "user_cooldown_seconds": {
-    "type": "int", "description": "个人调用冷却（秒）", "hint": "0 不限制。", "default": 0
-  },
-  "group_cooldown_seconds": {
-    "type": "int", "description": "群聊调用冷却（秒）", "hint": "0 不限制。", "default": 0
-  },
-  "global_daily_runtime": {
-    "type": "int", "description": "全局每日运行时长上限（秒）", "hint": "0 不限制。", "default": 0
-  },
-  "estimated_hourly_usd": {
-    "type": "float", "description": "每台沙箱每小时预估费用（美元）", "hint": "按所用模板估算；0 表示未设置。", "default": 0.0
-  },
-  "monthly_budget_usd": {
-    "type": "float", "description": "全局每月预估预算（美元）", "hint": "0 不限制；启用时请同时设置每小时预估费用。", "default": 0.0
+  "advanced_settings": {
+    "type": "object",
+    "description": "文件、模板与高级选项",
+    "hint": "自定义模板、文件大小上限与兼容性选项。",
+    "collapsed": true,
+    "items": {
+      "default_template": {
+        "type": "string",
+        "description": "默认模板 ID",
+        "hint": "留空使用 E2B 默认环境。",
+        "default": ""
+      },
+      "max_output_length": {
+        "type": "int",
+        "description": "最大输出长度（字符）",
+        "hint": "范围 200–20000。",
+        "default": 2000
+      },
+      "max_upload_file_size_mb": {
+        "type": "int",
+        "description": "上传文件上限（MB）",
+        "hint": "范围 1–100。",
+        "default": 20
+      },
+      "max_return_file_size_mb": {
+        "type": "int",
+        "description": "回传文件上限（MB）",
+        "hint": "范围 1–50。",
+        "default": 5
+      },
+      "file_retention_hours": {
+        "type": "int",
+        "description": "导出缓存保留（小时）",
+        "hint": "范围 1–168。",
+        "default": 24
+      },
+      "execution_history_days": {
+        "type": "int",
+        "description": "执行历史保留（天）",
+        "hint": "范围 7–365，不保存代码与附件。",
+        "default": 30
+      },
+      "prefer_e2b_for_code": {
+        "type": "bool",
+        "description": "优先使用云沙箱执行代码",
+        "hint": "日常计算、绘图和表格处理优先走云端。",
+        "default": true
+      },
+      "hide_restricted_local_tools": {
+        "type": "bool",
+        "description": "对非管理员隐藏本机执行工具",
+        "hint": "避免模型误调无权限的本机命令工具。",
+        "default": true
+      },
+      "e2b_api_key": {
+        "type": "string",
+        "description": "旧版单 Key（迁移用）",
+        "hint": "仅旧版升级迁移使用，新安装留空。",
+        "default": ""
+      }
+    }
   }
 }

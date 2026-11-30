@@ -24,7 +24,7 @@ from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
 from .usage_store import UsageLimitReached
-from .utils import shlex_quote
+from .utils import config_get, shlex_quote
 
 # 反向映射：用于远端快速调用 importlib.util.find_spec 检测包是否已预装，避免每次无谓启动 pip
 _PACKAGE_TO_MODULE = {pkg: mod for mod, pkg in IMPORT_PACKAGE_MAP.items()}
@@ -73,9 +73,9 @@ class ExecutorMixin:
         if self._sandbox_sdk is None:
             return "Error: self._sandbox_sdk class not found."
 
-        exec_timeout = self._safe_int(self.config.get("timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
+        exec_timeout = self._safe_int(config_get(self.config, "timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
         output_limit = self._safe_int(
-            self.config.get("max_output_length"),
+            config_get(self.config, "max_output_length"),
             DEFAULT_OUTPUT_LIMIT,
             minimum=200,
             maximum=MAX_RESULT_LIMIT,
@@ -95,7 +95,7 @@ class ExecutorMixin:
         reused = None
         outcome = "failure"
         finished = None
-        auto_pause = auto_pause is not False or self.config.get("allow_keep_running", False) is not True
+        auto_pause = auto_pause is not False or config_get(self.config, "allow_keep_running", False) is not True
 
         async with self._session_operation(session_id, event):
             stage = "sandbox activation"

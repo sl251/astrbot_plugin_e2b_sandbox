@@ -28,6 +28,7 @@ from .constants import (
 )
 from .runtime_capacity import SandboxBusyError
 from .usage_store import UsageLimitReached
+from .utils import config_get
 
 
 class SandboxManagerMixin:
@@ -98,9 +99,9 @@ class SandboxManagerMixin:
 
     async def _configure_capacity(self):
         await self._capacity.configure(
-            self._safe_int(self.config.get("max_running_sandboxes"), DEFAULT_MAX_RUNNING_SANDBOXES, minimum=1, maximum=20),
-            self._safe_int(self.config.get("max_queue_size"), DEFAULT_MAX_QUEUE_SIZE, minimum=0, maximum=100),
-            self._safe_int(self.config.get("queue_wait_timeout"), DEFAULT_QUEUE_WAIT_TIMEOUT, minimum=1, maximum=120),
+            self._safe_int(config_get(self.config, "max_running_sandboxes"), DEFAULT_MAX_RUNNING_SANDBOXES, minimum=1, maximum=20),
+            self._safe_int(config_get(self.config, "max_queue_size"), DEFAULT_MAX_QUEUE_SIZE, minimum=0, maximum=100),
+            self._safe_int(config_get(self.config, "queue_wait_timeout"), DEFAULT_QUEUE_WAIT_TIMEOUT, minimum=1, maximum=120),
         )
 
     async def _maintenance_loop(self):
@@ -113,7 +114,7 @@ class SandboxManagerMixin:
 
     async def _maintain_sessions(self):
         idle_seconds = self._safe_int(
-            self.config.get("idle_pause_seconds"), DEFAULT_IDLE_PAUSE_SECONDS,
+            config_get(self.config, "idle_pause_seconds"), DEFAULT_IDLE_PAUSE_SECONDS,
             minimum=5, maximum=3600,
         )
         now = time.time()
@@ -141,7 +142,7 @@ class SandboxManagerMixin:
         owner = key_id or meta.get("key_id")
         return {
             "api_key": self._key_pool.resolve(owner),
-            "proxy": str(self.config.get("proxy", DEFAULT_PROXY) or "").strip() or None,
+            "proxy": str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip() or None,
         }
 
     def _is_sandbox_not_found(self, exc):
@@ -324,7 +325,7 @@ class SandboxManagerMixin:
         now = time.time()
         cutoff = now - DEFAULT_SESSION_RETENTION_HOURS * 3600
         paused_cutoff = now - self._safe_int(
-            self.config.get("paused_sandbox_retention_hours"), DEFAULT_PAUSED_RETENTION_HOURS,
+            config_get(self.config, "paused_sandbox_retention_hours"), DEFAULT_PAUSED_RETENTION_HOURS,
             minimum=1, maximum=720,
         ) * 3600
         expired_session_ids = {
@@ -447,7 +448,7 @@ class SandboxManagerMixin:
             return None, {}, ""
 
         self._key_pool.ensure_any_available()
-        proxy = str(self.config.get("proxy", DEFAULT_PROXY) or "").strip()
+        proxy = str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip()
         await self._capacity.acquire(session_id)
         subjects = self._usage_subjects(event)
         last_rejection = None
@@ -566,7 +567,7 @@ class SandboxManagerMixin:
             )
 
         api_key = self._key_pool.resolve(key_id)
-        proxy = str(self.config.get("proxy", DEFAULT_PROXY) or "").strip()
+        proxy = str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip()
         connect_kwargs = {
             "sandbox_id": sandbox_id,
             "api_key": api_key,
@@ -666,7 +667,7 @@ class SandboxManagerMixin:
         if self._sandbox_sdk is None:
             raise RuntimeError("self._sandbox_sdk class not found.")
 
-        template = str(template or self.config.get("default_template", DEFAULT_TEMPLATE) or "").strip()
+        template = str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
         create_kwargs = {
             "api_key": api_key,
             "timeout": timeout,

@@ -5,6 +5,8 @@ import hashlib
 import re
 import time
 
+from .utils import config_get
+
 
 class KeyInCooldownError(RuntimeError):
     """排队中的创建请求在轮到该 Key 时若发现已进入冷却，需直接跳过而不发送 RPC。"""
@@ -44,9 +46,9 @@ class ApiKeyPool:
     """仅在新建沙箱时轮询选择账户；已有沙箱始终绑定创建时的原账户。"""
 
     def __init__(self, config):
-        legacy_raw = config.get("e2b_api_key")
+        legacy_raw = config_get(config, "e2b_api_key")
         legacy, legacy_alias = _parse_key_entry(legacy_raw) if isinstance(legacy_raw, str) else ("", "")
-        raw = config.get("e2b_api_keys") or []
+        raw = config_get(config, "e2b_api_keys") or []
         if isinstance(raw, str):
             entries = re.split(r"[,\r\n]+", raw)
         elif isinstance(raw, (list, tuple)):

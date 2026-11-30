@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="referrer" content="no-referrer">
-  <!-- 严格 CSP：宿主 plugin_page 通过同站路径 iframe（sandbox 阻断凭据）加载本页与 bridge-sdk.js；面板无任何外链资源，且宿主主题变量通过 CSSOM style.setProperty 注入，无需放开 http:/https: 或 unsafe-inline。 -->
+  <!-- 严格 CSP：宿主 plugin_page 通过同站路径 iframe 加载本页与 bridge-sdk.js；无外链资源、无内联脚本与内联样式。 -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'none'; font-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <title>E2B 云沙箱控制台</title>
   <link rel="stylesheet" href="./panel.css">
@@ -14,18 +14,24 @@
   <script src="./panel.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#sessions-section">跳到实例列表</a>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
 
-  <main class="shell">
+  <main class="shell" id="main-content" tabindex="-1">
     <!-- 顶部极简标题与控制栏 -->
     <header class="page-header">
       <div class="header-main">
         <div class="title-row">
           <h1>E2B 云沙箱</h1>
           <span class="chip chip--primary mono" id="plugin-version">v—</span>
-          <span class="chip chip--neutral" id="scope-badge" title="群聊沙箱隔离模式">群聊共享</span>
+          <span class="chip chip--neutral" id="scope-badge">群聊共享</span>
         </div>
         <div class="header-meta">
+          <label class="sync-inline" id="poll-pill" for="auto-refresh" title="切换 10 秒自动同步">
+            <input id="auto-refresh" type="checkbox" checked>
+            <span class="sync-dot" aria-hidden="true"></span>
+            <span id="poll-state">连接中</span>
+          </label>
+          <span class="meta-sep" aria-hidden="true">·</span>
           <span>运行 <strong class="mono" id="plugin-uptime">—</strong></span>
           <span class="meta-sep" aria-hidden="true">·</span>
           <span>同步 <span class="mono" id="last-updated">—</span></span>
@@ -33,37 +39,27 @@
       </div>
 
       <div class="header-actions">
-        <button class="btn btn--text" id="export-diagnostics" type="button" title="导出不含密钥和代码的脱敏诊断 JSON">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-            <polyline points="7 10 12 15 17 10"/>
-            <line x1="12" y1="15" x2="12" y2="3"/>
-          </svg>
+        <button class="btn btn--text btn--sm" id="export-diagnostics" type="button" title="导出脱敏诊断 JSON">
           <span id="export-diagnostics-label">导出诊断</span>
         </button>
-        <label class="sync-pill" id="poll-pill" for="auto-refresh" title="每 10 秒同步本地追踪快照">
-          <input id="auto-refresh" type="checkbox" checked>
-          <span class="sync-dot" aria-hidden="true"></span>
-          <span id="poll-state">连接中</span>
-        </label>
 
-        <button class="btn btn--text" id="theme-toggle" type="button" aria-label="切换主题模式" title="切换主题：跟随宿主 / 浅色 / 深色">
-          <svg class="theme-icon theme-icon--auto" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button class="btn btn--text btn--sm" id="theme-toggle" type="button" aria-label="切换主题模式">
+          <svg class="theme-icon theme-icon--auto" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="3" width="20" height="14" rx="2"/>
             <path d="M8 21h8M12 17v4"/>
           </svg>
-          <svg class="theme-icon theme-icon--light" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="theme-icon theme-icon--light" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
             <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
           </svg>
-          <svg class="theme-icon theme-icon--dark" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="theme-icon theme-icon--dark" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
           </svg>
           <span id="theme-label">跟随宿主</span>
         </button>
 
-        <button class="btn btn--tonal" id="refresh-button" type="button" disabled>
-          <svg class="refresh-icon" id="refresh-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button class="btn btn--tonal btn--sm" id="refresh-button" type="button" disabled>
+          <svg class="refresh-icon" id="refresh-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             <path d="M21 3v6h-6"/>
           </svg>
@@ -72,7 +68,7 @@
       </div>
     </header>
 
-    <!-- 仅在异常或连接失败时展示的错误横幅 -->
+    <!-- 仅异常时展示的错误横幅 -->
     <div id="notice-bar" class="alert-banner" role="alert" aria-live="polite" hidden>
       <div class="alert-main">
         <span class="alert-dot" aria-hidden="true"></span>
@@ -87,191 +83,226 @@
       </div>
     </noscript>
 
-    <!-- 4 张等宽核心状态概览卡 -->
-    <section class="overview-grid" aria-label="核心概览">
-      <button class="overview-card overview-card--interactive" id="kpi-running-card" type="button" title="筛选运行中的实例">
-        <div class="overview-head">
-          <span class="overview-icon overview-icon--running" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <polygon points="6 3 20 12 6 21 6 3"/>
-            </svg>
-          </span>
-          <span class="chip chip--running">计费中</span>
-        </div>
-        <div class="overview-body">
-          <span class="overview-label">运行中</span>
-          <strong class="overview-value mono" id="count-running">—</strong>
-          <span class="overview-note" id="running-sub">占用运行槽位</span>
-        </div>
+    <!-- AstrBot 风格单行下划线主导航（拆开监控、实例、群聊规则、Key 与配额） -->
+    <div class="nav-tabs" role="tablist" aria-label="控制台视图" id="main-tablist">
+      <button class="nav-tab" id="tab-monitor" type="button" role="tab" aria-selected="true" tabindex="0">
+        <span>运行监控</span>
       </button>
-
-      <button class="overview-card overview-card--interactive" id="kpi-paused-card" type="button" title="筛选已休眠的实例">
-        <div class="overview-head">
-          <span class="overview-icon overview-icon--paused" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="6" y="4" width="4" height="16" rx="1"/>
-              <rect x="14" y="4" width="4" height="16" rx="1"/>
-            </svg>
-          </span>
-          <span class="chip chip--paused">零计费</span>
-        </div>
-        <div class="overview-body">
-          <span class="overview-label">已休眠</span>
-          <strong class="overview-value mono" id="count-paused">—</strong>
-          <span class="overview-note" id="paused-sub">保留状态</span>
-        </div>
+      <button class="nav-tab" id="tab-sessions" type="button" role="tab" aria-selected="false" tabindex="-1">
+        <span>沙箱实例</span>
+        <span class="tab-count mono" id="count-total">—</span>
       </button>
-
-      <article class="overview-card">
-        <div class="overview-head">
-          <span class="overview-icon overview-icon--primary" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="2" y="3" width="20" height="7" rx="2"/>
-              <rect x="2" y="14" width="20" height="7" rx="2"/>
-              <line x1="6" y1="6.5" x2="6.01" y2="6.5"/>
-              <line x1="6" y1="17.5" x2="6.01" y2="17.5"/>
-            </svg>
-          </span>
-          <span class="overview-percent mono" id="capacity-percent">—</span>
-        </div>
-        <div class="overview-body">
-          <span class="overview-label">运行槽位</span>
-          <div class="overview-ratio">
-            <strong class="overview-value mono" id="capacity-used">—</strong>
-            <span class="overview-denom mono">/ <span id="capacity-limit">—</span></span>
-          </div>
-          <div class="slot-matrix" id="slot-matrix" aria-hidden="true"></div>
-          <progress id="capacity-progress" class="sr-only" value="0" max="1" aria-label="运行槽位占用"></progress>
-          <span class="overview-note mono" id="capacity-brief">空闲 — · 排队 <span id="capacity-waiting">—</span></span>
-        </div>
-      </article>
-
-      <button class="overview-card overview-card--interactive" id="kpi-keys-card" type="button" title="查看 API Key 轮询池与配额">
-        <div class="overview-head">
-          <span class="overview-icon overview-icon--primary" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="7.5" cy="15.5" r="4.5"/>
-              <path d="M10.7 12.3L21 2"/>
-              <path d="M17 6l3 3"/>
-            </svg>
-          </span>
-          <span class="chip chip--neutral" id="kpi-keys-status">—</span>
-        </div>
-        <div class="overview-body">
-          <span class="overview-label">API Key 池</span>
-          <div class="overview-ratio">
-            <strong class="overview-value mono" id="kpi-keys-available">—</strong>
-            <span class="overview-denom mono">/ <span id="kpi-keys-total">—</span></span>
-          </div>
-          <span class="overview-note">查看轮询与配额 →</span>
-        </div>
+      <button class="nav-tab" id="tab-groups" type="button" role="tab" aria-selected="false" tabindex="-1">
+        <span>群聊规则</span>
+        <span class="tab-count mono" id="group-rules-count">0</span>
       </button>
-    </section>
-
-    <!-- 可展开运行统计与脱敏执行历史 -->
-    <details class="surface-card disclosure-card management-panel" id="usage-panel">
-      <summary class="disclosure-summary">
-        <span class="disclosure-title">
-          <svg class="disclosure-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <polyline points="6 9 12 15 18 9"/>
-          </svg>
-          <span>运行统计与历史</span>
-        </span>
-        <span class="disclosure-meta mono" id="usage-preview">近 24 小时 · —</span>
-      </summary>
-      <div class="disclosure-body">
-        <div class="usage-header">
-          <select class="select" id="usage-window" aria-label="统计时间范围">
-            <option value="day">近 24 小时</option>
-            <option value="week">近 7 天</option>
-          </select>
-          <p id="usage-cost" class="usage-cost mono"></p>
-        </div>
-        <div id="usage-summary" class="usage-metrics-strip" role="status" aria-live="polite"></div>
-
-        <details id="history-panel" class="sub-disclosure">
-          <summary class="disclosure-summary disclosure-summary--sub">
-            <span class="disclosure-title">
-              <svg class="disclosure-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="6 9 12 15 18 9"/>
-              </svg>
-              <span>执行历史</span>
-            </span>
-            <span class="disclosure-meta">脱敏记录 · 不含代码与附件</span>
-          </summary>
-          <div class="sub-disclosure-body">
-            <search>
-              <form id="history-form" class="management-controls" novalidate>
-                <input class="text-input mono" id="history-session" name="session" type="text" placeholder="会话编号（24 位）" maxlength="24" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="按会话编号筛选">
-                <select class="select" id="history-key" name="key_ref" aria-label="按 Key 筛选">
-                  <option value="">所有 Key</option>
-                </select>
-                <select class="select" id="history-result" name="result" aria-label="按执行结果筛选">
-                  <option value="">所有结果</option>
-                  <option value="success">成功</option>
-                  <option value="failure">失败</option>
-                  <option value="timeout">超时</option>
-                </select>
-                <button class="btn btn--sm btn--tonal" id="history-search" type="submit">筛选</button>
-                <button class="btn btn--sm btn--text" id="history-reset" type="button" hidden>重置</button>
-              </form>
-            </search>
-            <ul id="history-rows" class="management-list small"></ul>
-            <div class="history-pager">
-              <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
-              <span id="history-page" class="page-label mono" aria-live="polite"></span>
-              <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
-            </div>
-          </div>
-        </details>
-      </div>
-    </details>
-
-    <!-- 官方 DataPage 风格分段导航栏 -->
-    <div class="workspace-bar">
-      <div class="tabs-scroll">
-        <div class="tabs-list" role="tablist" aria-label="控制台视图">
-          <button class="tab-btn" id="tab-sessions" type="button" role="tab" aria-selected="true" tabindex="0">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="2" y="3" width="20" height="14" rx="2"/>
-              <path d="M8 21h8M12 17v4"/>
-            </svg>
-            <span>云沙箱实例</span>
-            <span class="tab-count mono" id="count-total">—</span>
-          </button>
-
-          <button class="tab-btn" id="tab-keys" type="button" role="tab" aria-selected="false" tabindex="-1">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-            </svg>
-            <span>Key 池与配额</span>
-            <span class="tab-alert-dot" id="tab-keys-dot" hidden aria-hidden="true"></span>
-          </button>
-        </div>
-      </div>
-
-      <div class="view-switcher" id="view-switch-wrap" role="group" aria-label="展示视图">
-        <button class="view-btn is-active" id="view-table-btn" type="button" aria-pressed="true" title="表格视图">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="4" width="18" height="16" rx="2"/>
-            <path d="M3 10h18M3 15h18"/>
-          </svg>
-          <span>表格</span>
-        </button>
-        <button class="view-btn" id="view-card-btn" type="button" aria-pressed="false" title="卡片视图">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="3" y="3" width="8" height="8" rx="1.5"/>
-            <rect x="13" y="3" width="8" height="8" rx="1.5"/>
-            <rect x="3" y="13" width="8" height="8" rx="1.5"/>
-            <rect x="13" y="13" width="8" height="8" rx="1.5"/>
-          </svg>
-          <span>卡片</span>
-        </button>
-      </div>
+      <button class="nav-tab" id="tab-keys" type="button" role="tab" aria-selected="false" tabindex="-1">
+        <span>Key 与配额</span>
+        <span class="tab-alert-dot" id="tab-keys-dot" hidden aria-hidden="true"></span>
+      </button>
     </div>
 
-    <!-- Tab 1：云沙箱实例（全宽） -->
-    <div id="tabpanel-sessions" role="tabpanel" aria-labelledby="tab-sessions">
+    <!-- ==================== Tab 1：运行监控 + 独立折叠执行历史 ==================== -->
+    <div id="tabpanel-monitor" class="tab-stack" role="tabpanel" aria-labelledby="tab-monitor">
+      <section class="surface-card panel-padded monitor-card" aria-labelledby="monitor-heading">
+        <div class="section-head">
+          <div class="head-left">
+            <h2 id="monitor-heading">运行监控</h2>
+            <div class="seg-group" role="group" aria-label="统计时间范围">
+              <button class="seg-btn is-active" id="window-day" type="button" aria-pressed="true">近 24 小时</button>
+              <button class="seg-btn" id="window-week" type="button" aria-pressed="false">近 7 天</button>
+            </div>
+            <select class="sr-only" id="usage-window" aria-label="统计时间范围">
+              <option value="day" selected>近 24 小时</option>
+              <option value="week">近 7 天</option>
+            </select>
+          </div>
+          <div class="head-right">
+            <span class="chip chip--running" id="monitor-health-chip"><i class="dot dot--running" aria-hidden="true"></i><span id="monitor-health-text">正常</span></span>
+          </div>
+        </div>
+
+        <!-- 紧凑实时状态摘要条 -->
+        <div class="status-strip">
+          <div class="status-strip-main">
+            <span class="chip chip--neutral mono" id="strip-instances">运行 — · 休眠 —</span>
+            <strong class="strip-policy" id="strip-policy">—</strong>
+            <span class="chip chip--primary mono" id="strip-billing" hidden></span>
+            <span class="strip-note mono" id="strip-runtime-note"></span>
+          </div>
+          <button class="btn btn--text btn--sm" id="goto-sessions" type="button">管理实例 →</button>
+        </div>
+
+        <!-- 4 张互补核心 KPI 卡片 -->
+        <div class="kpi-grid" aria-label="关键指标">
+          <!-- KPI 1：执行次数与成功率 -->
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label" id="kpi-exec-title">24h 执行</span>
+              <span class="kpi-badge mono" id="kpi-exec-rate">—</span>
+            </div>
+            <div class="ring-wrap" id="ring-exec"></div>
+            <div class="kpi-foot">
+              <span>成功 / 超时 / 失败</span>
+              <strong class="mono" id="kpi-exec-split">—</strong>
+            </div>
+          </article>
+
+          <!-- KPI 2：代码运行 vs 沙箱空载比率 -->
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">运行 / 空载比</span>
+              <span class="chip chip--neutral" id="kpi-util-tag">—</span>
+            </div>
+            <div class="ring-wrap" id="ring-util"></div>
+            <div class="kpi-foot">
+              <span>运行 / 空载</span>
+              <strong class="mono" id="kpi-util-split">—</strong>
+            </div>
+          </article>
+
+          <!-- KPI 3：平均耗时与分位 -->
+          <article class="kpi-card">
+            <div class="kpi-head">
+              <span class="kpi-label">平均耗时</span>
+              <span class="kpi-meta mono" id="kpi-lat-p95">P95 —</span>
+            </div>
+            <div class="kpi-metric-body">
+              <strong class="kpi-big mono" id="kpi-lat-avg">—</strong>
+              <div class="range-track" id="kpi-lat-track" aria-hidden="true"></div>
+            </div>
+            <div class="kpi-foot">
+              <span class="mono" id="kpi-lat-p50">中位 —</span>
+              <strong class="mono" id="kpi-lat-max">峰值 —</strong>
+            </div>
+          </article>
+
+          <!-- KPI 4：计费 / 预算 / 运行时长自适应卡 -->
+          <article class="kpi-card" id="kpi-cost-card"></article>
+        </div>
+
+        <!-- 2 张核心趋势可视化图表 -->
+        <div class="chart-row">
+          <article class="chart-card">
+            <div class="chart-head">
+              <div class="chart-title-wrap">
+                <h3 class="chart-title" id="trend-title">24h 运行与空载</h3>
+                <span class="chart-meta mono" id="trend-meta">—</span>
+              </div>
+              <div class="seg-group" role="group" aria-label="趋势指标">
+                <button class="seg-btn is-active" id="trend-time" type="button" aria-pressed="true">运行/空载</button>
+                <button class="seg-btn" id="trend-calls" type="button" aria-pressed="false">执行次数</button>
+              </div>
+            </div>
+            <div class="chart-stage" id="chart-trend"></div>
+            <div class="chart-foot">
+              <div class="chart-legend" id="trend-legend"></div>
+              <span class="chart-axis-note mono" id="trend-range-note"></span>
+            </div>
+          </article>
+
+          <article class="chart-card">
+            <div class="chart-head">
+              <h3 class="chart-title">近期耗时（近 20 次）</h3>
+              <span class="chart-meta mono" id="latency-meta">—</span>
+            </div>
+            <div class="chart-stage" id="chart-latency"></div>
+            <div class="chart-axis">
+              <span>较早</span>
+              <span class="mono" id="latency-peak">—</span>
+              <span>最新</span>
+            </div>
+          </article>
+        </div>
+
+        <!-- 计费时间构成 + API Key 负载分布 -->
+        <div class="insight-row">
+          <article class="chart-card insight-split">
+            <div class="chart-head">
+              <h3 class="chart-title" id="split-title">计费时间构成</h3>
+              <span class="chart-meta mono" id="split-total">—</span>
+            </div>
+            <div id="split-bar"></div>
+            <div class="chart-legend" id="split-legend"></div>
+            <p class="split-tip" id="split-advice"></p>
+          </article>
+
+          <article class="chart-card insight-keys">
+            <div class="chart-head">
+              <h3 class="chart-title">API Key 负载</h3>
+              <button class="btn btn--text btn--sm" id="goto-keys" type="button">Key 池 →</button>
+            </div>
+            <div class="key-load-grid" id="key-load-grid"></div>
+          </article>
+        </div>
+      </section>
+
+      <!-- 底部独立折叠卡片：执行历史 -->
+      <details class="surface-card disclosure-card" id="history-panel">
+        <summary class="disclosure-summary">
+          <span class="disclosure-title-wrap">
+            <span class="disclosure-title">执行历史</span>
+            <span class="chip chip--primary" id="history-win-tag">近 24 小时</span>
+            <span class="chip chip--neutral mono" id="history-count-tag">0 条</span>
+            <span class="disclosure-preview mono" id="history-preview"></span>
+          </span>
+          <span class="disclosure-action">
+            <span id="history-toggle-text">展开记录</span>
+            <svg class="disclosure-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"/>
+            </svg>
+          </span>
+        </summary>
+        <div class="disclosure-body">
+          <search>
+            <form id="history-form" class="history-toolbar" novalidate>
+              <div class="seg-group" id="history-result-pills" role="group" aria-label="按结果筛选">
+                <button class="seg-btn is-active" type="button" data-result="" aria-pressed="true">全部</button>
+                <button class="seg-btn" type="button" data-result="success" aria-pressed="false">成功</button>
+                <button class="seg-btn" type="button" data-result="timeout" aria-pressed="false">超时</button>
+                <button class="seg-btn" type="button" data-result="failure" aria-pressed="false">失败</button>
+              </div>
+              <select class="sr-only" id="history-result" name="result" aria-label="按结果筛选">
+                <option value="">所有结果</option>
+                <option value="success">成功</option>
+                <option value="failure">失败</option>
+                <option value="timeout">超时</option>
+              </select>
+              <select class="select" id="history-key" name="key_ref" aria-label="按 Key 筛选">
+                <option value="">全部 Key</option>
+              </select>
+              <input class="text-input mono history-session-input" id="history-session" name="session" type="text" placeholder="会话编号（24 位）" maxlength="24" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="按会话编号筛选">
+              <button class="btn btn--sm btn--tonal" id="history-search" type="submit">筛选</button>
+              <button class="btn btn--sm btn--text" id="history-reset" type="button" hidden>重置</button>
+            </form>
+          </search>
+
+          <div class="table-wrap history-table-wrap">
+            <table class="data-table history-table">
+              <thead>
+                <tr>
+                  <th scope="col">时间</th>
+                  <th scope="col">结果</th>
+                  <th scope="col">会话</th>
+                  <th scope="col">Key</th>
+                  <th scope="col" class="col-num">耗时</th>
+                </tr>
+              </thead>
+              <tbody id="history-rows"></tbody>
+            </table>
+          </div>
+
+          <div class="history-pager">
+            <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
+            <span id="history-page" class="page-label mono" aria-live="polite">第 1 页</span>
+            <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <!-- ==================== Tab 2：沙箱实例 ==================== -->
+    <div id="tabpanel-sessions" role="tabpanel" aria-labelledby="tab-sessions" hidden>
       <section class="surface-card sessions-card" id="sessions-section" aria-label="云沙箱实例列表" tabindex="-1">
         <div class="card-toolbar">
           <div class="toolbar-top">
@@ -280,7 +311,7 @@
                 <circle cx="11" cy="11" r="8"/>
                 <path d="M21 21l-4.35-4.35"/>
               </svg>
-              <input id="session-search" type="search" placeholder="搜索群号、用户、渠道、Key 或沙箱 ID…" maxlength="240" autocomplete="off" aria-label="搜索云沙箱实例">
+              <input id="session-search" type="search" placeholder="搜索群号、用户、Key 或沙箱 ID…" maxlength="240" autocomplete="off" aria-label="搜索云沙箱实例">
             </label>
 
             <div class="toolbar-selects">
@@ -307,12 +338,17 @@
                 <option value="50">50 / 页</option>
               </select>
 
-              <button class="btn btn--sm btn--tonal" id="cloud-check" type="button" title="只读核对 E2B 云端状态，不唤醒休眠沙箱">
+              <button class="btn btn--sm btn--tonal" id="cloud-check" type="button" title="只读核对云端状态，不唤醒休眠沙箱">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
                 </svg>
                 <span id="cloud-check-label">核对云端</span>
               </button>
+
+              <div class="seg-group view-switcher" id="view-switch-wrap" role="group" aria-label="展示视图">
+                <button class="seg-btn is-active" id="view-table-btn" type="button" aria-pressed="true">表格</button>
+                <button class="seg-btn" id="view-card-btn" type="button" aria-pressed="false">卡片</button>
+              </div>
             </div>
           </div>
 
@@ -320,7 +356,7 @@
             <button class="filter-pill is-active" type="button" data-filter="all" aria-pressed="true">全部 <span class="mono" id="pill-count-all">0</span></button>
             <button class="filter-pill" type="button" data-filter="running" aria-pressed="false">运行中 <span class="mono" id="pill-count-running">0</span></button>
             <button class="filter-pill" type="button" data-filter="paused" aria-pressed="false">已休眠 <span class="mono" id="pill-count-paused">0</span></button>
-            <button class="filter-pill" type="button" data-filter="pending" aria-pressed="false">启动 / 待确认 <span class="mono" id="count-unknown">0</span></button>
+            <button class="filter-pill" type="button" data-filter="pending" aria-pressed="false">待确认 <span class="mono" id="count-unknown">0</span></button>
             <button class="filter-pill" type="button" data-filter="busy" aria-pressed="false">执行中 <span class="mono" id="pill-count-busy">0</span></button>
           </div>
         </div>
@@ -328,20 +364,20 @@
         <div id="cloud-drawer" class="cloud-drawer" hidden>
           <div class="cloud-drawer-head">
             <span class="cloud-summary" id="cloud-summary" role="status" aria-live="polite"></span>
-            <button class="btn btn--sm btn--text" id="cloud-dismiss" type="button" aria-label="收起核对结果">收起</button>
+            <button class="btn btn--sm btn--text" id="cloud-dismiss" type="button">收起</button>
           </div>
-          <ul id="cloud-findings" class="management-list cloud-findings-list small" hidden></ul>
+          <ul id="cloud-findings" class="management-list small" hidden></ul>
         </div>
 
         <div id="sessions-region" class="sessions-region" data-view="table" aria-busy="true">
           <div class="table-wrap" id="table-wrap" tabindex="0" role="region" aria-label="云沙箱实例表">
-            <table class="session-table">
+            <table class="data-table session-table">
               <thead>
                 <tr>
                   <th scope="col" class="col-identity">来源 / 沙箱 ID</th>
                   <th scope="col" class="col-status">状态</th>
                   <th scope="col" class="col-key">Key / 环境</th>
-                  <th scope="col" class="col-time">活跃与寿命</th>
+                  <th scope="col" class="col-time">活跃与休眠</th>
                   <th scope="col" class="col-files">文件</th>
                   <th scope="col" class="col-actions">操作</th>
                 </tr>
@@ -351,12 +387,6 @@
           </div>
 
           <div id="session-empty" class="empty-state" hidden>
-            <span class="empty-icon" aria-hidden="true">
-              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="2" y="3" width="20" height="14" rx="2"/>
-                <path d="M8 21h8M12 17v4"/>
-              </svg>
-            </span>
             <p class="empty-title" id="empty-title">暂无云沙箱实例</p>
             <button id="reset-filters" class="btn btn--sm btn--tonal" type="button" hidden>重置筛选</button>
           </div>
@@ -372,64 +402,34 @@
           </div>
         </nav>
       </section>
-      <details class="surface-card disclosure-card management-panel" id="group-policy">
-        <summary class="disclosure-summary">
-          <span class="disclosure-title">
-            <svg class="disclosure-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="6 9 12 15 18 9"/>
-            </svg>
-            <span>群聊例外规则</span>
-          </span>
-          <span class="disclosure-meta mono" id="group-rules-preview">0 条例外</span>
-        </summary>
-        <div class="disclosure-body">
-          <form id="group-form" class="group-form" novalidate>
-            <div class="form-field">
-              <label for="group-known">已知群聊</label>
-              <select class="select" id="group-known" name="known">
-                <option value="">选择已知群聊或下方手动填写</option>
-              </select>
-            </div>
-            <div class="form-field">
-              <label for="group-platform">平台 ID</label>
-              <input class="text-input mono" id="group-platform" name="platform" type="text" list="group-platform-list" maxlength="80" placeholder="如 default" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
-              <datalist id="group-platform-list"></datalist>
-            </div>
-            <div class="form-field">
-              <label for="group-name">群号</label>
-              <input class="text-input mono" id="group-name" name="group_name" type="text" maxlength="160" placeholder="填写群号" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
-            </div>
-            <div class="form-field">
-              <label for="group-scope">沙箱隔离</label>
-              <select class="select" id="group-scope" name="scope">
-                <option value="inherit">继承全局隔离</option>
-                <option value="session">全群共享</option>
-                <option value="group_member">成员独立</option>
-                <option value="disabled">禁用沙箱</option>
-              </select>
-            </div>
-            <div class="form-field" id="group-admission-field">
-              <label for="group-admission">用户准入</label>
-              <select class="select" id="group-admission" name="admission">
-                <option value="inherit">继承全局白名单</option>
-                <option value="all">允许全群成员</option>
-              </select>
-            </div>
-            <div class="form-field form-field--submit">
-              <button class="btn btn--sm btn--flat" id="group-save" type="submit">保存规则</button>
-            </div>
-          </form>
-          <ul id="group-rules" class="management-list small"></ul>
-        </div>
-      </details>
     </div>
 
-    <!-- Tab 2：API Key 池与运行配额 -->
+    <!-- ==================== Tab 3：群聊规则（独立页签 + 快捷选群 + 弹窗编辑） ==================== -->
+    <div id="tabpanel-groups" role="tabpanel" aria-labelledby="tab-groups" hidden>
+      <section class="surface-card panel-padded groups-card" aria-labelledby="groups-heading">
+        <div class="section-head">
+          <div class="head-left">
+            <h2 id="groups-heading">群聊例外规则</h2>
+            <span class="chip chip--neutral mono" id="group-rules-preview">0 条</span>
+          </div>
+          <button class="btn btn--sm btn--flat btn--pill" id="group-add-btn" type="button">+ 添加规则</button>
+        </div>
+
+        <div class="known-groups-bar" id="known-groups-bar" hidden>
+          <span class="known-groups-label">快捷添加</span>
+          <div class="known-groups-chips" id="known-groups-chips"></div>
+        </div>
+
+        <ul id="group-rules" class="management-list"></ul>
+      </section>
+    </div>
+
+    <!-- ==================== Tab 4：Key 与配额 ==================== -->
     <div id="tabpanel-keys" role="tabpanel" aria-labelledby="tab-keys" hidden>
       <div class="split-grid">
         <section class="surface-card panel-padded" aria-labelledby="keys-heading">
           <div class="section-head">
-            <h2 id="keys-heading">API Key 轮询池</h2>
+            <h2 id="keys-heading">API Key 池</h2>
             <span class="chip chip--primary mono" id="key-count">—</span>
           </div>
           <div id="key-list" class="key-list">
@@ -445,29 +445,27 @@
 
           <div class="policy-groups">
             <div class="policy-group">
-              <h3 class="policy-title">并发与排队</h3>
+              <h3 class="policy-title">并发与休眠</h3>
               <dl class="policy-list">
-                <div class="policy-row"><dt>同时运行上限</dt><dd class="mono" id="capacity-limit-detail">—</dd></div>
-                <div class="policy-row"><dt>当前占用</dt><dd class="mono" id="capacity-occupied-detail">—</dd></div>
-                <div class="policy-row"><dt>剩余可用</dt><dd class="mono" id="capacity-free">—</dd></div>
-                <div class="policy-row"><dt>当前排队 / 队列容量</dt><dd class="mono" id="capacity-queue">—</dd></div>
-                <div class="policy-row"><dt>排队最长等待</dt><dd class="mono" id="capacity-timeout">—</dd></div>
+                <div class="policy-row"><dt>同时运行</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
+                <div class="policy-row"><dt>剩余槽位</dt><dd class="mono" id="capacity-free">—</dd></div>
+                <div class="policy-row"><dt>排队 / 上限</dt><dd class="mono" id="capacity-queue">—</dd></div>
+                <div class="policy-row"><dt>排队超时</dt><dd class="mono" id="capacity-timeout">—</dd></div>
+                <div class="policy-row"><dt>空闲休眠</dt><dd class="mono" id="policy-idle-pause">—</dd></div>
+                <div class="policy-row"><dt>休眠保留</dt><dd class="mono" id="policy-paused-retention">—</dd></div>
               </dl>
             </div>
 
             <div class="policy-group">
-              <h3 class="policy-title">休眠与回收</h3>
-              <dl class="policy-list">
-                <div class="policy-row"><dt>空闲自动休眠</dt><dd class="mono" id="policy-idle-pause">—</dd></div>
-                <div class="policy-row"><dt>休眠最长保留</dt><dd class="mono" id="policy-paused-retention">—</dd></div>
-              </dl>
+              <h3 class="policy-title">用量与预算</h3>
+              <div class="quota-dynamic" id="quota-usage-box"></div>
             </div>
 
             <div class="policy-group">
               <h3 class="policy-title">文件上限</h3>
               <dl class="policy-list">
-                <div class="policy-row"><dt>单附件上传</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
-                <div class="policy-row"><dt>单产物回传</dt><dd class="mono" id="policy-return-limit">—</dd></div>
+                <div class="policy-row"><dt>上传</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
+                <div class="policy-row"><dt>回传</dt><dd class="mono" id="policy-return-limit">—</dd></div>
               </dl>
             </div>
           </div>
@@ -476,11 +474,11 @@
     </div>
   </main>
 
-  <!-- 原生模态确认对话框（不加冗余 role/aria-modal；AstrBot 28px 大圆角与胶囊操作按钮） -->
+  <!-- 弹窗 1：沙箱休眠 / 销毁确认 -->
   <dialog id="confirm-dialog" closedby="closerequest" aria-labelledby="confirm-title" aria-describedby="confirm-description">
     <div class="dialog-body">
       <div class="dialog-header">
-        <h1 id="confirm-title">确认操作</h1>
+        <h2 id="confirm-title">确认操作</h2>
       </div>
       <p id="confirm-description" class="dialog-desc"></p>
 
@@ -492,7 +490,7 @@
 
       <label class="dialog-check" id="pause-ack-label" for="pause-ack">
         <input id="pause-ack" type="checkbox">
-        <span>确认休眠此云沙箱（停止计费并释放槽位）</span>
+        <span>确认休眠（停止计费并释放槽位）</span>
       </label>
 
       <div class="dialog-field" id="kill-input-label" hidden>
@@ -513,10 +511,64 @@
     </div>
   </dialog>
 
+  <!-- 弹窗 2：添加 / 编辑群聊规则 -->
+  <dialog id="group-dialog" closedby="closerequest" aria-labelledby="group-dialog-title">
+    <form id="group-form" class="dialog-body" novalidate>
+      <div class="dialog-header">
+        <h2 id="group-dialog-title">群聊规则</h2>
+        <button id="group-dialog-close" class="btn btn--text btn--sm" type="button">关闭</button>
+      </div>
+
+      <div class="form-field">
+        <label for="group-known">已知群聊</label>
+        <select class="select" id="group-known" name="known">
+          <option value="">选择已知群聊或手动填写</option>
+        </select>
+      </div>
+
+      <div class="form-row-2">
+        <div class="form-field">
+          <label for="group-platform">平台 ID</label>
+          <input class="text-input mono" id="group-platform" name="platform" type="text" list="group-platform-list" maxlength="80" placeholder="如 default" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
+          <datalist id="group-platform-list"></datalist>
+        </div>
+        <div class="form-field">
+          <label for="group-name">群号</label>
+          <input class="text-input mono" id="group-name" name="group_name" type="text" maxlength="160" placeholder="填写群号" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
+        </div>
+      </div>
+
+      <div class="form-row-2">
+        <div class="form-field">
+          <label for="group-scope">沙箱隔离</label>
+          <select class="select" id="group-scope" name="scope">
+            <option value="inherit">跟随全局</option>
+            <option value="session">全群共享</option>
+            <option value="group_member">成员独立</option>
+            <option value="disabled">禁用沙箱</option>
+          </select>
+        </div>
+        <div class="form-field" id="group-admission-field">
+          <label for="group-admission">用户准入</label>
+          <select class="select" id="group-admission" name="admission">
+            <option value="inherit">跟随白名单</option>
+            <option value="all">允许全群</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="dialog-actions">
+        <button id="group-cancel" class="btn btn--text btn--pill" type="button">取消</button>
+        <button id="group-save" class="btn btn--flat btn--pill" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 3：通用管理操作确认 -->
   <dialog id="management-confirm" closedby="closerequest" aria-labelledby="management-confirm-title" aria-describedby="management-confirm-message">
     <form class="dialog-body" method="dialog">
       <div class="dialog-header">
-        <h1 id="management-confirm-title">确认操作</h1>
+        <h2 id="management-confirm-title">确认操作</h2>
       </div>
       <p id="management-confirm-message" class="dialog-desc"></p>
       <dl id="management-confirm-meta" class="dialog-target" hidden></dl>
@@ -527,7 +579,9 @@
     </form>
   </dialog>
 
-  <!-- AstrBot v-snackbar 风格轻提示区域 -->
+  <!-- 图表悬停浮层与底部轻提示 -->
+  <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+
   <div class="toast-region" role="region" aria-label="操作提示">
     <div id="toast" class="toast" hidden>
       <span id="toast-text" role="status" aria-live="polite"></span>

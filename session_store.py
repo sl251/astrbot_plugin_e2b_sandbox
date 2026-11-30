@@ -18,6 +18,7 @@ from .constants import (
     DEFAULT_TEMPLATE,
     PLUGIN_NAME,
 )
+from .utils import config_get
 
 
 class SessionStoreMixin:
@@ -92,7 +93,7 @@ class SessionStoreMixin:
         return lock
 
     def _normalize_user_whitelist(self):
-        raw_value = self.config.get("user_whitelist", [])
+        raw_value = config_get(self.config, "user_whitelist", [])
         if isinstance(raw_value, str):
             entries = re.split(r"[\r\n,]+", raw_value)
         elif isinstance(raw_value, list):
@@ -117,7 +118,7 @@ class SessionStoreMixin:
             return False
         if admission == "all":
             return True
-        if self.config.get("enable_user_whitelist", True) is False:
+        if config_get(self.config, "enable_user_whitelist", True) is False:
             return True
         whitelist = self._normalize_user_whitelist()
         if not whitelist:
@@ -141,7 +142,7 @@ class SessionStoreMixin:
         return (time.time() - last_time) < DEFAULT_DUPLICATE_EXEC_WINDOW_SECONDS
 
     def _effective_template(self, template: str = ""):
-        return str(template or self.config.get("default_template", DEFAULT_TEMPLATE) or "").strip()
+        return str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
 
     def _extract_sandbox_id(self, sandbox):
         for attr in ("sandbox_id", "id"):
@@ -255,7 +256,7 @@ class SessionStoreMixin:
         )
 
     def _default_scope(self):
-        value = str(self.config.get("sandbox_scope") or "").strip()
+        value = str(config_get(self.config, "sandbox_scope") or "").strip()
         return "group_member" if value == "group_member" else DEFAULT_SANDBOX_SCOPE
 
     def _group_identity(self, event):

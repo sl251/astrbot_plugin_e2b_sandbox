@@ -1357,14 +1357,18 @@ class FakeEl {
 
 const ids = [
   'refresh-button', 'auto-refresh', 'poll-state', 'theme-toggle', 'theme-label',
-  'notice-bar', 'notice', 'retry-button', 'tab-sessions', 'tab-keys', 'tab-keys-dot',
-  'tabpanel-sessions', 'tabpanel-keys', 'view-switch-wrap', 'sessions-region',
+  'notice-bar', 'notice', 'retry-button',
+  'tab-monitor', 'tab-sessions', 'tab-groups', 'tab-keys', 'tab-keys-dot',
+  'tabpanel-monitor', 'tabpanel-sessions', 'tabpanel-groups', 'tabpanel-keys',
+  'goto-sessions', 'goto-keys', 'view-switch-wrap', 'sessions-region',
   'session-list', 'session-search', 'status-filter', 'previous-page', 'next-page',
-  'page-label', 'key-list', 'kpi-running-card', 'kpi-keys-card', 'confirm-dialog',
+  'page-label', 'key-list', 'confirm-dialog',
   'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
 ];
 const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
 els.get('status-filter').value = 'all';
+els.get('tabpanel-sessions').hidden = true;
+els.get('tabpanel-groups').hidden = true;
 els.get('tabpanel-keys').hidden = true;
 const docEl = new FakeEl('html');
 const metaScheme = new FakeEl('meta');
@@ -1466,14 +1470,21 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
   const cooldownBar = keyCard.children[2].children[0];
   assert.equal(cooldownBar.style.width, '60%');
 
-  // 4. Tab 切换与视图切换器显隐联动
-  els.get('tab-keys').dispatch('click');
+  // 4. 四页签切换与视图切换器显隐联动（默认在 monitor，仅在 sessions 显示视图切换器）
+  assert.equal(els.get('tabpanel-monitor').hidden, false);
   assert.equal(els.get('tabpanel-sessions').hidden, true);
+  assert.equal(els.get('view-switch-wrap').hidden, true);
+  els.get('tab-keys').dispatch('click');
+  assert.equal(els.get('tabpanel-monitor').hidden, true);
   assert.equal(els.get('tabpanel-keys').hidden, false);
   assert.equal(els.get('view-switch-wrap').hidden, true);
-  els.get('kpi-running-card').dispatch('click');
+  els.get('tab-groups').dispatch('click');
+  assert.equal(els.get('tabpanel-groups').hidden, false);
+  assert.equal(els.get('tabpanel-keys').hidden, true);
+  els.get('goto-sessions').dispatch('click');
   assert.equal(els.get('tabpanel-sessions').hidden, false);
-  assert.equal(els.get('status-filter').value, 'running');
+  assert.equal(els.get('tabpanel-groups').hidden, true);
+  assert.equal(els.get('view-switch-wrap').hidden, false);
   console.log('redesign regression assertions passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """
@@ -1549,22 +1560,33 @@ class FakeEl {
 
 const ids = [
   'refresh-button', 'refresh-label', 'auto-refresh', 'poll-state', 'notice-bar', 'notice',
+  'tab-monitor', 'tab-sessions', 'tab-groups', 'tab-keys', 'tab-keys-dot', 'tab-groups-count',
+  'tabpanel-monitor', 'tabpanel-sessions', 'tabpanel-groups', 'tabpanel-keys',
+  'strip-instances', 'strip-policy', 'strip-billing', 'strip-runtime-note',
+  'monitor-health-chip', 'monitor-health-text', 'window-day', 'window-week', 'usage-window',
+  'kpi-exec-title', 'kpi-exec-rate', 'kpi-exec-split', 'ring-exec',
+  'kpi-util-tag', 'kpi-util-split', 'ring-util',
+  'kpi-lat-avg', 'kpi-lat-p95', 'kpi-lat-p50', 'kpi-lat-max', 'kpi-lat-track',
+  'kpi-cost-card',
+  'trend-title', 'trend-time', 'trend-calls', 'trend-meta', 'chart-trend', 'trend-legend', 'trend-range-note',
+  'latency-meta', 'chart-latency', 'latency-range-note',
+  'split-title', 'split-bar', 'split-legend', 'split-idle-note', 'key-load-grid',
   'session-list', 'session-search', 'status-filter', 'session-sort', 'page-size',
   'previous-page', 'next-page', 'page-label', 'page-summary', 'key-list',
   'confirm-dialog', 'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
-  'sessions-section', 'count-total', 'count-running', 'count-paused', 'count-unknown',
-  'pill-count-all', 'pill-count-running', 'pill-count-paused', 'pill-count-busy',
+  'sessions-section', 'count-total', 'pill-count-all', 'pill-count-running', 'pill-count-paused', 'pill-count-busy',
   'capacity-used', 'capacity-limit', 'capacity-free', 'capacity-queue', 'capacity-timeout',
   'capacity-progress', 'capacity-pending', 'last-updated', 'session-summary', 'key-count',
-  'kpi-keys-available', 'kpi-keys-total', 'kpi-keys-status', 'tab-keys-dot',
   'toast', 'toast-text', 'toast-close',
-  'usage-panel', 'usage-preview', 'usage-window', 'usage-summary', 'usage-cost',
-  'history-panel', 'history-form', 'history-session', 'history-key', 'history-result',
+  'history-panel', 'history-win-tag', 'history-count-tag', 'history-preview', 'history-toggle-text',
+  'history-form', 'history-session', 'history-key', 'history-result', 'history-result-pills',
   'history-search', 'history-reset', 'history-rows', 'history-prev', 'history-next', 'history-page',
   'cloud-check', 'cloud-check-label', 'cloud-drawer', 'cloud-summary', 'cloud-dismiss', 'cloud-findings',
-  'group-policy', 'group-rules-preview', 'group-form', 'group-known', 'group-platform',
-  'group-platform-list', 'group-name', 'group-scope', 'group-admission', 'group-admission-field',
-  'group-save', 'group-rules', 'export-diagnostics', 'export-diagnostics-label',
+  'known-groups-bar', 'known-groups-chips', 'group-add-btn', 'group-rules',
+  'group-dialog', 'group-dialog-title', 'group-dialog-close', 'group-cancel', 'group-form',
+  'group-known', 'group-platform', 'group-platform-list', 'group-name',
+  'group-scope', 'group-admission', 'group-admission-field', 'group-save',
+  'export-diagnostics', 'export-diagnostics-label',
   'management-confirm', 'management-confirm-title', 'management-confirm-message',
   'management-confirm-meta', 'management-cancel', 'management-approve',
 ];
@@ -1575,6 +1597,9 @@ els.get('group-scope').value = 'session';
 els.get('group-admission').value = 'all';
 els.get('cloud-drawer').hidden = true;
 els.get('history-reset').hidden = true;
+els.get('tabpanel-sessions').hidden = true;
+els.get('tabpanel-groups').hidden = true;
+els.get('tabpanel-keys').hidden = true;
 const docEl = new FakeEl('html');
 const bodyEl = new FakeEl('body');
 const fakeDoc = {
@@ -1586,24 +1611,103 @@ const fakeDoc = {
   querySelector: () => null,
 };
 
+function collectText(node) {
+  if (!node) return '';
+  return [node.textContent || '', ...(node.children || []).map(collectText)].join(' ');
+}
+
 let copiedText = '';
 let cloudResolve = null;
 const actions = [];
 class PanelClientError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
-const snapshotPayload = {
-  source: 'local_tracking_only',
-  generated_at: 1700000000,
-  counts: {total: 1, running: 0, paused: 1, unknown: 0, busy: 0},
-  capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12},
-  keys: [{label: 'Key #1', alias: '主力号', key_ref: '1'.repeat(64), bound_sessions: 1, pending_creations: 0, cooldown_seconds: 0, retired: true, can_remove: false, available: false}],
-  sessions: [{session_ref: 'a'.repeat(64), session_label: 'default:GroupMessage:123', sandbox_id: 'sbx-1', version: 'b'.repeat(64), status: 'paused', key_label: 'Key #1', key_alias: '主力号', owner_known: true, legacy_scope: true, can_pause: false, can_kill: true}],
-  usage: {day: {count: 3, success: 2, failure: 1, timeout: 0, average_seconds: 1.5, success_rate: 2/3, reuse_rate: 0.5}, week: {count: 5, success: 4, failure: 1, timeout: 0, average_seconds: 1.2, success_rate: 0.8, reuse_rate: 0.6}, runtime_seconds: 90, estimated_total_usd: 0.00275, estimated_month_usd: 0.00275},
-  group_rules: [{group: '小鱼QQ:GroupMessage:8848', scope: 'group_member', admission: 'all'}],
-  known_groups: ['default:GroupMessage:123'],
-  known_platforms: [{id: 'default', type: 'aiocqhttp'}],
-};
+const snapshotPayloads = [
+  {
+    source: 'local_tracking_only',
+    generated_at: 1700000000,
+    counts: {total: 1, running: 0, paused: 1, unknown: 0, busy: 0},
+    capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12, idle_pause_seconds: 600},
+    limits: {whitelist_enabled: true, monthly_budget_usd: 20},
+    keys: [{label: 'Key #1', alias: '主力号', key_ref: '1'.repeat(64), bound_sessions: 1, pending_creations: 0, cooldown_seconds: 0, retired: true, can_remove: false, available: false}],
+    sessions: [{session_ref: 'a'.repeat(64), session_label: 'default:GroupMessage:123', sandbox_id: 'sbx-1', version: 'b'.repeat(64), status: 'paused', key_label: 'Key #1', key_alias: '主力号', owner_known: true, legacy_scope: true, can_pause: false, can_kill: true}],
+    usage: {
+      day: {
+        count: 3, success: 2, failure: 1, timeout: 0,
+        average_seconds: 1.5, p50_seconds: 1.2, p95_seconds: 2.1, max_seconds: 2.2,
+        success_rate: 2/3, reuse_rate: 0.5,
+        exec_seconds: 60, billed_seconds: 150, idle_seconds: 90, active_ratio: 0.4,
+        trend: [
+          {ts: 1699996400, success: 1, timeout: 0, failure: 0, exec_seconds: 20, idle_seconds: 30},
+          {ts: 1700000000, success: 1, timeout: 0, failure: 1, exec_seconds: 40, idle_seconds: 60},
+        ],
+        keys: [{key_ref: '1'.repeat(64), count: 3, success: 2, timeout: 0, failure: 1}],
+      },
+      week: {
+        count: 5, success: 4, failure: 1, timeout: 0,
+        average_seconds: 1.2, p50_seconds: 1.0, p95_seconds: 2.0, max_seconds: 2.2,
+        success_rate: 0.8, reuse_rate: 0.6,
+        exec_seconds: 100, billed_seconds: 160, idle_seconds: 60, active_ratio: 0.625,
+        trend: [{ts: 1699920000, success: 4, timeout: 0, failure: 1, exec_seconds: 100, idle_seconds: 60}],
+        keys: [{key_ref: '1'.repeat(64), count: 5, success: 4, timeout: 0, failure: 1}],
+      },
+      recent: [
+        {started: 1699999000, seconds: 1.2, result: 'success'},
+        {started: 1699999500, seconds: 2.2, result: 'failure'},
+      ],
+      runtime_seconds: 1800,
+      month_runtime_seconds: 1800,
+      today_runtime_seconds: 600,
+      hourly_usd: 0.1656,
+      billing_preset: 'e2b_2c4g',
+      monthly_budget_usd: 20,
+      estimated_total_usd: 5.0,
+      estimated_month_usd: 4.5,
+      estimated_today_usd: 1.2,
+    },
+    group_rules: [{group: '小鱼QQ:GroupMessage:8848', scope: 'group_member', admission: 'all'}],
+    known_groups: ['default:GroupMessage:123'],
+    known_platforms: [{id: 'default', type: 'aiocqhttp'}],
+  },
+  // 第二次刷新：有费率但未设预算
+  {
+    source: 'local_tracking_only',
+    generated_at: 1700000060,
+    counts: {total: 1, running: 0, paused: 1, unknown: 0, busy: 0},
+    capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12, idle_pause_seconds: 600},
+    limits: {whitelist_enabled: true, monthly_budget_usd: 0},
+    keys: [{label: 'Key #1', alias: '主力号', key_ref: '1'.repeat(64), bound_sessions: 1, pending_creations: 0, cooldown_seconds: 0, retired: false, can_remove: false, available: true}],
+    sessions: [],
+    usage: {
+      day: {count: 1, success: 1, failure: 0, timeout: 0, average_seconds: 1.0, exec_seconds: 60, billed_seconds: 100, idle_seconds: 40, active_ratio: 0.6, trend: [], keys: []},
+      week: {count: 1, success: 1, failure: 0, timeout: 0, average_seconds: 1.0, exec_seconds: 60, billed_seconds: 100, idle_seconds: 40, active_ratio: 0.6, trend: [], keys: []},
+      recent: [],
+      runtime_seconds: 3600, month_runtime_seconds: 3600, today_runtime_seconds: 600,
+      hourly_usd: 0.1656, billing_preset: 'e2b_2c4g', monthly_budget_usd: 0,
+      estimated_total_usd: 0.1656, estimated_month_usd: 0.1656, estimated_today_usd: 0.0276,
+    },
+    group_rules: [], known_groups: [], known_platforms: [],
+  },
+  // 第三次刷新：未开启计费（hourly_usd = 0）
+  {
+    source: 'local_tracking_only',
+    generated_at: 1700000120,
+    counts: {total: 0, running: 0, paused: 0, unknown: 0, busy: 0},
+    capacity: {occupied: 0, limit: 3, available: 3, waiting: 0, max_queue: 10, wait_timeout_seconds: 15, runtime_limit: 3, paused_retention_hours: 12, idle_pause_seconds: 600},
+    limits: {whitelist_enabled: false, monthly_budget_usd: 0},
+    keys: [], sessions: [],
+    usage: {
+      day: {count: 0, success: 0, failure: 0, timeout: 0, average_seconds: null, exec_seconds: 0, billed_seconds: 0, idle_seconds: 0, active_ratio: null, trend: [], keys: []},
+      week: {count: 0, success: 0, failure: 0, timeout: 0, average_seconds: null, exec_seconds: 0, billed_seconds: 0, idle_seconds: 0, active_ratio: null, trend: [], keys: []},
+      recent: [],
+      runtime_seconds: 7200, month_runtime_seconds: 3600, today_runtime_seconds: 300,
+      hourly_usd: 0, billing_preset: 'off', monthly_budget_usd: 0,
+      estimated_total_usd: null, estimated_month_usd: null, estimated_today_usd: null,
+    },
+    group_rules: [], known_groups: [], known_platforms: [],
+  },
+];
+let snapIdx = 0;
 
 const fakeWin = {
   document: fakeDoc, HTMLElement: FakeEl, parent: {},
@@ -1612,7 +1716,7 @@ const fakeWin = {
   E2BPanelBridge: {
     PanelClientError,
     createClient: () => ({
-      getSnapshot: async () => snapshotPayload,
+      getSnapshot: async () => snapshotPayloads[Math.min(snapIdx++, snapshotPayloads.length - 1)],
       act: (body) => {
         actions.push(body);
         if (body.action === 'cloud_check') {
@@ -1646,18 +1750,26 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
 
 (async () => {
   await new Promise((r) => setTimeout(r, 20));
-  // 1. 统计预览与退役 Key 状态、旧作用域徽章
-  assert.ok(els.get('usage-preview').textContent.includes('3 次'));
-  assert.equal(els.get('kpi-keys-status').textContent, '全部停止分配');
+  // 1. 监控页 KPI、运行/空载时间比、有预算态费用卡、趋势切换与退役 Key 红点/旧作用域徽章
+  assert.equal(els.get('history-count-tag').textContent, '3 条');
+  assert.equal(els.get('kpi-exec-split').textContent, '2 / 0 / 1');
+  assert.equal(els.get('kpi-util-tag').textContent, '空载偏高');
+  assert.ok(els.get('kpi-util-split').textContent.includes('1分'));
+  assert.ok(collectText(els.get('kpi-cost-card')).includes('本月预算'));
+  assert.ok(els.get('trend-title').textContent.includes('运行与空载'));
+  els.get('trend-calls').dispatch('click');
+  assert.ok(els.get('trend-title').textContent.includes('执行次数'));
+  assert.equal(els.get('key-count').textContent, '0 / 1 可用');
   assert.equal(els.get('tab-keys-dot').hidden, false);
   const statusBadges = els.get('session-list').children[0].children[1].children[0].children.map((c) => c.textContent);
   assert.ok(statusBadges.includes('旧作用域'));
 
-  // 2. 启动慢速 cloud_check 期间，执行历史与诊断导出仍可并发完成（不被单锁吞掉）
+  // 2. 启动慢速 cloud_check 期间，独立折叠执行历史与诊断导出仍可并发完成（不被单锁吞掉）
   els.get('cloud-check').dispatch('click');
   assert.equal(els.get('cloud-check').disabled, true);
   els.get('history-panel').open = true;
   els.get('history-panel').dispatch('toggle');
+  assert.equal(els.get('history-toggle-text').textContent, '收起记录');
   els.get('export-diagnostics').dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(els.get('history-rows').children.length, 1);
@@ -1682,11 +1794,30 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
   // 失效后该项不再渲染修复按钮
   assert.equal(els.get('cloud-findings').children[0].children.length, 1);
 
-  // 4. 群聊例外：自动预填唯一平台 ID，且支持非 ASCII 平台规则渲染
-  els.get('group-policy').open = true;
-  els.get('group-policy').dispatch('toggle');
-  assert.equal(els.get('group-platform').value, 'default');
+  // 4. 独立群聊规则页签：快捷添加芯片、唯一平台自动预填、非 ASCII 平台规则渲染
+  els.get('tab-groups').dispatch('click');
+  assert.equal(els.get('tabpanel-groups').hidden, false);
+  assert.equal(els.get('known-groups-bar').hidden, false);
+  assert.equal(els.get('known-groups-chips').children.length, 1);
   assert.ok(els.get('group-rules').children[0].children[0].children[1].textContent.includes('小鱼QQ'));
+  els.get('group-add-btn').dispatch('click');
+  assert.equal(els.get('group-dialog').open, true);
+  assert.equal(els.get('group-platform').value, 'default');
+  els.get('group-cancel').dispatch('click');
+  assert.equal(els.get('group-dialog').open, false);
+
+  // 5. 自适应费用卡切换：有费率无预算 -> 未开计费（仅显示计费时长）
+  els.get('refresh-button').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const noBudgetText = collectText(els.get('kpi-cost-card'));
+  assert.ok(noBudgetText.includes('本月预估') && noBudgetText.includes('未设预算'));
+  assert.equal(els.get('kpi-util-tag').textContent, '较高效');
+
+  els.get('refresh-button').dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const offBillingText = collectText(els.get('kpi-cost-card'));
+  assert.ok(offBillingText.includes('本月计费时长') && offBillingText.includes('按秒累计'));
+  assert.equal(els.get('strip-billing').hidden, true);
   console.log('management UI assertions passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
 """
