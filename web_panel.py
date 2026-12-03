@@ -441,6 +441,15 @@ class WebPanel:
                 "group_cooldown_seconds": int(nonnegative(config_get(config, "group_cooldown_seconds"))),
                 "monthly_budget_usd": nonnegative(config_get(config, "monthly_budget_usd")),
             },
+            "setup": {
+                "whitelist_enabled": config_get(config, "enable_user_whitelist", True) is not False,
+                "whitelist_size": (
+                    len(plugin._normalize_user_whitelist())
+                    if callable(getattr(plugin, "_normalize_user_whitelist", None))
+                    else 0
+                ),
+                "proxy_configured": bool(str(config_get(config, "proxy") or "").strip()),
+            },
             "plugin": {
                 "version": self._plugin_version(),
                 "uptime_seconds": max(0, int(time.time() - self._started_at)),

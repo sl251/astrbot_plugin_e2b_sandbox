@@ -59,15 +59,21 @@ CONFIG_GROUPS = {
     "max_queue_size": "runtime_settings",
     "queue_wait_timeout": "runtime_settings",
     "allow_keep_running": "runtime_settings",
-    "default_template": "advanced_settings",
-    "max_output_length": "advanced_settings",
-    "max_upload_file_size_mb": "advanced_settings",
-    "max_return_file_size_mb": "advanced_settings",
-    "file_retention_hours": "advanced_settings",
-    "execution_history_days": "advanced_settings",
-    "prefer_e2b_for_code": "advanced_settings",
-    "hide_restricted_local_tools": "advanced_settings",
-    "e2b_api_key": "advanced_settings",
+    "default_template": "tool_settings",
+    "max_output_length": "file_settings",
+    "max_upload_file_size_mb": "file_settings",
+    "max_return_file_size_mb": "file_settings",
+    "file_retention_hours": "file_settings",
+    "execution_history_days": "file_settings",
+    "prefer_e2b_for_code": "tool_settings",
+    "hide_restricted_local_tools": "tool_settings",
+    "e2b_api_key": "tool_settings",
+}
+
+# 兼容此前开发版使用的 advanced_settings 分组名
+CONFIG_GROUP_FALLBACKS = {
+    "file_settings": "advanced_settings",
+    "tool_settings": "advanced_settings",
 }
 
 CONFIG_GROUP_DEFAULTS = {

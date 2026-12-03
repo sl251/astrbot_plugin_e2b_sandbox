@@ -618,6 +618,10 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(unsafe["can_kill"])
         self.assertEqual(before, json.dumps(self.plugin.sandbox_sessions, sort_keys=True))
         self.assertEqual(capacity_before, self.plugin._capacity.occupied)
+        self.assertIn("setup", data)
+        self.assertIsInstance(data["setup"]["whitelist_enabled"], bool)
+        self.assertIsInstance(data["setup"]["whitelist_size"], int)
+        self.assertIsInstance(data["setup"]["proxy_configured"], bool)
 
     async def test_auth_denied_before_action_body_is_read(self):
         request = FakeRequest("POST", {}, token="", username=None)
@@ -910,6 +914,124 @@ class FrontendTests(unittest.TestCase):
         self.assertIn("expected_version: session.version", panel)
         self.assertIn("pendingTarget = Object.freeze", panel)
         self.assertIn("dom.killId.value !== pendingTarget.session.sandbox_id", panel)
+
+    def test_insights_module_is_safe_and_loaded(self):
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        insights = (DASHBOARD / "panel-insights.js").read_text(encoding="utf-8")
+        self.assertNotRegex(insights, r"https?://|@import|url\(")
+        for dangerous in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "fetch(",
+                          "localStorage", "sessionStorage", "location.search", "location.pathname", "document.cookie"):
+            self.assertNotIn(dangerous, insights)
+        idx_insights = html.find('src="./panel-insights.js"')
+        idx_panel = html.find('src="./panel.js"')
+        self.assertGreater(idx_insights, 0)
+        self.assertGreater(idx_panel, idx_insights)
+
+    @unittest.skipUnless(shutil.which("node"), "Node unavailable; insights logic check skipped")
+    def test_insights_health_and_group_effect(self):
+        script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+
+const sandboxWindow = {};
+const code = fs.readFileSync(process.argv[1], 'utf8');
+vm.runInNewContext(code, {
+  window: sandboxWindow,
+  Object,
+  Array,
+  Number,
+  String,
+  Math,
+});
+
+const api = sandboxWindow.E2BPanelInsights;
+assert.ok(api && typeof api.computeHealthIssues === 'function');
+assert.ok(typeof api.describeGroupEffect === 'function');
+
+// 1. 空 keys -> 含 no_keys
+const noKeysIssues = api.computeHealthIssues({keys: [], counts: {total: 0}}, {});
+assert.ok(noKeysIssues.some((item) => item.id === 'no_keys' && item.level === 'error'));
+
+// 2. 白名单开启但为空 -> 含 whitelist_empty
+const wlIssues = api.computeHealthIssues({
+  keys: [{available: true}],
+  setup: {whitelist_enabled: true, whitelist_size: 0},
+  counts: {total: 1},
+}, {});
+assert.ok(wlIssues.some((item) => item.id === 'whitelist_empty' && item.level === 'error'));
+
+// 3. 选自定义费率但未填每小时费用且设了月预算 -> error budget_without_rate；选 off 时 -> warn budget_inactive
+const budgetErrIssues = api.computeHealthIssues({
+  keys: [{available: true}],
+  limits: {monthly_budget_usd: 5},
+  usage: {hourly_usd: 0, billing_preset: 'custom'},
+  counts: {total: 1},
+}, {});
+assert.ok(budgetErrIssues.some((item) => item.id === 'budget_without_rate' && item.level === 'error'));
+
+const budgetWarnIssues = api.computeHealthIssues({
+  keys: [{available: true}],
+  limits: {monthly_budget_usd: 5},
+  usage: {hourly_usd: 0, billing_preset: 'off'},
+  counts: {total: 1},
+}, {});
+assert.ok(budgetWarnIssues.some((item) => item.id === 'budget_inactive' && item.level === 'warn'));
+
+// 4. 正常快照不含 error，且按 error > warn > info 排序
+const okIssues = api.computeHealthIssues({
+  keys: [{available: true}],
+  setup: {whitelist_enabled: true, whitelist_size: 2},
+  limits: {monthly_budget_usd: 10},
+  usage: {hourly_usd: 0.1, billing_preset: 'custom', estimated_month_usd: 1, runtime_seconds: 120},
+  capacity: {available: 2, waiting: 0},
+  counts: {total: 1, unknown: 0},
+}, {limitMismatch: false});
+assert.equal(okIssues.some((item) => item.level === 'error'), false);
+
+const sortedIssues = api.computeHealthIssues({
+  keys: [{available: true}],
+  setup: {whitelist_enabled: true, whitelist_size: 0},
+  capacity: {available: 0, waiting: 2},
+  counts: {total: 1, unknown: 1},
+}, {limitMismatch: true});
+const order = {error: 0, warn: 1, info: 2};
+for (let i = 1; i < sortedIssues.length; i += 1) {
+  assert.ok(order[sortedIssues[i - 1].level] <= order[sortedIssues[i].level]);
+}
+assert.equal(sortedIssues[0].level, 'error');
+
+// 5. describeGroupEffect 校验
+assert.ok(api.describeGroupEffect({scope: 'disabled'}).includes('无法使用'));
+const inheritedText = api.describeGroupEffect(
+  {scope: 'inherit', admission: 'inherit'},
+  {globalScope: 'group_member', whitelistEnabled: true, whitelistSize: 3},
+);
+assert.ok(inheritedText.includes('成员独立'));
+assert.ok(inheritedText.includes('3 人'));
+
+// 6. 缺字段或 NaN 输入不抛错
+const nullResult = api.computeHealthIssues(null);
+assert.equal(Array.isArray(nullResult), true);
+assert.equal(nullResult.length, 0);
+assert.doesNotThrow(() => api.computeHealthIssues({
+  keys: [null],
+  setup: {whitelist_enabled: true, whitelist_size: NaN},
+  limits: {monthly_budget_usd: NaN},
+  usage: {hourly_usd: NaN, estimated_month_usd: NaN, runtime_seconds: NaN},
+  capacity: {available: NaN, waiting: NaN},
+  counts: {total: NaN, unknown: NaN},
+}, undefined));
+assert.doesNotThrow(() => api.describeGroupEffect(null, {whitelistSize: NaN}));
+
+console.log('insights assertions passed');
+"""
+        node = shutil.which("node")
+        assert node is not None
+        result = subprocess.run([node, "-e", script, str(DASHBOARD / "panel-insights.js")],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("insights assertions passed", result.stdout)
 
     @unittest.skipUnless(shutil.which("node"), "Node unavailable; bridge runtime check skipped")
     def test_bridge_wire_protocol_abort_source_origin_and_timeout(self):

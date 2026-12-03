@@ -35,6 +35,7 @@ from .tools import (
     sandbox_action,
 )
 from .usage_store import UsageStore
+from .utils import migrate_legacy_grouped_config
 from .web_panel import WebPanel
 
 try:
@@ -60,6 +61,10 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
     def __init__(self, context: star.Context, config=None):
         super().__init__(context)
         self.config = config or {}
+        try:
+            migrate_legacy_grouped_config(self.config)
+        except Exception as exc:
+            logger.warning(f"[E2B] 迁移旧版平铺配置失败，将继续使用兼容读取: {exc}")
         self._key_pool = ApiKeyPool(self.config)
         self.code_hashes = defaultdict(str)
         self.code_hash_timestamps = {}
