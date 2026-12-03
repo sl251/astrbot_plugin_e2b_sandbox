@@ -22,7 +22,7 @@
   "enable_user_whitelist": {
     "type": "bool",
     "description": "启用用户白名单",
-    "hint": "开启后仅允许下方名单使用，关闭则对所有人开放。",
+    "hint": "开启后仅名单内用户可用；名单为空时无人可用（群规则设为『允许全群』的群除外）。",
     "default": true
   },
   "user_whitelist": {
@@ -67,238 +67,351 @@
     },
     "default": 0.0
   },
-  "show_quota_settings": {
-    "type": "bool",
-    "description": "展开用量限制与预算",
-    "hint": "仅控制界面显示，关闭不影响已保存的限额与预算。",
-    "default": false
+  "quota_settings": {
+    "type": "object",
+    "description": "用量限制与预算",
+    "hint": "默认均为 0（不限制），按需展开调整。",
+    "collapsed": true,
+    "items": {
+      "monthly_budget_usd": {
+        "type": "float",
+        "description": "每月预估预算上限（美元）",
+        "hint": "0 不限制；选择“不估算费用”时预算停用，已填写的金额会保留。",
+        "obvious_hint": true,
+        "default": 0.0
+      },
+      "user_daily_calls": {
+        "type": "int",
+        "description": "个人每日调用上限（次）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "group_daily_calls": {
+        "type": "int",
+        "description": "群聊每日调用上限（次）",
+        "hint": "0 不限制。",
+        "default": 0
+      },
+      "user_daily_runtime": {
+        "type": "int",
+        "description": "个人每日运行时长上限（秒）",
+        "hint": "0 不限制；3600 = 1 小时，86400 = 24 小时。",
+        "default": 0
+      },
+      "group_daily_runtime": {
+        "type": "int",
+        "description": "群聊每日运行时长上限（秒）",
+        "hint": "0 不限制；3600 = 1 小时，86400 = 24 小时。",
+        "default": 0
+      },
+      "global_daily_runtime": {
+        "type": "int",
+        "description": "全局每日运行时长上限（秒）",
+        "hint": "0 不限制；3600 = 1 小时，86400 = 24 小时。",
+        "default": 0
+      },
+      "user_cooldown_seconds": {
+        "type": "int",
+        "description": "个人调用冷却（秒）",
+        "hint": "0 不限制；如 30 表示两次调用至少间隔 30 秒。",
+        "default": 0
+      },
+      "group_cooldown_seconds": {
+        "type": "int",
+        "description": "群聊调用冷却（秒）",
+        "hint": "0 不限制；如 30 表示两次调用至少间隔 30 秒。",
+        "default": 0
+      }
+    }
+  },
+  "runtime_settings": {
+    "type": "object",
+    "description": "并发与休眠",
+    "hint": "控制同时运行上限、执行超时、自动休眠与排队策略。",
+    "collapsed": true,
+    "items": {
+      "max_running_sandboxes": {
+        "type": "int",
+        "description": "同时运行上限（台）",
+        "hint": "范围 1–20；休眠中的沙箱不占名额。",
+        "slider": {
+          "min": 1,
+          "max": 20,
+          "step": 1
+        },
+        "default": 3
+      },
+      "timeout": {
+        "type": "int",
+        "description": "单次执行超时（秒）",
+        "hint": "至少 5 秒。",
+        "default": 60
+      },
+      "idle_pause_seconds": {
+        "type": "int",
+        "description": "空闲自动休眠（秒）",
+        "hint": "范围 5–3600；休眠后停止计费。",
+        "slider": {
+          "min": 5,
+          "max": 3600,
+          "step": 5
+        },
+        "default": 30
+      },
+      "paused_sandbox_retention_hours": {
+        "type": "int",
+        "description": "休眠保留时长（小时）",
+        "hint": "范围 1–720；到期销毁且无法恢复。",
+        "obvious_hint": true,
+        "slider": {
+          "min": 1,
+          "max": 720,
+          "step": 1
+        },
+        "default": 12
+      },
+      "max_queue_size": {
+        "type": "int",
+        "description": "排队请求上限",
+        "hint": "范围 0–100；0 表示不排队。",
+        "slider": {
+          "min": 0,
+          "max": 100,
+          "step": 1
+        },
+        "default": 10
+      },
+      "queue_wait_timeout": {
+        "type": "int",
+        "description": "排队等待超时（秒）",
+        "hint": "范围 1–120。",
+        "slider": {
+          "min": 1,
+          "max": 120,
+          "step": 1
+        },
+        "default": 15
+      },
+      "allow_keep_running": {
+        "type": "bool",
+        "description": "允许执行后保持运行",
+        "hint": "关闭更省费；开启后仍受空闲休眠控制。",
+        "default": false
+      }
+    }
+  },
+  "file_settings": {
+    "type": "object",
+    "description": "文件与输出",
+    "hint": "控制返回文本长度、附件大小上限与缓存/历史保留时长。",
+    "collapsed": true,
+    "items": {
+      "max_output_length": {
+        "type": "int",
+        "description": "最大输出长度（字符）",
+        "hint": "范围 200–20000。",
+        "default": 2000
+      },
+      "max_upload_file_size_mb": {
+        "type": "int",
+        "description": "上传文件上限（MB）",
+        "hint": "范围 1–100。",
+        "default": 20
+      },
+      "max_return_file_size_mb": {
+        "type": "int",
+        "description": "回传文件上限（MB）",
+        "hint": "范围 1–50。",
+        "default": 5
+      },
+      "file_retention_hours": {
+        "type": "int",
+        "description": "导出缓存保留（小时）",
+        "hint": "范围 1–168。",
+        "default": 24
+      },
+      "execution_history_days": {
+        "type": "int",
+        "description": "执行历史保留（天）",
+        "hint": "范围 7–365，不保存代码与附件。",
+        "default": 30
+      }
+    }
+  },
+  "tool_settings": {
+    "type": "object",
+    "description": "模型工具与兼容",
+    "hint": "控制默认镜像模板、模型调用路由与旧版单 Key 迁移。",
+    "collapsed": true,
+    "items": {
+      "default_template": {
+        "type": "string",
+        "description": "默认模板 ID",
+        "hint": "留空使用 E2B 默认环境。",
+        "default": ""
+      },
+      "prefer_e2b_for_code": {
+        "type": "bool",
+        "description": "优先使用云沙箱执行代码",
+        "hint": "日常计算、绘图和表格处理优先走云端。",
+        "default": true
+      },
+      "hide_restricted_local_tools": {
+        "type": "bool",
+        "description": "对非管理员隐藏本机执行工具",
+        "hint": "避免模型误调无权限的本机命令工具。",
+        "default": true
+      },
+      "e2b_api_key": {
+        "type": "string",
+        "description": "旧版单 Key（迁移用）",
+        "hint": "仅旧版升级迁移使用，新安装留空。",
+        "default": ""
+      }
+    }
   },
   "monthly_budget_usd": {
     "type": "float",
-    "description": "每月预估预算上限（美元）",
-    "hint": "0 不限制；选择“不估算费用”时预算停用，已填写的金额会保留。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "每月预估预算上限（美元，旧版平铺兼容键）",
+    "invisible": true,
     "default": 0.0
   },
   "user_daily_calls": {
     "type": "int",
-    "description": "个人每日调用上限（次）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "个人每日调用上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
   },
   "group_daily_calls": {
     "type": "int",
-    "description": "群聊每日调用上限（次）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "群聊每日调用上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
   },
   "user_daily_runtime": {
     "type": "int",
-    "description": "个人每日运行时长上限（秒）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "个人每日运行时长上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
   },
   "group_daily_runtime": {
     "type": "int",
-    "description": "群聊每日运行时长上限（秒）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "群聊每日运行时长上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
   },
   "global_daily_runtime": {
     "type": "int",
-    "description": "全局每日运行时长上限（秒）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "全局每日运行时长上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
   },
   "user_cooldown_seconds": {
     "type": "int",
-    "description": "个人调用冷却（秒）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "个人调用冷却（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
   },
   "group_cooldown_seconds": {
     "type": "int",
-    "description": "群聊调用冷却（秒）",
-    "hint": "0 不限制。",
-    "condition": {
-      "show_quota_settings": true
-    },
+    "description": "群聊调用冷却（旧版平铺兼容键）",
+    "invisible": true,
     "default": 0
-  },
-  "show_advanced_settings": {
-    "type": "bool",
-    "description": "展开并发、休眠与高级选项",
-    "hint": "仅控制界面显示，关闭不影响已保存的高级参数。",
-    "default": false
   },
   "max_running_sandboxes": {
     "type": "int",
-    "description": "同时运行上限（台）",
-    "hint": "范围 1–20；休眠中的沙箱不占名额。",
-    "slider": {
-      "min": 1,
-      "max": 20,
-      "step": 1
-    },
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "同时运行上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 3
   },
   "timeout": {
     "type": "int",
-    "description": "单次执行超时（秒）",
-    "hint": "至少 5 秒。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "单次执行超时（旧版平铺兼容键）",
+    "invisible": true,
     "default": 60
   },
   "idle_pause_seconds": {
     "type": "int",
-    "description": "空闲自动休眠（秒）",
-    "hint": "范围 5–3600；休眠后停止计费。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "空闲自动休眠（旧版平铺兼容键）",
+    "invisible": true,
     "default": 30
   },
   "paused_sandbox_retention_hours": {
     "type": "int",
-    "description": "休眠保留时长（小时）",
-    "hint": "范围 1–720；到期销毁且无法恢复。",
-    "obvious_hint": true,
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "休眠保留时长（旧版平铺兼容键）",
+    "invisible": true,
     "default": 12
   },
   "max_queue_size": {
     "type": "int",
-    "description": "排队请求上限",
-    "hint": "范围 0–100；0 表示不排队。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "排队请求上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 10
   },
   "queue_wait_timeout": {
     "type": "int",
-    "description": "排队等待超时（秒）",
-    "hint": "范围 1–120。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "排队等待超时（旧版平铺兼容键）",
+    "invisible": true,
     "default": 15
   },
   "allow_keep_running": {
     "type": "bool",
-    "description": "允许执行后保持运行",
-    "hint": "关闭更省费；开启后仍受空闲休眠控制。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "允许执行后保持运行（旧版平铺兼容键）",
+    "invisible": true,
     "default": false
-  },
-  "default_template": {
-    "type": "string",
-    "description": "默认模板 ID",
-    "hint": "留空使用 E2B 默认环境。",
-    "condition": {
-      "show_advanced_settings": true
-    },
-    "default": ""
   },
   "max_output_length": {
     "type": "int",
-    "description": "最大输出长度（字符）",
-    "hint": "范围 200–20000。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "最大输出长度（旧版平铺兼容键）",
+    "invisible": true,
     "default": 2000
   },
   "max_upload_file_size_mb": {
     "type": "int",
-    "description": "上传文件上限（MB）",
-    "hint": "范围 1–100。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "上传文件上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 20
   },
   "max_return_file_size_mb": {
     "type": "int",
-    "description": "回传文件上限（MB）",
-    "hint": "范围 1–50。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "回传文件上限（旧版平铺兼容键）",
+    "invisible": true,
     "default": 5
   },
   "file_retention_hours": {
     "type": "int",
-    "description": "导出缓存保留（小时）",
-    "hint": "范围 1–168。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "导出缓存保留（旧版平铺兼容键）",
+    "invisible": true,
     "default": 24
   },
   "execution_history_days": {
     "type": "int",
-    "description": "执行历史保留（天）",
-    "hint": "范围 7–365，不保存代码与附件。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "执行历史保留（旧版平铺兼容键）",
+    "invisible": true,
     "default": 30
+  },
+  "default_template": {
+    "type": "string",
+    "description": "默认模板 ID（旧版平铺兼容键）",
+    "invisible": true,
+    "default": ""
   },
   "prefer_e2b_for_code": {
     "type": "bool",
-    "description": "优先使用云沙箱执行代码",
-    "hint": "日常计算、绘图和表格处理优先走云端。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "优先使用云沙箱执行代码（旧版平铺兼容键）",
+    "invisible": true,
     "default": true
   },
   "hide_restricted_local_tools": {
     "type": "bool",
-    "description": "对非管理员隐藏本机执行工具",
-    "hint": "避免模型误调无权限的本机命令工具。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "对非管理员隐藏本机执行工具（旧版平铺兼容键）",
+    "invisible": true,
     "default": true
   },
   "e2b_api_key": {
     "type": "string",
-    "description": "旧版单 Key（迁移用）",
-    "hint": "仅旧版升级迁移使用，新安装留空。",
-    "condition": {
-      "show_advanced_settings": true
-    },
+    "description": "旧版单 Key（旧版平铺兼容键）",
+    "invisible": true,
     "default": ""
   }
 }

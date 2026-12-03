@@ -7,7 +7,11 @@ from helpers import TestDirectory, load_main
 
 load_main()
 from sandbox_plugin_test.usage_store import DAY, HOUR, UsageStore
-from sandbox_plugin_test.utils import config_get, resolve_billing_rate
+from sandbox_plugin_test.utils import (
+    config_get,
+    migrate_legacy_grouped_config,
+    resolve_billing_rate,
+)
 
 
 class UsageStoreTests(unittest.TestCase):
@@ -67,13 +71,48 @@ class UsageStoreTests(unittest.TestCase):
         grouped = {
             "quota_settings": {"user_daily_calls": 12, "monthly_budget_usd": 15.0},
             "runtime_settings": {"timeout": 90, "idle_pause_seconds": 300},
-            "advanced_settings": {"execution_history_days": 14},
+            "file_settings": {"execution_history_days": 14},
+            "tool_settings": {"prefer_e2b_for_code": False},
         }
         self.assertEqual(config_get(grouped, "user_daily_calls", 0), 12)
         self.assertEqual(config_get(grouped, "monthly_budget_usd", 0.0), 15.0)
         self.assertEqual(config_get(grouped, "timeout", 60), 90)
         self.assertEqual(config_get(grouped, "idle_pause_seconds", 600), 300)
         self.assertEqual(config_get(grouped, "execution_history_days", 30), 14)
+        self.assertIs(config_get(grouped, "prefer_e2b_for_code", True), False)
+
+        # 兼容旧版 advanced_settings 命名
+        self.assertEqual(config_get({"advanced_settings": {"execution_history_days": 14}}, "execution_history_days", 30), 14)
+
+        # 平铺配置自动迁入折叠分组并写回保存，迁完后可将分组改回默认值而不被旧平铺键覆盖
+        class FakeSavableConfig(dict):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.save_calls = 0
+
+            def save_config(self):
+                self.save_calls += 1
+
+        migrated = FakeSavableConfig({
+            "timeout": 120,
+            "prefer_e2b_for_code": False,
+            "max_output_length": 4000,
+            "user_daily_calls": 8,
+            "quota_settings": {"user_daily_calls": 0, "monthly_budget_usd": 0.0},
+            "runtime_settings": {"timeout": 60, "max_running_sandboxes": 3},
+            "file_settings": {"max_output_length": 2000},
+            "tool_settings": {"prefer_e2b_for_code": True},
+        })
+        self.assertIs(migrate_legacy_grouped_config(migrated), True)
+        self.assertEqual(migrated.save_calls, 1)
+        self.assertEqual(migrated["runtime_settings"]["timeout"], 120)
+        self.assertIs(migrated["tool_settings"]["prefer_e2b_for_code"], False)
+        self.assertEqual(migrated["file_settings"]["max_output_length"], 4000)
+        self.assertEqual(migrated["quota_settings"]["user_daily_calls"], 8)
+        # 迁移后平铺兼容键已复位为默认值，用户在 UI 改回默认值时立即生效
+        migrated["runtime_settings"]["timeout"] = 60
+        self.assertEqual(config_get(migrated, "timeout", 60), 60)
+        self.assertIs(migrate_legacy_grouped_config(migrated), False)
 
         # 升级兼容：旧平铺配置在分组保持默认值时应被保留；分组被显式改离默认值后优先使用新分组
         upgraded = {

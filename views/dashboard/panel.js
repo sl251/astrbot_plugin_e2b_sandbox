@@ -737,6 +737,85 @@
     return item;
   }
 
+  const getInsights = () => (
+    window.E2BPanelInsights && typeof window.E2BPanelInsights === 'object' ? window.E2BPanelInsights : null
+  );
+
+  function groupEffectContext() {
+    const cap = snapshot && snapshot.capacity && typeof snapshot.capacity === 'object' ? snapshot.capacity : {};
+    const setup = snapshot && snapshot.setup && typeof snapshot.setup === 'object' ? snapshot.setup : null;
+    const limits = snapshot && snapshot.limits && typeof snapshot.limits === 'object' ? snapshot.limits : {};
+    const whitelistEnabled = setup && typeof setup.whitelist_enabled === 'boolean'
+      ? setup.whitelist_enabled
+      : (typeof limits.whitelist_enabled === 'boolean' ? limits.whitelist_enabled : true);
+    const whitelistSize = setup && isFiniteNum(setup.whitelist_size) ? setup.whitelist_size : null;
+    return {
+      globalScope: cap.sandbox_scope === 'group_member' ? 'group_member' : 'session',
+      whitelistEnabled,
+      whitelistSize,
+    };
+  }
+
+  function renderHealth(limitMismatch = false) {
+    const insights = getInsights();
+    const card = $('health-card');
+    const list = $('health-list');
+    const countEl = $('health-count');
+    if (!insights || typeof insights.computeHealthIssues !== 'function' || !snapshot) {
+      if (card) card.hidden = true;
+      return;
+    }
+    if (!card || !list) return;
+    const issues = insights.computeHealthIssues(snapshot, {limitMismatch});
+    if (!Array.isArray(issues) || issues.length === 0) {
+      card.hidden = true;
+      list.replaceChildren();
+      if (countEl) {
+        countEl.className = 'chip chip--neutral mono';
+        text(countEl, '0 项');
+      }
+      return;
+    }
+    card.hidden = false;
+    const errorCount = issues.filter((item) => item && item.level === 'error').length;
+    if (countEl) {
+      countEl.className = errorCount > 0 ? 'chip chip--danger mono' : 'chip chip--neutral mono';
+      text(countEl, `${issues.length} 项`);
+    }
+    const nodes = issues.map((issue) => {
+      const level = issue && (issue.level === 'error' || issue.level === 'warn') ? issue.level : 'info';
+      const item = element('li', `health-item health-item--${level}`);
+      const dot = element('span', 'health-dot');
+      dot.setAttribute('aria-hidden', 'true');
+      item.appendChild(dot);
+
+      const body = element('div', 'health-body');
+      body.appendChild(element('strong', 'health-title', issue && issue.title ? issue.title : ''));
+      if (issue && issue.detail) {
+        body.appendChild(element('p', 'health-detail', issue.detail));
+      }
+      item.appendChild(body);
+
+      const hasTab = Boolean(issue && issue.tab && TAB_ORDER.includes(issue.tab));
+      const hasField = Boolean(issue && issue.field);
+      if (hasTab || hasField) {
+        const actions = element('div', 'health-actions');
+        if (hasField) {
+          actions.appendChild(element('span', 'health-field', `插件配置：${issue.field}`));
+        }
+        if (hasTab) {
+          const btn = element('button', 'btn btn--text btn--sm', '前往查看 →');
+          btn.type = 'button';
+          btn.addEventListener('click', () => switchTab(issue.tab));
+          actions.appendChild(btn);
+        }
+        item.appendChild(actions);
+      }
+      return item;
+    });
+    list.replaceChildren(...nodes);
+  }
+
   /* ==================== 渲染运行监控（Tab 1） ==================== */
   function renderMonitor() {
     if (!snapshot) return;
@@ -797,10 +876,19 @@
     // 健康徽章
     const validKeys = snapshot.keys.filter((k) => k && typeof k === 'object');
     const coolingKeys = validKeys.filter((k) => isFiniteNum(k.cooldown_seconds) && k.cooldown_seconds > 0).length;
+    const limitMismatch = isFiniteNum(cap.runtime_limit) && isFiniteNum(cap.limit) && cap.runtime_limit !== cap.limit;
     const healthChip = $('monitor-health-chip');
     const healthText = $('monitor-health-text');
     if (healthChip && healthText) {
-      if (coolingKeys > 0) {
+      const insights = getInsights();
+      const issues = insights && typeof insights.computeHealthIssues === 'function'
+        ? insights.computeHealthIssues(snapshot, {limitMismatch})
+        : [];
+      const errorCount = Array.isArray(issues) ? issues.filter((item) => item && item.level === 'error').length : 0;
+      if (errorCount > 0) {
+        healthChip.className = 'chip chip--danger';
+        text(healthText, `${errorCount} 项需处理`);
+      } else if (coolingKeys > 0) {
         healthChip.className = 'chip chip--paused';
         text(healthText, `${coolingKeys} Key 冷却中`);
       } else if (isFiniteNum(cap.waiting) && cap.waiting > 0) {
@@ -1320,6 +1408,7 @@
       row.appendChild(element('dt', '', '日调用 / 时长 / 冷却'));
       row.appendChild(element('dd', 'muted', '未限制'));
       nodes.push(row);
+      nodes.push(element('p', 'policy-source', '在插件配置「用量限制与预算」分组中即可设置'));
     }
     box.replaceChildren(...nodes);
   }
@@ -1378,6 +1467,7 @@
     text($('group-rules-preview'), `${ruleCount} 条`);
 
     renderMonitor();
+    renderHealth(limitMismatch);
     renderSessions();
     renderKeys(limitMismatch);
     renderQuotaUsageBox();
@@ -1587,6 +1677,24 @@
     if (admissionField) admissionField.hidden = hidden;
   }
 
+  function updateGroupEffectPreview() {
+    const preview = $('group-effect-preview');
+    if (!preview) return;
+    const insights = getInsights();
+    if (!insights || typeof insights.describeGroupEffect !== 'function') {
+      preview.hidden = true;
+      return;
+    }
+    const scopeEl = $('group-scope');
+    const admissionEl = $('group-admission');
+    const rule = {
+      scope: scopeEl && typeof scopeEl.value === 'string' && scopeEl.value ? scopeEl.value : 'inherit',
+      admission: admissionEl && typeof admissionEl.value === 'string' && admissionEl.value ? admissionEl.value : 'inherit',
+    };
+    preview.hidden = false;
+    text(preview, `实际效果：${insights.describeGroupEffect(rule, groupEffectContext())}`);
+  }
+
   function fillGroupForm(group) {
     const [platform, groupId] = group ? group.split(/:GroupMessage:(.*)/) : ['', ''];
     const platformInput = $('group-platform');
@@ -1606,6 +1714,7 @@
     if ($('group-admission')) $('group-admission').value = rule ? rule.admission : 'inherit';
     if ($('group-known')) $('group-known').value = group || '';
     syncGroupAdmissionVisibility();
+    updateGroupEffectPreview();
   }
 
   function openGroupDialog(group = '') {
@@ -1723,6 +1832,10 @@
       main.appendChild(element('span', scopeChipCls, hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope));
       if (rule.scope !== 'disabled') {
         main.appendChild(element('span', 'chip chip--neutral', rule.admission === 'all' ? '允许全群' : '跟随白名单'));
+      }
+      const insights = getInsights();
+      if (insights && typeof insights.describeGroupEffect === 'function') {
+        main.appendChild(element('p', 'rule-effect', insights.describeGroupEffect(rule, groupEffectContext())));
       }
       row.appendChild(main);
       const actions = element('div', 'management-row-actions');
@@ -2103,7 +2216,13 @@
 
     text($('key-count'), validKeys.length ? `${availableCount} / ${validKeys.length} 可用` : '0 把');
     if (dom.tabKeysDot) {
-      dom.tabKeysDot.hidden = cooldownCount === 0 && !limitMismatch && !(validKeys.length > 0 && availableCount === 0);
+      const insights = getInsights();
+      const issues = insights && typeof insights.computeHealthIssues === 'function'
+        ? insights.computeHealthIssues(snapshot, {limitMismatch})
+        : [];
+      const hasKeyError = Array.isArray(issues)
+        && issues.some((item) => item && (item.id === 'no_keys' || item.id === 'keys_unavailable'));
+      dom.tabKeysDot.hidden = cooldownCount === 0 && !limitMismatch && !(validKeys.length > 0 && availableCount === 0) && !hasKeyError;
     }
 
     const activePeakKeys = new Set();
@@ -2598,7 +2717,11 @@
   $('group-known')?.addEventListener('change', () => { if (snapshot) fillGroupForm($('group-known').value); });
   $('group-platform')?.addEventListener('input', () => $('group-platform').removeAttribute('aria-invalid'));
   $('group-name')?.addEventListener('input', () => $('group-name').removeAttribute('aria-invalid'));
-  $('group-scope')?.addEventListener('change', syncGroupAdmissionVisibility);
+  $('group-scope')?.addEventListener('change', () => {
+    syncGroupAdmissionVisibility();
+    updateGroupEffectPreview();
+  });
+  $('group-admission')?.addEventListener('change', updateGroupEffectPreview);
   $('group-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const platform = $('group-platform') ? $('group-platform').value.trim() : '';

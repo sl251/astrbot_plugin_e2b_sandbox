@@ -11,6 +11,7 @@
   <link rel="stylesheet" href="./panel.css">
   <script src="/api/plugin/page/bridge-sdk.js"></script>
   <script src="./bridge-client.js" defer></script>
+  <script src="./panel-insights.js" defer></script>
   <script src="./panel.js" defer></script>
 </head>
 <body>
@@ -104,6 +105,16 @@
 
     <!-- ==================== Tab 1：运行监控 + 独立折叠执行历史 ==================== -->
     <div id="tabpanel-monitor" class="tab-stack" role="tabpanel" aria-labelledby="tab-monitor">
+      <section class="surface-card panel-padded health-card" id="health-card" aria-labelledby="health-heading" hidden>
+        <div class="section-head">
+          <div class="head-left">
+            <h2 id="health-heading">配置体检</h2>
+            <span class="chip chip--neutral mono" id="health-count">0 项</span>
+          </div>
+        </div>
+        <ul class="health-list" id="health-list"></ul>
+      </section>
+
       <section class="surface-card panel-padded monitor-card" aria-labelledby="monitor-heading">
         <div class="section-head">
           <div class="head-left">
@@ -332,12 +343,6 @@
                 <option value="created_at_asc">最早创建</option>
               </select>
 
-              <select id="page-size" class="select" aria-label="每页数量">
-                <option value="10">10 / 页</option>
-                <option value="20" selected>20 / 页</option>
-                <option value="50">50 / 页</option>
-              </select>
-
               <button class="btn btn--sm btn--tonal" id="cloud-check" type="button" title="只读核对云端状态，不唤醒休眠沙箱">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
@@ -395,6 +400,11 @@
         <nav class="pagination" aria-label="分页">
           <span class="page-summary mono" id="session-summary">共 — 台</span>
           <div class="page-controls">
+            <select id="page-size" class="select" aria-label="每页数量">
+              <option value="10">10 / 页</option>
+              <option value="20" selected>20 / 页</option>
+              <option value="50">50 / 页</option>
+            </select>
             <span class="page-range mono" id="page-summary"></span>
             <button class="btn btn--sm btn--text" id="previous-page" type="button" disabled>上一页</button>
             <span class="page-label mono" id="page-label">1 / 1</span>
@@ -446,6 +456,7 @@
           <div class="policy-groups">
             <div class="policy-group">
               <h3 class="policy-title">并发与休眠</h3>
+              <p class="policy-source">修改位置：插件配置 → 并发与休眠</p>
               <dl class="policy-list">
                 <div class="policy-row"><dt>同时运行</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
                 <div class="policy-row"><dt>剩余槽位</dt><dd class="mono" id="capacity-free">—</dd></div>
@@ -458,11 +469,13 @@
 
             <div class="policy-group">
               <h3 class="policy-title">用量与预算</h3>
+              <p class="policy-source">修改位置：插件配置 → 用量限制与预算</p>
               <div class="quota-dynamic" id="quota-usage-box"></div>
             </div>
 
             <div class="policy-group">
               <h3 class="policy-title">文件上限</h3>
+              <p class="policy-source">修改位置：插件配置 → 文件与输出</p>
               <dl class="policy-list">
                 <div class="policy-row"><dt>上传</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
                 <div class="policy-row"><dt>回传</dt><dd class="mono" id="policy-return-limit">—</dd></div>
@@ -556,6 +569,8 @@
           </select>
         </div>
       </div>
+
+      <p class="rule-effect" id="group-effect-preview" aria-live="polite"></p>
 
       <div class="dialog-actions">
         <button id="group-cancel" class="btn btn--text btn--pill" type="button">取消</button>

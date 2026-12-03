@@ -333,6 +333,15 @@ class ConfigAndPanelEnhancementTests(unittest.TestCase):
                 for sub_key in item.get("items", {}):
                     self.assertIn(f"      {sub_key}:", meta_text, f"metadata.yaml 缺少分组子键 {key}.{sub_key}")
         self.assertRegex(meta_text, r'version:\s*"\d+\.\d+\.\d+"')
+        for group_key in ("quota_settings", "runtime_settings", "file_settings", "tool_settings"):
+            self.assertEqual(schema[group_key]["type"], "object")
+            self.assertIs(schema[group_key]["collapsed"], True)
+        self.assertIn("e2b_api_key", schema["tool_settings"]["items"])
+        self.assertIn("max_output_length", schema["file_settings"]["items"])
+        self.assertIs(schema["e2b_api_key"]["invisible"], True)
+        self.assertIs(schema["max_output_length"]["invisible"], True)
+        self.assertNotIn("show_quota_settings", schema)
+        self.assertNotIn("show_advanced_settings", schema)
 
     @unittest.skipUnless(shutil.which("node"), "Node unavailable; IME & view mode check skipped")
     def test_frontend_ime_enter_guard_and_view_toggle(self):
