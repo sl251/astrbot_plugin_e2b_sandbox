@@ -23,23 +23,20 @@
 
 ```mermaid
 flowchart LR
-    A["LLM / Agent"] <-->|工具调用与结果| B["AstrBot"]
+    U["LLM / Agent"] <-->|工具调用| A["AstrBot"]
     subgraph Host["AstrBot 宿主机"]
-        B <--> C["E2B Sandbox Plugin"]
-        C --- D["会话管理 · 资源调度 · 文件交互 · 访问控制"]
-        C --- E["WebUI 控制台"]
+        A <--> P["E2B 沙箱插件"]
+        P -.- W["WebUI 控制台"]
     end
-    C <-->|代码 · 文件 · 执行结果| F["E2B Cloud"]
-    F --- G["Sandbox A"]
-    F --- H["Sandbox B"]
-    F --- I["Sandbox N"]
+    P <-->|代码 / 文件| C["E2B Cloud"]
+    C --- S["Sandbox A / B / N"]
 ```
 
 ## 管理控制台
 
 入口：AstrBot WebUI → 插件 → E2B 云沙箱插件 → dashboard
 
-<!-- dashboard-screenshot -->
+![E2B 云沙箱控制台](docs/assets/dashboard.png)
 
 运行监控、沙箱实例、群聊规则、Key 与配额四个页签，支持运行统计、实例管理、费用估算及配置检查，查看本地统计不会唤醒休眠沙箱
 
