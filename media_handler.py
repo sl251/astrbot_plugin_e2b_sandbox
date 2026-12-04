@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -27,6 +28,7 @@ from .constants import (
     DEFAULT_PROXY,
     DEFAULT_UPLOAD_DIR,
     DEFAULT_WORK_DIR,
+    MAX_CACHED_EXPORTS_PER_SESSION,
     MAX_GENERATED_FILE_CANDIDATES,
     MAX_IMAGES_PER_EXECUTION,
     MAX_RETURN_FILE_SIZE_MB,
@@ -302,7 +304,6 @@ class MediaMixin:
             before_snapshot,
         )
         if not generated_files:
-            self.generated_files[session_id] = []
             return []
 
         cached_files = []
@@ -313,7 +314,7 @@ class MediaMixin:
 
             cached_files.append(
                 {
-                    "name": local_path.name,
+                    "name": self._sanitize_filename(file_name),
                     "local_path": str(local_path.resolve()),
                     "remote_path": remote_path,
                     "size": file_size,
@@ -321,9 +322,25 @@ class MediaMixin:
                 }
             )
 
-        self.generated_files[session_id] = cached_files
-        if not cached_files:
-            return []
+        if cached_files:
+            # Keep older exports addressable without reporting them as this run's output.
+            by_path = {item["remote_path"]: item for item in self._live_cached_exports(session_id)}
+            names = {item["name"].casefold() for item in by_path.values()}
+            for item in cached_files:
+                old = by_path.pop(item["remote_path"], None)
+                if old is not None:
+                    item["name"] = old["name"]
+                    if old.get("signature") != item["signature"]:
+                        self.sent_file_signatures[session_id].discard(old.get("signature"))
+                else:
+                    base = Path(item["name"])
+                    index = 1
+                    while item["name"].casefold() in names:
+                        item["name"] = f"{base.stem}_{index}{base.suffix}"
+                        index += 1
+                names.add(item["name"].casefold())
+                by_path[item["remote_path"]] = item
+            self.generated_files[session_id] = list(by_path.values())[-MAX_CACHED_EXPORTS_PER_SESSION:]
 
         return [file_meta["name"] for file_meta in cached_files]
 
@@ -713,7 +730,7 @@ class MediaMixin:
                 logger.warning(f"[E2B] Skip generated file {file_name}: integrity validation failed")
                 continue
 
-            signature = self._build_file_signature(file_name, content)
+            signature = self._build_file_signature(remote_path, content)
             if signature in self.sent_file_signatures[session_id]:
                 logger.info(f"[E2B] Skip generated file {file_name}: duplicate in current session")
                 continue
@@ -987,47 +1004,72 @@ class MediaMixin:
             logger.warning(f"[E2B] Zip validation failed for {file_name}: {exc}")
             return False
 
-    async def _send_local_file(self, event: AstrMessageEvent, path_obj: Path):
+    async def _send_local_file(self, event: AstrMessageEvent, path_obj: Path, display_name: str):
         await asyncio.sleep(0.2)
         await event.send(
-            event.chain_result([Comp.File(file=str(path_obj.resolve()), name=path_obj.name)])
+            event.chain_result([Comp.File(file=str(path_obj.resolve()), name=display_name)])
         )
-        logger.info(f"[E2B] Exported file sent successfully: {path_obj.name}")
+        logger.info(f"[E2B] Exported file sent successfully: {display_name}")
 
     def _write_export_file(self, file_name: str, content: bytes):
         export_dir = self._get_export_dir()
         export_dir.mkdir(parents=True, exist_ok=True)
 
-        safe_name = self._sanitize_filename(file_name)
-        target = export_dir / safe_name
-        stem = target.stem
-        suffix = target.suffix
-        index = 1
-        while target.exists():
-            target = export_dir / f"{stem}_{index}{suffix}"
-            index += 1
+        # Never reuse a local path: stale session entries must not point to a newer
+        # export from another session after the old file was removed.
+        suffix = Path(self._sanitize_filename(file_name)).suffix[:20]
+        while True:
+            target = export_dir / (uuid.uuid4().hex + suffix)
+            try:
+                file_obj = target.open("xb")
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                logger.error(f"[E2B] Failed to open export file: {exc}")
+                return None
+            try:
+                with file_obj:
+                    file_obj.write(content)
+                return target
+            except OSError as exc:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                logger.error(f"[E2B] Failed to write export file: {exc}")
+                return None
 
-        try:
-            with open(target, "wb") as file_obj:
-                file_obj.write(content)
-            return target
-        except Exception as exc:
-            logger.error(f"[E2B] Failed to write export file {safe_name}: {exc}")
-            return None
-
-    def _cleanup_export_cache(self):
-        export_dir = self._get_export_dir()
-        if not export_dir.exists():
-            return
-
+    def _export_cache_cutoff(self):
         retention_hours = self._safe_int(
             config_get(self.config, "file_retention_hours"),
             DEFAULT_FILE_RETENTION_HOURS,
             minimum=1,
             maximum=168,
         )
-        cutoff = time.time() - retention_hours * 3600
+        return time.time() - retention_hours * 3600
 
+    def _live_cached_exports(self, session_id):
+        cutoff = self._export_cache_cutoff()
+        live = []
+        for item in self.generated_files.get(session_id, ()):
+            path = Path(item["local_path"])
+            try:
+                if path.stat().st_mtime >= cutoff and path.is_file():
+                    live.append(item)
+            except OSError:
+                continue
+        if live:
+            self.generated_files[session_id] = live
+        else:
+            self.generated_files.pop(session_id, None)
+        return live
+
+    def _cleanup_export_cache(self):
+        export_dir = self._get_export_dir()
+        if not export_dir.exists():
+            return
+
+        cutoff = self._export_cache_cutoff()
         for path in export_dir.iterdir():
             try:
                 if path.is_dir():

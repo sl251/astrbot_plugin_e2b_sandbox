@@ -1,6 +1,6 @@
 name: astrbot_plugin_e2b_sandbox
 author: sl251
-version: "1.8.0"
+version: "1.8.1"
 astrbot_version: ">=4.9.2"
 description: "面向 AstrBot 的 Agent 云端执行基础设施，提供 E2B 沙箱、会话持久化与资源管理"
 repo: "https://github.com/sl251/astrbot_plugin_e2b_sandbox"
