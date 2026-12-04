@@ -1,4 +1,4 @@
-# AstrBot E2B 云沙箱插件 (`astrbot_plugin_e2b_sandbox`)
+# AstrBot E2B 云沙箱插件 
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Docker-blue)
 ![Version](https://img.shields.io/badge/Version-1.7.0-blueviolet)
