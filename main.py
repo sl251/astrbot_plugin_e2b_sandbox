@@ -342,13 +342,13 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         )
 
     async def e2b_list_files(self, event: AstrMessageEvent, query: str = ""):
-        """列出当前会话最近一次云沙箱执行缓存的待发送结果文件。"""
+        """List unexpired generated exports cached for the current session."""
         denied_message = self._get_user_access_denied_message(event)
         if denied_message:
             return denied_message
         session_id = self._get_session_id(event)
         self._mark_session_active(event)
-        generated_files = self.generated_files.get(session_id, [])
+        generated_files = self._live_cached_exports(session_id)
         if not generated_files:
             return "No generated files are currently cached for this session."
 
@@ -372,7 +372,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             return denied_message
         session_id = self._get_session_id(event)
         self._mark_session_active(event)
-        generated_files = self.generated_files.get(session_id, [])
+        generated_files = self._live_cached_exports(session_id)
         if not generated_files:
             return "No generated files are currently cached for this session."
 
@@ -382,10 +382,19 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         selected = None
         normalized_name = self._basename(file_name).lower().strip() if file_name else ""
         if normalized_name:
-            for file_meta in generated_files:
-                if file_meta["name"].lower() == normalized_name:
-                    selected = file_meta
-                    break
+            requested = file_name.strip()
+            if "/" in requested:
+                selected = next((item for item in generated_files if item.get("remote_path") == requested), None)
+            else:
+                selected = next((item for item in generated_files if item["name"].lower() == normalized_name), None)
+                if selected is None:
+                    matches = [
+                        item for item in generated_files
+                        if self._basename(item.get("remote_path", "")).lower() == normalized_name
+                    ]
+                    if len(matches) > 1:
+                        return "Error: Ambiguous file name. Use the source path or index from e2b_sandbox_list_files."
+                    selected = matches[0] if matches else None
 
         if normalized_name and selected is None:
             return "Error: Requested file name was not found. Call e2b_sandbox_list_files for available names."
@@ -412,7 +421,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             return f"File already sent in this session: {selected['name']}"
 
         async with self._group_operation(event, session_id):
-            await self._send_local_file(event, local_path)
+            await self._send_local_file(event, local_path, selected["name"])
             if signature:
                 self.sent_file_signatures[session_id].add(signature)
         return f"Sent file to user: {selected['name']}"

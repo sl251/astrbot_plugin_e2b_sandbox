@@ -188,7 +188,7 @@ class SandboxStatusTool(FunctionTool):
 class ListFilesTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
     name: str = "e2b_sandbox_list_files"
-    description: str = "List generated files cached from the latest sandbox execution in the current session."
+    description: str = "List unexpired generated files cached for the current session, including earlier executions."
     parameters: dict = field(
         default_factory=lambda: {
             "type": "object",
@@ -209,14 +209,14 @@ class ListFilesTool(FunctionTool):
 class SendFileTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
     name: str = "e2b_sandbox_send_file"
-    description: str = "Send one cached generated file to the user by file name or 1-based index."
+    description: str = "Send one cached generated file to the user by export name, source path, or 1-based index."
     parameters: dict = field(
         default_factory=lambda: {
             "type": "object",
             "properties": {
                 "file_name": {
                     "type": "string",
-                    "description": "Exact cached file name to send.",
+                    "description": "Exact export name or source path shown by e2b_sandbox_list_files.",
                 },
                 "file_index": {
                     "type": "integer",

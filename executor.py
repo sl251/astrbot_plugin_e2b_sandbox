@@ -138,7 +138,6 @@ class ExecutorMixin:
                 )
                 key_id = sandbox_meta.get("key_id", "")
                 reused = bool(previous and previous.get("sandbox_id") == sandbox_meta["sandbox_id"])
-                self.generated_files[session_id] = []
                 if sandbox_notice:
                     llm_feedback.append(f"[System Notification] {sandbox_notice}")
 
@@ -215,18 +214,19 @@ class ExecutorMixin:
                     )
                     llm_feedback.append(f"[System Notification] {image_note}")
 
-                sent_files = await self._handle_generated_files(
-                    event,
-                    sandbox,
-                    pending_files,
-                    [
-                        stdout_text,
-                        stderr_text,
-                        text_result,
-                        self._stringify_output(execution_error),
-                    ],
-                    before_snapshot,
-                )
+                sent_files = []
+                if not execution_error:
+                    sent_files = await self._handle_generated_files(
+                        event,
+                        sandbox,
+                        pending_files,
+                        [
+                            stdout_text,
+                            stderr_text,
+                            text_result,
+                        ],
+                        before_snapshot,
+                    )
                 if sent_files:
                     llm_feedback.append(
                         "[System Notification] Generated files cached for manual delivery: "
