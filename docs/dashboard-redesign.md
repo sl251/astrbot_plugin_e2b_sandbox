@@ -15,3 +15,5 @@
 - Python：`python -m unittest discover -s tests -v`
 - 资源构建：这是 AstrBot 静态插件页，直接分发 `views/dashboard`。对全部 JS 运行 `node --check`；验证 HTML 样式/脚本引用随包分发。
 - 浏览器：在独立测试目录用 `tests/browser/dashboard_test_host.py` 启动三个回环地址（18724/many、18725/few、18726/empty），`node tests/browser/dashboard-smoke.cjs /path/to/screenshots`。需要在测试环境安装 `playwright-core`，并可用 `E2B_BROWSER` 指定 Chromium 或 Edge 的可执行文件。该入口运行真实快照、规则、账号与调度处理函数及临时 SQLite。用合成会话与凭据覆盖空态和高密度状态，不会对真实沙箱或云账号写入。生产验收单独执行。
+
+本轮验收：Edge 在 1440、820、390、320 px 下分别打开五个页面，覆盖明 / 暗色、空 / 少量 / 大量记录、多个云商和账号、加载及异常。验证桌面表格 / 移动列表、实例抽屉及历史、筛选、添加群聊规则、保存并试算调度策略。独立检查还验证了账号保存、凭据增删和额度校准。和 xiaoyu 现网同镜像的隔离环境通过 233 项回归；截图中的会话和凭据均为测试数据。

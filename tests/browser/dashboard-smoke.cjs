@@ -129,7 +129,8 @@ async function main() {
         await frame.getByText('主凭据',{exact:true}).waitFor();
         await frame.getByText('备用凭据',{exact:true}).waitFor();
         await shot(page,frame,'1440-light-many-cloud-blaxel');
-        await frame.locator('#routing-strategy').selectOption('priority');
+        const strategy = frame.locator('#routing-strategy');
+        await strategy.selectOption(await strategy.inputValue() === 'priority' ? 'free_first' : 'priority');
         await frame.locator('#routing-save').click();
         await frame.locator('#routing-simulate').click();
         await frame.locator('#routing-preview').filter({hasText:/命中|没有|未命中|无可用/}).waitFor();
