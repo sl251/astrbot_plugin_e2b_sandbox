@@ -134,6 +134,7 @@
     resetFilters: $('reset-filters'),
     search: $('session-search'),
     filter: $('status-filter'),
+    providerFilter: $('provider-filter'),
     statusPills: $('status-pills'),
     sort: $('session-sort'),
     pageSize: $('page-size'),
@@ -186,6 +187,7 @@
   let disposed = false;
   let historyPage = 0;
   let lastCloudResult = null;
+  let providerController = null;
   const busyScopes = {history: false, diagnostics: false, write: false, cloud: false};
 
   const keyCountdowns = [];
@@ -197,6 +199,8 @@
     (dom.dialog && dom.dialog.open)
     || (dom.groupDialog && dom.groupDialog.open)
     || (dom.managementDialog && dom.managementDialog.open)
+    || ($('account-dialog') && $('account-dialog').open)
+    || ($('input-modal') && $('input-modal').open)
   );
   const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   const isFiniteNum = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -1408,7 +1412,6 @@
       row.appendChild(element('dt', '', '日调用 / 时长 / 冷却'));
       row.appendChild(element('dd', 'muted', '未限制'));
       nodes.push(row);
-      nodes.push(element('p', 'policy-source', '在插件配置「用量限制与预算」分组中即可设置'));
     }
     box.replaceChildren(...nodes);
   }
@@ -1472,6 +1475,16 @@
     renderKeys(limitMismatch);
     renderQuotaUsageBox();
     renderGroupRules();
+    if (!providerController && window.E2BPanelProviders && typeof window.E2BPanelProviders.createController === 'function') {
+      providerController = window.E2BPanelProviders.createController({
+        manage,
+        showToast,
+        confirmManagement,
+        stopPolling,
+        schedulePoll,
+      });
+    }
+    if (providerController) providerController.render(snapshot);
     startTicker();
   }
 
@@ -1712,6 +1725,17 @@
       ? snapshot.group_rules.find((row) => row.group === group) : null;
     if ($('group-scope')) $('group-scope').value = rule ? rule.scope : (group ? 'group_member' : 'inherit');
     if ($('group-admission')) $('group-admission').value = rule ? rule.admission : 'inherit';
+    const policySelect = $('group-provider-policy');
+    if (policySelect) {
+      const targetPolicy = rule && typeof rule.provider_policy === 'string' ? rule.provider_policy : '';
+      const opts = Array.from(policySelect.children || []);
+      if (targetPolicy && !opts.some((o) => o.value === targetPolicy)) {
+        const extra = element('option', '', targetPolicy);
+        extra.value = targetPolicy;
+        policySelect.appendChild(extra);
+      }
+      policySelect.value = targetPolicy;
+    }
     if ($('group-known')) $('group-known').value = group || '';
     syncGroupAdmissionVisibility();
     updateGroupEffectPreview();
@@ -1737,7 +1761,7 @@
     schedulePoll();
   }
 
-  function saveGroup(group, scope, admission, deleted = false) {
+  function saveGroup(group, scope, admission, deleted = false, providerPolicy = '') {
     if (!group) {
       if ($('group-platform') && !$('group-platform').value.trim()) {
         $('group-platform').setAttribute('aria-invalid', 'true');
@@ -1749,10 +1773,17 @@
       showToast('请填写平台 ID 与群号。', 'error');
       return;
     }
-    const effectiveDeleted = deleted || (scope === 'inherit' && admission === 'inherit');
+    const cleanPolicy = typeof providerPolicy === 'string' ? providerPolicy.trim() : '';
+    const effectiveDeleted = deleted || (scope === 'inherit' && admission === 'inherit' && !cleanPolicy);
+    const body = {action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission};
+    const existingRule = snapshot && Array.isArray(snapshot.group_rules)
+      ? snapshot.group_rules.find((row) => row.group === group) : null;
+    if (cleanPolicy || (existingRule && existingRule.provider_policy)) {
+      body.provider_policy = deleted || scope === 'disabled' ? '' : cleanPolicy;
+    }
     void manage(
       'write',
-      {action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission},
+      body,
       () => {
         closeGroupDialog();
         showToast(effectiveDeleted ? '已恢复全局规则' : '群聊规则已保存', 'success');
@@ -1776,6 +1807,26 @@
     const platformInput = $('group-platform');
     if (platformInput && !platformInput.value && platforms.length === 1 && document.activeElement !== platformInput) {
       platformInput.value = platforms[0].id;
+    }
+
+    const policySelect = $('group-provider-policy');
+    if (policySelect) {
+      const cur = policySelect.value;
+      const defaultOpt = element('option', '', '跟随全局调度');
+      defaultOpt.value = '';
+      const opts = [defaultOpt];
+      (Array.isArray(snapshot.providers) ? snapshot.providers : []).forEach((p) => {
+        const o = element('option', '', `指定云商: ${p.display_name || p.provider_id}`);
+        o.value = `provider:${p.provider_id}`;
+        opts.push(o);
+      });
+      (Array.isArray(snapshot.accounts) ? snapshot.accounts : []).forEach((a) => {
+        const o = element('option', '', `指定账号: ${a.alias} (${a.provider_id})`);
+        o.value = `account:${a.account_id}`;
+        opts.push(o);
+      });
+      policySelect.replaceChildren(...opts);
+      policySelect.value = opts.some((o) => o.value === cur) ? cur : '';
     }
 
     const known = [...new Set([
@@ -1832,6 +1883,9 @@
       main.appendChild(element('span', scopeChipCls, hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope));
       if (rule.scope !== 'disabled') {
         main.appendChild(element('span', 'chip chip--neutral', rule.admission === 'all' ? '允许全群' : '跟随白名单'));
+      }
+      if (typeof rule.provider_policy === 'string' && rule.provider_policy) {
+        main.appendChild(element('span', 'chip chip--primary mono', rule.provider_policy));
       }
       const insights = getInsights();
       if (insights && typeof insights.describeGroupEffect === 'function') {
@@ -1980,13 +2034,18 @@
     return VALID_PAGE_SIZES.includes(raw) ? raw : 20;
   }
 
-  function matchesFilter(session, query, filter) {
+  function matchesFilter(session, query, filter, providerFilter = 'all') {
+    if (providerFilter && providerFilter !== 'all') {
+      const pid = typeof session.provider_id === 'string' && session.provider_id ? session.provider_id : 'e2b';
+      if (pid !== providerFilter) return false;
+    }
     const labelText = typeof session.session_label === 'string' ? session.session_label : '';
     const parsed = parseSessionIdentity(labelText);
     const sandboxText = typeof session.sandbox_id === 'string' ? session.sandbox_id : '';
     const aliasText = typeof session.key_alias === 'string' ? session.key_alias : '';
     const keyText = typeof session.key_label === 'string' ? session.key_label : '';
-    const haystack = `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}`.toLocaleLowerCase('zh-CN');
+    const provText = typeof session.provider_name === 'string' ? session.provider_name : (session.provider_id || '');
+    const haystack = `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}\n${provText}`.toLocaleLowerCase('zh-CN');
     if (query && !haystack.includes(query)) return false;
     if (filter === 'busy') return session.busy === true;
     if (filter === 'pending') return session.status !== 'running' && session.status !== 'paused';
@@ -2016,11 +2075,37 @@
     lifespanNodes.length = 0;
     const query = dom.search ? dom.search.value.trim().toLocaleLowerCase('zh-CN') : '';
     const filter = dom.filter ? dom.filter.value : 'all';
+    const providerFilter = dom.providerFilter ? dom.providerFilter.value : 'all';
     const sortKey = dom.sort ? dom.sort.value : 'last_active_desc';
     const pageSize = getPageSize();
 
     const allSessions = snapshot.sessions.filter((session) => session && typeof session === 'object');
-    const filtered = allSessions.filter((session) => matchesFilter(session, query, filter));
+    if (dom.providerFilter) {
+      const provOpts = [['all', '全部云商']];
+      const seenPids = new Set();
+      (Array.isArray(snapshot.providers) ? snapshot.providers : []).forEach((p) => {
+        if (p && p.provider_id && !seenPids.has(p.provider_id)) {
+          seenPids.add(p.provider_id);
+          provOpts.push([p.provider_id, p.display_name || p.provider_id]);
+        }
+      });
+      allSessions.forEach((s) => {
+        const pid = typeof s.provider_id === 'string' && s.provider_id ? s.provider_id : 'e2b';
+        if (!seenPids.has(pid)) {
+          seenPids.add(pid);
+          provOpts.push([pid, s.provider_name || pid]);
+        }
+      });
+      const prev = dom.providerFilter.value || 'all';
+      dom.providerFilter.replaceChildren(...provOpts.map(([val, lbl]) => {
+        const o = element('option', '', lbl);
+        o.value = val;
+        return o;
+      }));
+      dom.providerFilter.value = provOpts.some(([val]) => val === prev) ? prev : 'all';
+    }
+    const activeProviderFilter = dom.providerFilter ? dom.providerFilter.value : providerFilter;
+    const filtered = allSessions.filter((session) => matchesFilter(session, query, filter, activeProviderFilter));
     const sorted = sortSessions(filtered, sortKey);
 
     const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
@@ -2118,11 +2203,12 @@
     tdStatus.appendChild(statusWrap);
     tr.appendChild(tdStatus);
 
-    // 列 3：Key 与模板
+    // 列 3：云商、Key 与模板
     const tdKey = element('td', 'col-key');
     const keyStack = element('div', 'cell-meta-stack');
     const keyDisplay = formatKeyDisplay(session.key_label, session.key_alias);
-    keyStack.appendChild(element('span', 'cell-primary', keyDisplay));
+    const providerTag = session.provider_name || session.provider_id || '';
+    keyStack.appendChild(element('span', 'cell-primary', providerTag ? `${providerTag} · ${keyDisplay}` : keyDisplay));
     const rawTemplate = typeof session.template === 'string' ? session.template.trim() : '';
     keyStack.appendChild(element('span', 'cell-secondary mono', rawTemplate || '默认环境'));
     tdKey.appendChild(keyStack);
@@ -2726,7 +2812,8 @@
     event.preventDefault();
     const platform = $('group-platform') ? $('group-platform').value.trim() : '';
     const name = $('group-name') ? $('group-name').value.trim() : '';
-    saveGroup(platform && name ? `${platform}:GroupMessage:${name}` : '', $('group-scope').value, $('group-admission').value);
+    const policy = $('group-provider-policy') ? $('group-provider-policy').value : '';
+    saveGroup(platform && name ? `${platform}:GroupMessage:${name}` : '', $('group-scope').value, $('group-admission').value, false, policy);
   });
 
   $('export-diagnostics')?.addEventListener('click', () => {
@@ -2799,9 +2886,14 @@
     });
   }
   dom.filter?.addEventListener('change', () => { syncStatusPills(dom.filter.value); pageIndex = 0; renderSessions(); });
+  dom.providerFilter?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
   dom.sort?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
   dom.pageSize?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
-  dom.resetFilters?.addEventListener('click', () => { if (dom.search) dom.search.value = ''; setStatusFilter('all'); });
+  dom.resetFilters?.addEventListener('click', () => {
+    if (dom.search) dom.search.value = '';
+    if (dom.providerFilter) dom.providerFilter.value = 'all';
+    setStatusFilter('all');
+  });
   dom.previous?.addEventListener('click', () => { pageIndex = Math.max(0, pageIndex - 1); renderSessions(); });
   dom.next?.addEventListener('click', () => { pageIndex += 1; renderSessions(); });
   dom.pauseAck?.addEventListener('change', updateConfirmation);

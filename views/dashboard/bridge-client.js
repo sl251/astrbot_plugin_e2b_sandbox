@@ -28,6 +28,10 @@
     cloud_timeout: '云端核对超时，请稍后重试。',
     cloud_stale_target: '核对结果已失效，请重新核对。',
     key_missing: '该 Key 已不存在，请刷新面板。',
+    provider_not_found: '未找到指定的云沙箱供应商。',
+    account_not_found: '目标供应商账号不存在或不支持此操作。',
+    account_readonly: '遗留或静态配置账号的密钥请在插件配置中修改。',
+    extension_invalid: '外部扩展名称或加载审批参数无效。',
   });
 
   // 宿主 PluginViewFrame 对 4xx/5xx 响应会将后端公开文案折叠进 ok:false 的纯字符串 error。
@@ -60,6 +64,10 @@
     '该会话正在执行或清理，请稍后刷新；操作不会排队。': 'session_busy',
     '该会话正在执行或清理，操作未排队。': 'session_busy',
     '云端操作未确认；请刷新面板检查，勿重复提交。': 'operation_failed',
+    '未找到指定的云沙箱供应商。': 'provider_not_found',
+    '目标供应商账号不存在或不支持此操作。': 'account_not_found',
+    '遗留或静态配置账号的密钥请在插件配置中修改。': 'account_readonly',
+    '外部扩展名称或加载审批参数无效。': 'extension_invalid',
   });
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);

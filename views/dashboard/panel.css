@@ -791,3 +791,72 @@ dialog::backdrop { background: var(--scrim); }
   .health-dot { margin-top: 0; }
   .health-actions { justify-content: flex-start; }
 }
+
+/* 多云 Master-Detail 工作台与路由策略条 */
+.routing-bar {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 10px;
+}
+.routing-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.routing-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--muted); cursor: pointer; }
+.routing-preview { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.select--compact { height: 30px; padding: 0 8px; font-size: 12px; }
+
+.provider-workbench {
+  display: grid; grid-template-columns: minmax(240px, 290px) minmax(0, 1fr);
+  gap: 14px; align-items: start;
+}
+.provider-master-list { display: flex; flex-direction: column; gap: 8px; }
+.provider-nav-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 10px; border-radius: var(--radius-inner);
+  background: var(--surface-subtle); border: 1px solid var(--border);
+  transition: border-color .15s ease, background .15s ease;
+}
+.provider-nav-item.is-active {
+  border-color: var(--primary); background: var(--surface);
+}
+.provider-nav-btn {
+  flex: 1 1 auto; min-width: 0; text-align: left;
+  border: 0; background: transparent; color: inherit; padding: 0; cursor: pointer;
+}
+.provider-nav-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+.provider-nav-name { font-size: 13px; font-weight: 600; color: var(--text); }
+.provider-nav-sub { font-size: 11.5px; color: var(--subtle); }
+
+.provider-caps-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.account-list { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.account-card {
+  padding: 12px; border-radius: var(--radius-inner);
+  background: var(--surface-subtle); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.account-card-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.account-title-group { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.account-alias { font-size: 13.5px; color: var(--text); }
+.account-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.account-quota-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; }
+.account-metric { font-size: 12px; }
+.cred-chips { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.chip-remove-btn {
+  border: 0; background: transparent; color: inherit; font-weight: 700;
+  margin-left: 4px; cursor: pointer; padding: 0 2px; opacity: 0.7;
+}
+.chip-remove-btn:hover { opacity: 1; }
+
+.legacy-key-section, .ext-section {
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border);
+}
+.legacy-key-section .section-head, .ext-section .section-head { margin-bottom: 8px; }
+.ext-list { display: flex; flex-direction: column; gap: 6px; }
+.ext-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 6px 10px; border-radius: var(--radius-inner);
+  background: var(--surface-subtle); border: 1px solid var(--border);
+}
+.ext-info { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+.form-stack { display: flex; flex-direction: column; gap: 8px; }
+
+@media (max-width: 860px) {
+  .provider-workbench { grid-template-columns: minmax(0, 1fr); }
+}

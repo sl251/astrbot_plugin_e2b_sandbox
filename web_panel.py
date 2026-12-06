@@ -48,7 +48,7 @@ _SAFE_SCOPES = frozenset(("session", "group_member"))
 _PLATFORM_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}\Z")
 _GROUP_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}:GroupMessage:[^\s\x00-\x1f\x7f#]{1,160}\Z")
 _HISTORY_SESSION = re.compile(r"[0-9a-f]{24}\Z")
-_READONLY_MANAGEMENT_ACTIONS = frozenset(("history", "diagnostics", "cloud_check"))
+_READONLY_MANAGEMENT_ACTIONS = frozenset(("history", "diagnostics", "cloud_check", "simulate_routing"))
 _MANAGEMENT_FIELDS = {
     "history": {"session", "key_ref", "result", "page"},
     "set_key": {"key_ref", "retired"},
@@ -56,6 +56,22 @@ _MANAGEMENT_FIELDS = {
     "cloud_check": set(),
     "cloud_repair": {"finding_ref", "confirm"},
     "diagnostics": set(),
+    "set_provider_enabled": {"provider_id", "state"},
+    "save_account": {"provider_id", "alias"},
+    "delete_account": {"account_id"},
+    "add_credential": {"account_id", "secret"},
+    "remove_credential": {"account_id", "cred_id"},
+    "test_account": {"account_id"},
+    "calibrate_quota": {"account_id", "remaining_usd"},
+    "set_routing": {"strategy", "allow_paid_fallback"},
+    "simulate_routing": set(),
+    "set_extension": {"package", "entry_point", "approved"},
+}
+_OPTIONAL_MANAGEMENT_FIELDS = {
+    "set_group": {"provider_policy"},
+    "save_account": {"account_id", "api_key", "key_alias", "options", "billing_mode", "lane", "priority", "state"},
+    "add_credential": {"alias"},
+    "simulate_routing": {"group"},
 }
 
 
@@ -278,6 +294,21 @@ class WebPanel:
 
     def _owner_known(self, meta):
         owner = meta.get("key_id")
+        account_id = meta.get("account_id") or ""
+        if not (isinstance(owner, str) and bool(owner)) and not (isinstance(account_id, str) and bool(account_id)):
+            return False
+        provider_id = self.plugin._session_provider_id(meta) if hasattr(self.plugin, "_session_provider_id") else "e2b"
+        resource_pool = getattr(self.plugin, "_resource_pool", None)
+        if resource_pool is not None:
+            try:
+                resource_pool.resolve_owner(
+                    provider_id=provider_id,
+                    account_id=account_id if isinstance(account_id, str) else "",
+                    key_id=owner if isinstance(owner, str) else "",
+                )
+                return True
+            except Exception:
+                return False
         pool = getattr(self.plugin, "_key_pool", None)
         return isinstance(owner, str) and bool(owner) and owner in getattr(pool, "_keys", {})
 
@@ -361,14 +392,27 @@ class WebPanel:
                        else "identity_unconfirmed" if not identity_safe or not version
                        else "stopping" if not allowed else "")
             provider_id = plugin._session_provider_id(meta) if hasattr(plugin, "_session_provider_id") else "e2b"
+            account_id = self._public_text(meta.get("account_id") or "", 64)
+            provider_name = provider_id
             try:
-                supports_pause = plugin._get_provider(provider_id).capabilities.pause_mode != PauseMode.NONE
+                prov_obj = plugin._get_provider(provider_id)
+                provider_name = prov_obj.display_name
+                supports_pause = prov_obj.capabilities.pause_mode != PauseMode.NONE
             except Exception:
                 supports_pause = True
+            account_alias = ""
+            resource_pool = getattr(plugin, "_resource_pool", None)
+            if resource_pool is not None and account_id:
+                acc_rec = resource_pool.get_internal_account(account_id)
+                if acc_rec:
+                    account_alias = self._public_text(acc_rec.get("alias") or "", 40)
             sessions.append({
                 "session_ref": self._reference(session_id),
                 "session_label": self._public_text(session_id),
                 "provider_id": provider_id,
+                "provider_name": provider_name,
+                "account_id": account_id,
+                "account_alias": account_alias,
                 "sandbox_id": public_id,
                 "version": version,
                 "status": state,
@@ -464,14 +508,46 @@ class WebPanel:
             "keys": keys,
             "sessions": sessions,
             "usage": usage.overview(),
-            "group_rules": [
-                {"group": group, "scope": scope, "admission": admission}
-                for group, (scope, admission, _) in sorted(plugin._group_rules.items())
-                if (scope, admission) != ("inherit", "inherit") and self._valid_group(group)
-            ],
+            "providers": (
+                plugin._resource_pool.list_providers_summary(sandbox_sessions=plugin.sandbox_sessions)
+                if getattr(plugin, "_resource_pool", None) is not None else []
+            ),
+            "accounts": (
+                plugin._resource_pool.list_accounts(sandbox_sessions=plugin.sandbox_sessions)
+                if getattr(plugin, "_resource_pool", None) is not None else []
+            ),
+            "routing": (
+                plugin._router.get_routing_config()
+                if getattr(plugin, "_router", None) is not None
+                else {"strategy": "free_first", "allow_paid_fallback": False}
+            ),
+            "extensions": (
+                plugin._providers.list_extensions(plugin._approved_extension_keys())
+                if getattr(plugin, "_providers", None) is not None and hasattr(plugin, "_approved_extension_keys")
+                else []
+            ),
+            "group_rules": self._export_group_rules(),
             "known_groups": sorted(group for group in known_groups if self._valid_group(group)),
             "known_platforms": self._known_platforms(known_groups),
         }
+
+    def _export_group_rules(self):
+        plugin = self.plugin
+        policies = getattr(plugin, "_group_policies", None) or {}
+        groups = sorted((set(plugin._group_rules) | set(policies)) & set(
+            g for g in (set(plugin._group_rules) | set(policies)) if self._valid_group(g)
+        ))
+        items = []
+        for group in groups:
+            scope, admission, _ = plugin._group_rules.get(group, ("inherit", "inherit", 0))
+            policy = str(policies.get(group) or "").strip()
+            if (scope, admission, policy) == ("inherit", "inherit", ""):
+                continue
+            row = {"group": group, "scope": scope, "admission": admission}
+            if policy:
+                row["provider_policy"] = policy
+            items.append(row)
+        return items
 
     async def _action_body(self, request):
         if request.content_type is None or request.content_type.split(";", 1)[0].strip() != "application/json":
@@ -499,7 +575,11 @@ class WebPanel:
             raise PanelError("invalid_body", "操作请求格式无效。", 422) from None
         fields = {"action", "session_ref", "expected_sandbox_id", "expected_version", "confirm"}
         if isinstance(data, dict) and isinstance(data.get("action"), str) and data["action"] in _MANAGEMENT_FIELDS:
-            if set(data) != {"action"} | _MANAGEMENT_FIELDS[data["action"]]:
+            action = data["action"]
+            required = _MANAGEMENT_FIELDS[action]
+            optional = _OPTIONAL_MANAGEMENT_FIELDS.get(action, set())
+            provided = set(data) - {"action"}
+            if not required.issubset(provided) or not provided.issubset(required | optional):
                 raise PanelError("invalid_body", "操作请求格式无效。", 422)
             return data
         if not isinstance(data, dict) or set(data) != fields or data.get("confirm") is not True:
@@ -752,13 +832,23 @@ class WebPanel:
             return {"retired": retired}
         if action == "set_group":
             group, scope, admission = (data[name] for name in ("group", "scope", "admission"))
+            provider_policy = data.get("provider_policy", "")
             if (not self._valid_group(group) or scope not in ("inherit", "session", "group_member", "disabled")
-                    or admission not in ("inherit", "all") or (scope == "disabled" and admission != "inherit")):
+                    or admission not in ("inherit", "all") or (scope == "disabled" and admission != "inherit")
+                    or not isinstance(provider_policy, str) or len(provider_policy) > 120):
                 raise invalid
             if group in plugin._active_groups:
                 raise PanelError("group_busy", "该群还有操作进行中，请稍后保存。")
             plugin.set_group_rule(group, scope, admission)
+            if "provider_policy" in data and hasattr(plugin, "set_group_policy"):
+                plugin.set_group_policy(group, "" if scope == "disabled" else provider_policy)
             return {"saved": True}
+        if action in (
+            "set_provider_enabled", "save_account", "delete_account",
+            "add_credential", "remove_credential", "test_account",
+            "calibrate_quota", "set_routing", "simulate_routing", "set_extension",
+        ):
+            return await self._manage_multi_provider(action, data, invalid)
         if self._cloud_lock.locked():
             raise PanelError("cloud_busy", "已有云端核对或处理正在进行，请稍后再试。")
         async with self._cloud_lock:
@@ -776,6 +866,195 @@ class WebPanel:
                 raise PanelError("cloud_stale_target", "核对结果已失效，请重新核对。") from None
             self._findings.pop(ref, None)
             return {"repaired": True}
+
+    async def _manage_multi_provider(self, action, data, invalid):
+        plugin = self.plugin
+        pool = getattr(plugin, "_resource_pool", None)
+        router = getattr(plugin, "_router", None)
+        if pool is None or router is None:
+            raise PanelError("unsupported_action", "此面板不支持该操作。", 422)
+
+        if action == "set_provider_enabled":
+            pid = str(data.get("provider_id") or "").strip()
+            state = str(data.get("state") or "").strip()
+            if not pid or state not in ("enabled", "draining", "disabled"):
+                raise invalid
+            if plugin._providers.get(pid) is None:
+                raise PanelError("provider_not_found", "未找到指定的云沙箱供应商。", 404)
+            pool.set_provider_state(pid, state)
+            return {"provider_id": pid, "state": state}
+
+        if action == "save_account":
+            pid = str(data.get("provider_id") or "").strip()
+            alias = str(data.get("alias") or "").strip()
+            if not pid or not alias or len(alias) > 60:
+                raise invalid
+            if plugin._providers.get(pid) is None:
+                raise PanelError("provider_not_found", "未找到指定的云沙箱供应商。", 404)
+            options = data.get("options") if "options" in data else {}
+            if not isinstance(options, dict):
+                raise invalid
+            lane = str(data.get("lane") or "free").strip()
+            state = str(data.get("state") or "enabled").strip()
+            priority = data.get("priority", 100)
+            if lane not in ("free", "paid") or state not in ("enabled", "draining", "disabled", "exhausted"):
+                raise invalid
+            if type(priority) is not int or not 1 <= priority <= 9999:
+                raise invalid
+            api_key = str(data.get("api_key") or "").strip()
+            key_alias = str(data.get("key_alias") or "").strip()
+            account_id = str(data.get("account_id") or "").strip()
+            if len(account_id) > 80 or len(api_key) > 512 or len(key_alias) > 40:
+                raise invalid
+            billing_mode = str(data.get("billing_mode") or "free_tier").strip()[:32]
+            try:
+                saved = pool.save_account(
+                    provider_id=pid,
+                    alias=alias,
+                    account_id=account_id,
+                    lane=lane,
+                    priority=priority,
+                    state=state,
+                    billing_mode=billing_mode,
+                    options=options,
+                    api_key=api_key,
+                    key_alias=key_alias,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                if "配置" in msg:
+                    raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404) from None
+            return {"saved": True, "account_id": saved["account_id"]}
+
+        if action == "delete_account":
+            acc_id = str(data.get("account_id") or "").strip()
+            if not acc_id:
+                raise invalid
+            if pool.get_internal_account(acc_id) is None:
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+            try:
+                pool.delete_account(acc_id)
+            except ValueError:
+                raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
+            return {"deleted": True}
+
+        if action == "add_credential":
+            acc_id = str(data.get("account_id") or "").strip()
+            secret = str(data.get("secret") or "").strip()
+            alias = str(data.get("alias") or "").strip()
+            if not acc_id or not secret or len(secret) > 512 or len(alias) > 40:
+                raise invalid
+            if pool.get_internal_account(acc_id) is None:
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+            try:
+                cred_id = pool.add_credential(account_id=acc_id, secret=secret, alias=alias)
+            except ValueError:
+                raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
+            return {"cred_id": cred_id}
+
+        if action == "remove_credential":
+            acc_id = str(data.get("account_id") or "").strip()
+            cred_id = str(data.get("cred_id") or "").strip()
+            if not acc_id or not cred_id:
+                raise invalid
+            if pool.get_internal_account(acc_id) is None:
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+            try:
+                pool.remove_credential(account_id=acc_id, cred_id=cred_id)
+            except ValueError:
+                raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
+            return {"removed": True}
+
+        if action == "calibrate_quota":
+            acc_id = str(data.get("account_id") or "").strip()
+            raw_val = data.get("remaining_usd")
+            if not acc_id:
+                raise invalid
+            if raw_val is not None and (isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)) or not math.isfinite(float(raw_val)) or float(raw_val) < 0):
+                raise invalid
+            if pool.get_internal_account(acc_id) is None:
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+            pool.calibrate_quota(acc_id, raw_val)
+            return {"calibrated": True}
+
+        if action == "test_account":
+            acc_id = str(data.get("account_id") or "").strip()
+            if not acc_id:
+                raise invalid
+            acc = pool.get_internal_account(acc_id)
+            if acc is None:
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+            provider = plugin._get_provider(acc["provider_id"])
+            creds = [c for c in (acc.get("credentials") or ()) if c.get("secret")]
+            if not creds:
+                pool.record_health(acc_id, ok=False, error="未配置有效凭据")
+                return {"ok": False, "error": "未配置有效凭据", "latency_ms": 0}
+            secret = creds[0]["secret"]
+            proxy = str(config_get(plugin.config, "proxy", "") or "").strip()
+            started = time.monotonic()
+            ok = False
+            err_msg = ""
+            quota_payload = {}
+            try:
+                res = await asyncio.wait_for(
+                    provider.test_connection(api_key=secret, proxy=proxy, options=acc.get("options") or {}),
+                    timeout=15,
+                )
+                ok = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
+                if isinstance(res, dict) and isinstance(res.get("quota"), dict):
+                    quota_payload = dict(res["quota"])
+                if not ok:
+                    err_msg = pool.redact(res.get("error") or res.get("message") or "连通性测试失败") if isinstance(res, dict) else "连通性测试失败"
+                elif provider.capabilities.quota_query and not quota_payload:
+                    try:
+                        q_res = await asyncio.wait_for(
+                            provider.query_quota(api_key=secret, proxy=proxy, options=acc.get("options") or {}),
+                            timeout=10,
+                        )
+                        if isinstance(q_res, dict):
+                            quota_payload = {k: v for k, v in q_res.items() if k != "raw"}
+                    except Exception:
+                        pass
+            except Exception as exc:
+                ok = False
+                err_msg = pool.redact(f"{type(exc).__name__}: {exc}")[:160]
+            latency_ms = max(0, int((time.monotonic() - started) * 1000))
+            pool.record_health(acc_id, ok=ok, error=err_msg, quota_payload=quota_payload)
+            return {"ok": ok, "error": err_msg, "latency_ms": latency_ms, "quota": quota_payload}
+
+        if action == "set_routing":
+            strategy = str(data.get("strategy") or "").strip()
+            allow_paid = data.get("allow_paid_fallback")
+            if strategy not in ("free_first", "priority", "round_robin", "least_loaded") or type(allow_paid) is not bool:
+                raise invalid
+            return router.set_routing_config(strategy=strategy, allow_paid_fallback=allow_paid)
+
+        if action == "simulate_routing":
+            group = str(data.get("group") or "").strip()
+            if group and not self._valid_group(group):
+                raise invalid
+            policy = plugin._group_provider_policy(group=group) if hasattr(plugin, "_group_provider_policy") else ""
+            return router.simulate(group_id=group, group_policy=policy, sandbox_sessions=plugin.sandbox_sessions)
+
+        if action == "set_extension":
+            pkg = str(data.get("package") or "").strip()
+            ep = str(data.get("entry_point") or "").strip()
+            approved = data.get("approved")
+            if not pkg or not ep or ":" in pkg or ":" in ep or len(pkg) > 120 or len(ep) > 120 or type(approved) is not bool:
+                raise PanelError("extension_invalid", "外部扩展名称或加载审批参数无效。", 422)
+            ext_key = f"{pkg}:{ep}"
+            current = list(plugin._approved_extension_keys()) if hasattr(plugin, "_approved_extension_keys") else []
+            if approved and ext_key not in current:
+                current.append(ext_key)
+            elif not approved:
+                current = [item for item in current if item != ext_key]
+            with plugin._usage.db:
+                plugin._usage.set_setting("approved_extensions", json.dumps(current, ensure_ascii=False))
+            plugin._sync_extensions()
+            return {"extensions": plugin._providers.list_extensions(plugin._approved_extension_keys())}
+
+        raise invalid
 
     async def handle_action(self, request):
         try:

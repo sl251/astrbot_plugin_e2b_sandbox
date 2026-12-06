@@ -12,6 +12,7 @@
   <script src="/api/plugin/page/bridge-sdk.js"></script>
   <script src="./bridge-client.js" defer></script>
   <script src="./panel-insights.js" defer></script>
+  <script src="./panel-providers.js" defer></script>
   <script src="./panel.js" defer></script>
 </head>
 <body>
@@ -98,7 +99,7 @@
         <span class="tab-count mono" id="group-rules-count">0</span>
       </button>
       <button class="nav-tab" id="tab-keys" type="button" role="tab" aria-selected="false" tabindex="-1">
-        <span>Key 与配额</span>
+        <span>云商与密钥</span>
         <span class="tab-alert-dot" id="tab-keys-dot" hidden aria-hidden="true"></span>
       </button>
     </div>
@@ -336,6 +337,10 @@
                 <option value="busy">执行中</option>
               </select>
 
+              <select id="provider-filter" class="select" aria-label="按云商筛选">
+                <option value="all">全部云商</option>
+              </select>
+
               <select id="session-sort" class="select" aria-label="排序方式">
                 <option value="last_active_desc">最近活跃</option>
                 <option value="last_active_asc">最早活跃</option>
@@ -434,56 +439,98 @@
       </section>
     </div>
 
-    <!-- ==================== Tab 4：Key 与配额 ==================== -->
-    <div id="tabpanel-keys" role="tabpanel" aria-labelledby="tab-keys" hidden>
-      <div class="split-grid">
-        <section class="surface-card panel-padded" aria-labelledby="keys-heading">
+    <!-- ==================== Tab 4：云商与密钥（零废话 Master-Detail 多云工作台） ==================== -->
+    <div id="tabpanel-keys" class="tab-stack" role="tabpanel" aria-labelledby="tab-keys" hidden>
+      <section class="surface-card panel-padded routing-bar" id="routing-bar" aria-label="多云调度策略">
+        <div class="routing-left">
+          <span class="chip chip--neutral mono" id="pool-summary">—</span>
+          <select id="routing-strategy" class="select select--compact" aria-label="调度策略">
+            <option value="free_first">免费优先</option>
+            <option value="priority">优先级</option>
+            <option value="round_robin">轮询均衡</option>
+            <option value="least_loaded">最少负载</option>
+          </select>
+          <label class="routing-toggle" for="routing-paid-fallback" title="默认关闭，避免免费耗尽后误触付费账号">
+            <input id="routing-paid-fallback" type="checkbox">
+            <span>允许付费回退</span>
+          </label>
+          <button class="btn btn--sm btn--tonal" id="routing-save" type="button">保存策略</button>
+          <button class="btn btn--sm btn--text" id="routing-simulate" type="button">试算命中</button>
+        </div>
+        <div class="routing-preview" id="routing-preview"></div>
+      </section>
+
+      <div class="provider-workbench" id="provider-workbench">
+        <aside class="surface-card panel-padded provider-master" aria-label="云沙箱供应商列表">
           <div class="section-head">
-            <h2 id="keys-heading">API Key 池</h2>
-            <span class="chip chip--primary mono" id="key-count">—</span>
+            <h2>云商</h2>
           </div>
-          <div id="key-list" class="key-list">
-            <p class="muted small">加载中…</p>
-          </div>
-        </section>
+          <div id="provider-master-list" class="provider-master-list"></div>
+        </aside>
 
-        <section class="surface-card panel-padded" aria-labelledby="capacity-heading">
+        <section class="surface-card panel-padded provider-detail" aria-label="供应商与账号详情">
           <div class="section-head">
-            <h2 id="capacity-heading">运行配额</h2>
-            <span id="capacity-pending" class="chip chip--paused" hidden>上限待同步</span>
+            <div class="head-left">
+              <h2 id="provider-detail-title">E2B</h2>
+              <span class="chip chip--neutral" id="provider-detail-hint">—</span>
+            </div>
+            <button class="btn btn--sm btn--flat btn--pill" id="account-add-btn" type="button">+ 添加账号</button>
+          </div>
+          <div class="provider-caps-row" id="provider-detail-caps"></div>
+          <div id="account-list" class="account-list"></div>
+
+          <div class="legacy-key-section" id="legacy-key-section">
+            <div class="section-head">
+              <h3 id="keys-heading">E2B 密钥池</h3>
+              <span class="chip chip--primary mono" id="key-count">—</span>
+            </div>
+            <div id="key-list" class="key-list">
+              <p class="muted small">加载中…</p>
+            </div>
           </div>
 
-          <div class="policy-groups">
-            <div class="policy-group">
-              <h3 class="policy-title">并发与休眠</h3>
-              <p class="policy-source">修改位置：插件配置 → 并发与休眠</p>
-              <dl class="policy-list">
-                <div class="policy-row"><dt>同时运行</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
-                <div class="policy-row"><dt>剩余槽位</dt><dd class="mono" id="capacity-free">—</dd></div>
-                <div class="policy-row"><dt>排队 / 上限</dt><dd class="mono" id="capacity-queue">—</dd></div>
-                <div class="policy-row"><dt>排队超时</dt><dd class="mono" id="capacity-timeout">—</dd></div>
-                <div class="policy-row"><dt>空闲休眠</dt><dd class="mono" id="policy-idle-pause">—</dd></div>
-                <div class="policy-row"><dt>休眠保留</dt><dd class="mono" id="policy-paused-retention">—</dd></div>
-              </dl>
+          <div class="ext-section">
+            <div class="section-head">
+              <h3>开放扩展</h3>
             </div>
-
-            <div class="policy-group">
-              <h3 class="policy-title">用量与预算</h3>
-              <p class="policy-source">修改位置：插件配置 → 用量限制与预算</p>
-              <div class="quota-dynamic" id="quota-usage-box"></div>
-            </div>
-
-            <div class="policy-group">
-              <h3 class="policy-title">文件上限</h3>
-              <p class="policy-source">修改位置：插件配置 → 文件与输出</p>
-              <dl class="policy-list">
-                <div class="policy-row"><dt>上传</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
-                <div class="policy-row"><dt>回传</dt><dd class="mono" id="policy-return-limit">—</dd></div>
-              </dl>
-            </div>
+            <div id="extension-list" class="ext-list"></div>
           </div>
         </section>
       </div>
+
+      <section class="surface-card panel-padded" aria-labelledby="capacity-heading">
+        <div class="section-head">
+          <h2 id="capacity-heading">运行配额</h2>
+          <span id="capacity-pending" class="chip chip--paused" hidden>上限待同步</span>
+        </div>
+
+        <div class="policy-groups">
+          <div class="policy-group">
+            <h3 class="policy-title">并发与休眠</h3>
+            <dl class="policy-list">
+              <div class="policy-row"><dt>同时运行</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
+              <div class="policy-row"><dt>剩余槽位</dt><dd class="mono" id="capacity-free">—</dd></div>
+              <div class="policy-row"><dt>排队 / 上限</dt><dd class="mono" id="capacity-queue">—</dd></div>
+              <div class="policy-row"><dt>排队超时</dt><dd class="mono" id="capacity-timeout">—</dd></div>
+              <div class="policy-row"><dt>空闲休眠</dt><dd class="mono" id="policy-idle-pause">—</dd></div>
+              <div class="policy-row"><dt>休眠保留</dt><dd class="mono" id="policy-paused-retention">—</dd></div>
+            </dl>
+          </div>
+
+          <div class="policy-group">
+            <h3 class="policy-title">用量与预算</h3>
+            <div class="quota-dynamic" id="quota-usage-box"></div>
+          </div>
+
+          <div class="policy-group">
+            <h3 class="policy-title">文件上限</h3>
+            <dl class="policy-list">
+              <div class="policy-row"><dt>上传</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
+              <div class="policy-row"><dt>回传</dt><dd class="mono" id="policy-return-limit">—</dd></div>
+            </dl>
+          </div>
+        </div>
+      </section>
     </div>
   </main>
 
@@ -570,6 +617,13 @@
         </div>
       </div>
 
+      <div class="form-field" id="group-policy-field">
+        <label for="group-provider-policy">云商路由</label>
+        <select class="select" id="group-provider-policy" name="provider_policy">
+          <option value="">跟随全局调度</option>
+        </select>
+      </div>
+
       <p class="rule-effect" id="group-effect-preview" aria-live="polite"></p>
 
       <div class="dialog-actions">
@@ -590,6 +644,84 @@
       <div class="dialog-actions">
         <button id="management-cancel" class="btn btn--text btn--pill" value="cancel" type="submit" autofocus>取消</button>
         <button id="management-approve" class="btn btn--flat btn--pill" value="confirm" type="submit">确认</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 4：新增 / 编辑云商账号 -->
+  <dialog id="account-dialog" closedby="closerequest" aria-labelledby="account-dialog-title">
+    <form id="account-form" class="dialog-body" novalidate>
+      <div class="dialog-header">
+        <h2 id="account-dialog-title">账号配置</h2>
+        <button id="account-dialog-close" class="btn btn--text btn--sm" type="button">关闭</button>
+      </div>
+      <input id="account-id" type="hidden">
+      <input id="account-provider-id" type="hidden">
+
+      <div class="form-row-2">
+        <div class="form-field">
+          <label for="account-alias">账号名称</label>
+          <input class="text-input" id="account-alias" type="text" maxlength="60" placeholder="如 Freestyle 免费号" autocomplete="off">
+        </div>
+        <div class="form-field">
+          <label for="account-priority">优先级 (1 最高)</label>
+          <input class="text-input mono" id="account-priority" type="number" min="1" max="9999" value="50">
+        </div>
+      </div>
+
+      <div class="form-row-2">
+        <div class="form-field">
+          <label for="account-lane">资费属性</label>
+          <select class="select" id="account-lane">
+            <option value="free">免费层 (free)</option>
+            <option value="paid">付费号 (paid)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="account-state">初始状态</label>
+          <select class="select" id="account-state">
+            <option value="enabled">启用</option>
+            <option value="draining">停新</option>
+            <option value="disabled">停用</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-row-2" id="account-secret-row">
+        <div class="form-field">
+          <label for="account-apikey">API Key / Token</label>
+          <input class="text-input mono" id="account-apikey" type="password" maxlength="512" autocomplete="new-password">
+        </div>
+        <div class="form-field">
+          <label for="account-key-alias">密钥备注</label>
+          <input class="text-input" id="account-key-alias" type="text" maxlength="40" placeholder="可选" autocomplete="off">
+        </div>
+      </div>
+
+      <div id="account-extra-options" class="form-stack"></div>
+
+      <div class="dialog-actions">
+        <button id="account-cancel" class="btn btn--text btn--pill" type="button">取消</button>
+        <button id="account-save" class="btn btn--flat btn--pill" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 5：单值快捷输入（校准额度 / 追加凭据） -->
+  <dialog id="input-modal" closedby="closerequest" aria-labelledby="input-modal-title">
+    <form id="input-modal-form" class="dialog-body" novalidate>
+      <div class="dialog-header">
+        <h2 id="input-modal-title">输入参数</h2>
+      </div>
+      <div class="form-field">
+        <input class="text-input mono" id="input-modal-value" type="text" maxlength="512" autocomplete="off">
+      </div>
+      <div class="form-field">
+        <input class="text-input" id="input-modal-extra" type="text" maxlength="40" placeholder="可选密钥备注" autocomplete="off" hidden>
+      </div>
+      <div class="dialog-actions">
+        <button id="input-modal-cancel" class="btn btn--text btn--pill" type="button">取消</button>
+        <button id="input-modal-submit" class="btn btn--flat btn--pill" type="submit">确认</button>
       </div>
     </form>
   </dialog>
