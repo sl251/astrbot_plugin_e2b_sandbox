@@ -6,6 +6,7 @@ import re
 import time
 
 from ..constants import DEFAULT_UPLOAD_DIR, DEFAULT_WORK_DIR, PLUGIN_NAME, SANDBOX_API_TIMEOUT
+from ..file_transfer import validate_http_url
 from .base import (
     CapabilityFlags,
     CloudSandboxInfo,
@@ -150,6 +151,14 @@ class E2BProvider(SandboxProvider):
     work_dir = DEFAULT_WORK_DIR
     upload_dir = DEFAULT_UPLOAD_DIR
     min_create_interval_seconds = 1.05
+    free_tier_summary = "一次性 $100 赠金（Hobby 上限 20 并发 · 单次 1 小时）"
+    default_lane = "one_time_credit"
+    config_schema = (
+        {"name": "template", "label": "默认模板", "type": "string", "placeholder": "留空使用默认代码解释器镜像"},
+        {"name": "domain", "label": "自定义域名", "type": "string", "placeholder": "例如 e2b.dev（留空使用默认）"},
+        {"name": "api_url", "label": "自定义 API URL", "type": "string", "placeholder": "留空使用官方控制面"},
+        {"name": "allow_private_endpoint", "label": "允许私网端点", "type": "bool", "default": False},
+    )
 
     def __init__(self, sdk_getter, query_getter=None, state_getter=None, entrypoint_caller=None):
         # 通过动态 getter 读取 SDK 类，确保单测中 patch.object(main, "AsyncSandbox", ...) 实时生效
@@ -157,6 +166,20 @@ class E2BProvider(SandboxProvider):
         self._query_getter = query_getter or (lambda: None)
         self._state_getter = state_getter or (lambda: None)
         self._entrypoint_caller = entrypoint_caller
+
+    @staticmethod
+    def _endpoint_kwargs(options: dict | None) -> dict:
+        opts = options or {}
+        extra: dict = {}
+        domain = str(opts.get("domain") or "").strip()
+        api_url = str(opts.get("api_url") or opts.get("base_url") or "").strip()
+        if domain:
+            extra["domain"] = domain
+        if api_url:
+            if not opts.get("allow_private_endpoint"):
+                validate_http_url(api_url)
+            extra["api_url"] = api_url
+        return extra
 
     def _invoke_entrypoint(
         self, method, kwargs: dict, call_timeout: int, action_name: str,
@@ -338,6 +361,7 @@ class E2BProvider(SandboxProvider):
             "proxy": proxy or None,
             "template": template or None,
             "metadata": metadata,
+            **self._endpoint_kwargs(options),
         }
         create_method = getattr(sdk, "create", None)
         beta_create = getattr(sdk, "beta_create", None)
@@ -390,6 +414,7 @@ class E2BProvider(SandboxProvider):
             "api_key": api_key,
             "proxy": proxy or None,
             "timeout": timeout,
+            **self._endpoint_kwargs(options),
         }
         raw = await self._invoke_entrypoint(
             connect_method,
@@ -408,7 +433,12 @@ class E2BProvider(SandboxProvider):
             raise RuntimeError("The E2B SDK does not support pausing a sandbox by ID.")
         return await self._invoke_entrypoint(
             pause_method,
-            {"sandbox_id": sandbox_id, "api_key": api_key, "proxy": proxy or None},
+            {
+                "sandbox_id": sandbox_id,
+                "api_key": api_key,
+                "proxy": proxy or None,
+                **self._endpoint_kwargs(options),
+            },
             SANDBOX_API_TIMEOUT,
             "pause",
         )
@@ -421,7 +451,12 @@ class E2BProvider(SandboxProvider):
             raise RuntimeError("self._sandbox_sdk class not found.")
         return await self._invoke_entrypoint(
             sdk.kill,
-            {"sandbox_id": sandbox_id, "api_key": api_key, "proxy": proxy or None},
+            {
+                "sandbox_id": sandbox_id,
+                "api_key": api_key,
+                "proxy": proxy or None,
+                **self._endpoint_kwargs(options),
+            },
             SANDBOX_API_TIMEOUT,
             "kill",
         )
@@ -441,7 +476,12 @@ class E2BProvider(SandboxProvider):
         try:
             info = await self._invoke_entrypoint(
                 sdk.get_info,
-                {"sandbox_id": sandbox_id, "api_key": api_key, "proxy": proxy or None},
+                {
+                    "sandbox_id": sandbox_id,
+                    "api_key": api_key,
+                    "proxy": proxy or None,
+                    **self._endpoint_kwargs(options),
+                },
                 timeout,
                 "get_info",
             )
@@ -464,7 +504,7 @@ class E2BProvider(SandboxProvider):
         state_cls = self._state_getter()
         if sdk is None or query_cls is None or state_cls is None or not hasattr(sdk, "list"):
             raise RuntimeError("E2B SDK list/query API is unavailable.")
-        opts = {"api_key": api_key}
+        opts = {"api_key": api_key, **self._endpoint_kwargs(options)}
         if proxy:
             opts["proxy"] = proxy
         paginator = sdk.list(
@@ -483,6 +523,30 @@ class E2BProvider(SandboxProvider):
             items = await paginator.next_items()
             matches.extend(self._to_cloud_info(item) for item in items)
         return matches, not paginator.has_next
+
+    async def test_connection(
+        self, *, api_key: str, proxy: str = "", options: dict | None = None,
+    ) -> dict:
+        if not self.is_available():
+            return {"ok": False, "provider_id": self.provider_id, "error": "SDK 未安装"}
+        started = time.monotonic()
+        caps = self.capabilities
+        if caps.inventory_list:
+            instances, complete = await self.list_instances(
+                api_key=api_key, proxy=proxy, options=options,
+            )
+            latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+            running_count = sum(1 for item in instances if item.state == "running")
+            paused_count = sum(1 for item in instances if item.state == "paused")
+            return {
+                "ok": True,
+                "provider_id": self.provider_id,
+                "latency_ms": latency_ms,
+                "running_count": running_count,
+                "paused_count": paused_count,
+                "saved_count": len(instances) if complete else None,
+            }
+        return {"ok": True, "provider_id": self.provider_id, "latency_ms": 0.0}
 
     def _to_cloud_info(self, info) -> CloudSandboxInfo:
         state_obj = getattr(info, "state", None)

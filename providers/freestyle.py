@@ -205,6 +205,13 @@ class FreestyleProvider(SandboxProvider):
     work_dir = DEFAULT_FREESTYLE_WORK_DIR
     upload_dir = DEFAULT_FREESTYLE_UPLOAD_DIR
     min_create_interval_seconds = 0.0
+    free_tier_summary = "月含 200 vCPU-h / 400 GiB-h / 50 GB（Free 上限 10 并发 · 10 保存 VM）"
+    default_lane = "monthly_free"
+    config_schema = (
+        {"name": "template", "label": "默认快照", "type": "string", "placeholder": "如 freestyle/ubuntu-sm（留空为 ubuntu）"},
+        {"name": "base_url", "label": "自定义 API 地址", "type": "string", "placeholder": "默认 https://api.freestyle.sh"},
+        {"name": "allow_private_endpoint", "label": "允许私网端点", "type": "bool", "default": False},
+    )
 
     def __init__(
         self,
@@ -224,9 +231,12 @@ class FreestyleProvider(SandboxProvider):
             extend_timeout=True,
             inventory_list=True,
             metadata_filter=True,
-            quota_query=False,
+            quota_query=True,
             custom_template=True,
         )
+
+    def normalize_metadata(self, metadata: dict | None) -> dict[str, str]:
+        return self._sanitize_metadata(metadata)
 
     def _resolve_base_url(self, options: dict | None = None) -> str:
         raw = str((options or {}).get("base_url") or self._default_base_url).strip().rstrip("/")
@@ -686,11 +696,11 @@ class FreestyleProvider(SandboxProvider):
         complete = (total_count is None) or (fetched_raw >= total_count)
         return results, complete
 
-    async def test_connection(
+    async def query_quota(
         self, *, api_key: str, proxy: str = "", options: dict | None = None,
-    ) -> dict:
-        started = time.monotonic()
-        await self._request_json(
+    ) -> dict | None:
+        """查询账户当前云端 VM 并发与保存槽位计数（不触发建机或计费）。"""
+        data = await self._request_json(
             "GET",
             "/v5/vms",
             api_key=api_key,
@@ -699,5 +709,29 @@ class FreestyleProvider(SandboxProvider):
             timeout=15,
             options=options,
         )
+        if not isinstance(data, dict):
+            return None
+        running = (
+            int(data.get("runningCount") or 0)
+            + int(data.get("startingCount") or 0)
+            + int(data.get("pausingCount") or 0)
+        )
+        paused = int(data.get("pausedCount") or 0) + int(data.get("stoppedCount") or 0)
+        saved = int(data.get("totalCount") if data.get("totalCount") is not None else (running + paused))
+        return {
+            "source": "fleet_counts",
+            "running_count": running,
+            "paused_count": paused,
+            "saved_count": saved,
+        }
+
+    async def test_connection(
+        self, *, api_key: str, proxy: str = "", options: dict | None = None,
+    ) -> dict:
+        started = time.monotonic()
+        quota = await self.query_quota(api_key=api_key, proxy=proxy, options=options)
         latency_ms = round((time.monotonic() - started) * 1000.0, 1)
-        return {"ok": True, "provider_id": self.provider_id, "latency_ms": latency_ms}
+        result = {"ok": True, "provider_id": self.provider_id, "latency_ms": latency_ms}
+        if isinstance(quota, dict):
+            result.update({k: v for k, v in quota.items() if k != "source"})
+        return result

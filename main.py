@@ -20,7 +20,14 @@ from .constants import (
 from .execution_policy import apply_execution_policy
 from .executor import ExecutorMixin
 from .media_handler import MediaMixin
-from .providers import E2BProvider, FreestyleProvider, PauseMode, ProviderRegistry
+from .providers import (
+    BlaxelProvider,
+    E2BCompatibleProvider,
+    E2BProvider,
+    FreestyleProvider,
+    PauseMode,
+    ProviderRegistry,
+)
 from .python_worker import ManagedPythonWorker
 from .runtime_capacity import RuntimeCapacity
 # 保留现有集成辅助与单测依赖的公开符号导出
@@ -110,16 +117,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._stopping = False
             self._python_worker = ManagedPythonWorker()
             self._worker_pids = {}
-            self._providers = ProviderRegistry()
-            self._providers.register(
-                E2BProvider(
-                    sdk_getter=lambda: self._sandbox_sdk,
-                    query_getter=lambda: self._sandbox_query,
-                    state_getter=lambda: self._sandbox_state,
-                    entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
-                )
-            )
-            self._providers.register(FreestyleProvider())
+            self._providers = self._build_provider_registry()
             self._register_llm_tools()
             # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
             self._web_panel = WebPanel(self)
@@ -170,21 +168,35 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 return configured
         return "e2b"
 
+    def _build_provider_registry(self) -> ProviderRegistry:
+        """构建内置多云 Provider 注册表，保证默认适配器及测试补丁延迟绑定一致。"""
+        registry = ProviderRegistry()
+        registry.register(
+            E2BProvider(
+                sdk_getter=lambda: self._sandbox_sdk,
+                query_getter=lambda: self._sandbox_query,
+                state_getter=lambda: self._sandbox_state,
+                entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
+            )
+        )
+        registry.register(FreestyleProvider())
+        registry.register(
+            E2BCompatibleProvider(
+                sdk_getter=lambda: self._sandbox_sdk,
+                query_getter=lambda: self._sandbox_query,
+                state_getter=lambda: self._sandbox_state,
+                entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
+            )
+        )
+        registry.register(BlaxelProvider())
+        return registry
+
     def _get_provider(self, provider_id=None):
         """按 provider_id 获取已注册的云沙箱 Provider，缺省回退至内置 E2B。"""
         target = str(provider_id or "e2b").strip() or "e2b"
         registry = getattr(self, "_providers", None)
         if registry is None:
-            registry = ProviderRegistry()
-            registry.register(
-                E2BProvider(
-                    sdk_getter=lambda: self._sandbox_sdk,
-                    query_getter=lambda: self._sandbox_query,
-                    state_getter=lambda: self._sandbox_state,
-                    entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
-                )
-            )
-            registry.register(FreestyleProvider())
+            registry = self._build_provider_registry()
             self._providers = registry
         return registry.require(target)
 

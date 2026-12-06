@@ -119,6 +119,9 @@ class SandboxProvider(ABC):
     work_dir: str = DEFAULT_WORK_DIR
     upload_dir: str = DEFAULT_UPLOAD_DIR
     min_create_interval_seconds: float = 0.0
+    free_tier_summary: str = ""
+    default_lane: str = "one_time_credit"
+    config_schema: tuple[dict, ...] = ()
 
     @property
     @abstractmethod
@@ -128,6 +131,16 @@ class SandboxProvider(ABC):
     def is_available(self) -> bool:
         """返回运行该供应商所需的本地 SDK / 依赖是否已就绪。"""
         return True
+
+    def normalize_metadata(self, metadata: dict | None) -> dict[str, str]:
+        """将内部审计元数据规范化为当前供应商可接受的键值格式（供建机与 CloudCheck 统一使用）。"""
+        if not metadata:
+            return {}
+        return {
+            str(k): str("" if v is None else v)
+            for k, v in metadata.items()
+            if k is not None and str(k) != ""
+        }
 
     @abstractmethod
     async def create(
