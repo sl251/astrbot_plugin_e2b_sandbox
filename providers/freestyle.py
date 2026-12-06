@@ -68,24 +68,30 @@ class FreestyleSandboxHandle(SandboxHandle):
         self.capabilities = provider.capabilities
 
     async def run_command(self, command: str, timeout: int = 60):
-        timeout_ms = max(1000, int(timeout) * 1000)
-        payload = {"command": command, "timeoutMs": timeout_ms}
+        timeout_ms = max(1000, min(300000, int(timeout) * 1000))
+        linux_user = str((self._options or {}).get("linux_user") or "root").strip() or "root"
+        payload = {
+            "command": command,
+            "timeoutMs": timeout_ms,
+            "linuxUser": linux_user,
+        }
         data = await self._provider._request_json(
             "POST",
             f"/v5/vms/{urllib.parse.quote(self.sandbox_id, safe='')}/exec-await",
             api_key=self._api_key,
             proxy=self._proxy,
             body=payload,
-            timeout=max(30, int(timeout) + 30),
+            timeout=max(30, min(330, int(timeout) + 30)),
             options=self._options,
         )
         stdout = data.get("stdout") or ""
         stderr = data.get("stderr") or ""
-        exit_code = data.get("statusCode")
+        status_code = data.get("statusCode")
         return types.SimpleNamespace(
             stdout=stdout,
             stderr=stderr,
-            exit_code=-1 if exit_code is None else int(exit_code),
+            exit_code=-1 if status_code is None else int(status_code),
+            timed_out=status_code is None,
         )
 
     async def read_bytes(self, remote_path: str, timeout: int = 30) -> bytes:
@@ -109,7 +115,7 @@ class FreestyleSandboxHandle(SandboxHandle):
                 f"/v5/vms/{vm_id}/fs/write",
                 api_key=self._api_key,
                 proxy=self._proxy,
-                query={"path": remote_path, "sha256": digest},
+                query={"path": remote_path, "sha256": digest, "mode": 420},
                 raw_body=content,
                 content_type="application/octet-stream",
                 timeout=60,
@@ -123,7 +129,7 @@ class FreestyleSandboxHandle(SandboxHandle):
             f"/v5/vms/{vm_id}/fs/uploads",
             api_key=self._api_key,
             proxy=self._proxy,
-            body={"path": remote_path, "size": len(content), "sha256": digest},
+            body={"path": remote_path, "size": len(content), "sha256": digest, "mode": 420},
             timeout=30,
             options=self._options,
         )
@@ -138,20 +144,19 @@ class FreestyleSandboxHandle(SandboxHandle):
                     upload_path,
                     api_key=self._api_key,
                     proxy=self._proxy,
+                    query={"offset": offset},
                     raw_body=chunk,
                     content_type="application/octet-stream",
-                    extra_headers={"Upload-Offset": str(offset)},
                     timeout=60,
                     options=self._options,
                 )
                 next_offset = int(res.get("receivedBytes") or (offset + len(chunk)))
                 offset = max(next_offset, offset + len(chunk))
-            await self._provider._request_json(
+            await self._provider._request_bytes(
                 "POST",
                 f"{upload_path}/commit",
                 api_key=self._api_key,
                 proxy=self._proxy,
-                body={},
                 timeout=30,
                 options=self._options,
             )
@@ -176,6 +181,19 @@ class FreestyleSandboxHandle(SandboxHandle):
             proxy=self._proxy,
             options=self._options,
         )
+
+    async def set_timeout(self, seconds: int) -> bool:
+        vm_id = urllib.parse.quote(self.sandbox_id, safe="")
+        await self._provider._request_json(
+            "PATCH",
+            f"/v5/vms/{vm_id}",
+            api_key=self._api_key,
+            proxy=self._proxy,
+            body={"maxRunSeconds": max(1, int(seconds))},
+            timeout=20,
+            options=self._options,
+        )
+        return True
 
 
 class FreestyleProvider(SandboxProvider):
@@ -203,9 +221,9 @@ class FreestyleProvider(SandboxProvider):
             native_code_interpreter=False,
             pause_mode=PauseMode.MEMORY_AND_DISK,
             reconnect=True,
-            extend_timeout=False,
+            extend_timeout=True,
             inventory_list=True,
-            metadata_filter=False,
+            metadata_filter=True,
             quota_query=False,
             custom_template=True,
         )
@@ -220,24 +238,67 @@ class FreestyleProvider(SandboxProvider):
     def api_error_status(self, exc: BaseException) -> int | None:
         return getattr(exc, "status_code", None)
 
+    @staticmethod
+    def _extract_error_code(exc: BaseException) -> str:
+        raw_body = getattr(exc, "body", "")
+        if not raw_body:
+            return ""
+        try:
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict) and parsed.get("code"):
+                return str(parsed["code"]).strip().upper()
+        except Exception:
+            pass
+        return ""
+
+    @staticmethod
+    def _sanitize_metadata(metadata: dict | None) -> dict[str, str]:
+        """按 Freestyle OpenAPI 限制裁剪元数据：最多 64 项，键值均不超过 63 字符。"""
+        if not metadata:
+            return {}
+        clean: dict[str, str] = {}
+        for k, v in metadata.items():
+            key = str(k or "").strip()[:63]
+            if not key:
+                continue
+            clean[key] = str("" if v is None else v)[:63]
+            if len(clean) >= 64:
+                break
+        return clean
+
+    @staticmethod
+    def _map_vm_state(raw_state: str) -> str:
+        state = str(raw_state or "").strip().lower()
+        if state in ("starting", "running"):
+            return "running"
+        if state in ("pausing", "paused", "stopped", "hibernated"):
+            return "paused"
+        return "unknown"
+
     def classify_error(self, exc: BaseException) -> ProviderErrorKind:
         if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
             return ProviderErrorKind.TIMEOUT
         status = self.api_error_status(exc)
+        body_code = self._extract_error_code(exc)
         text = (str(exc) + " " + str(getattr(exc, "body", ""))).lower()
         if status is None and any(k in text for k in ("timed out", "timeout")):
             return ProviderErrorKind.TIMEOUT
-        if status in (401, 403):
+        if status in (401, 403) or body_code in ("UNAUTHORIZED", "UNAUTHORIZED_ERROR", "FORBIDDEN"):
             return ProviderErrorKind.AUTH
         if status == 402 or (
             status in (400, 429)
             and any(k in text for k in ("allowance", "credit", "billing", "insufficient", "quota"))
+        ) or (
+            body_code == "LIMIT_EXCEEDED"
+            and any(k in text for k in ("saved", "snapshot", "disk", "quota", "allowance", "plan"))
         ):
             return ProviderErrorKind.QUOTA_EXHAUSTED
-        if status == 429:
+        if status == 429 or body_code in ("RATE_LIMITED", "TOO_MANY_REQUESTS", "LIMIT_EXCEEDED"):
             return ProviderErrorKind.RATE_LIMITED
-        if status == 404:
+        if status == 404 or body_code in ("NOT_FOUND", "ROUTE_NOT_FOUND"):
             return ProviderErrorKind.NOT_FOUND
+        if body_code in ("VM_NON_RESPONSIVE", "INTERNAL_ERROR"):
+            return ProviderErrorKind.NETWORK
         if status in (400, 409, 422):
             return ProviderErrorKind.BAD_REQUEST
         if status is not None and status >= 500:
@@ -249,13 +310,16 @@ class FreestyleProvider(SandboxProvider):
                 return ProviderErrorKind.NETWORK
         return ProviderErrorKind.UNKNOWN
 
-    def _build_opener(self, proxy: str):
+    def _build_opener(self, proxy: str, url: str = ""):
         clean_proxy = str(proxy or "").strip()
         if clean_proxy:
             return urllib.request.build_opener(
                 urllib.request.ProxyHandler({"http": clean_proxy, "https": clean_proxy})
             )
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener()
 
     def _sync_http(
         self,
@@ -292,10 +356,21 @@ class FreestyleProvider(SandboxProvider):
             headers.update(extra_headers)
 
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-        opener = self._build_opener(proxy)
+        opener = self._build_opener(proxy, url)
+        deadline = time.monotonic() + max(5.0, float(timeout))
         try:
             with opener.open(req, timeout=timeout) as resp:
-                return resp.read()
+                buf = bytearray()
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Freestyle response timed out after {timeout}s")
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Freestyle response timed out after {timeout}s")
+                return bytes(buf)
         except urllib.error.HTTPError as exc:
             err_body = ""
             try:
@@ -320,6 +395,32 @@ class FreestyleProvider(SandboxProvider):
         raw = await self._request_bytes(method, path, **kwargs)
         return _parse_json_bytes(raw)
 
+    async def _wait_for_running(
+        self,
+        *,
+        api_key: str,
+        sandbox_id: str,
+        proxy: str = "",
+        timeout: float = 15.0,
+        options: dict | None = None,
+    ) -> None:
+        """当创建或唤醒返回 starting 过渡态时短暂轮询至 running，避免后续 exec-await 返回 409。"""
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while time.monotonic() < deadline:
+            info = await self.get_info(
+                api_key=api_key,
+                sandbox_id=sandbox_id,
+                proxy=proxy,
+                timeout=15,
+                options=options,
+            )
+            if info is None:
+                raise FreestyleAPIError(404, f"VM {sandbox_id} vanished while waiting to start.")
+            if info.state == "running":
+                return
+            await asyncio.sleep(0.2)
+        raise TimeoutError(f"VM {sandbox_id} did not become running within {timeout}s.")
+
     async def create(
         self,
         *,
@@ -340,17 +441,20 @@ class FreestyleProvider(SandboxProvider):
 
         opts = options or {}
         payload = {
-            "metadata": metadata or {},
-            "ttlSeconds": int(granted),
-            "autoDeleteSeconds": int(opts.get("auto_delete_seconds", 86400)),
+            "metadata": self._sanitize_metadata(metadata),
+            "maxRunSeconds": max(1, int(granted)),
             "firewall": opts.get("firewall", _DEFAULT_FIREWALL),
         }
         if template:
             payload["snapshotId"] = template
-        if opts.get("vcpus") is not None:
-            payload["vcpus"] = int(opts["vcpus"])
-        if opts.get("memory_mib") is not None:
-            payload["memoryMiB"] = int(opts["memory_mib"])
+        for opt_key, api_key_name in (
+            ("auto_delete_seconds", "autoDeleteSeconds"),
+            ("ttl_seconds", "ttlSeconds"),
+            ("idle_timeout_seconds", "idleTimeoutSeconds"),
+            ("max_run_total_seconds", "maxRunTotalSeconds"),
+        ):
+            if opts.get(opt_key) is not None:
+                payload[api_key_name] = int(opts[opt_key])
 
         data = await self._request_json(
             "POST",
@@ -364,14 +468,33 @@ class FreestyleProvider(SandboxProvider):
         vm_id = str(data.get("id") or data.get("vmId") or "")
         if not vm_id:
             raise FreestyleAPIError(None, "Freestyle create response did not return VM id.")
+        if str(data.get("state") or "").lower() == "starting":
+            await self._wait_for_running(
+                api_key=api_key,
+                sandbox_id=vm_id,
+                proxy=proxy,
+                options=options,
+            )
         handle = FreestyleSandboxHandle(
             self, vm_id, api_key=api_key, proxy=proxy, options=options,
         )
-        # 确保默认工作目录存在，避免后续首次工作目录切换失败
+        # 优先使用官方原生 fs/mkdir 接口创建工作目录，若失败再降级 shell 命令
+        encoded_vm = urllib.parse.quote(vm_id, safe="")
         try:
-            await handle.run_command(f"mkdir -p {shlex_quote(self.upload_dir)}", timeout=20)
+            await self._request_bytes(
+                "POST",
+                f"/v5/vms/{encoded_vm}/fs/mkdir",
+                api_key=api_key,
+                proxy=proxy,
+                body={"path": self.upload_dir},
+                timeout=20,
+                options=options,
+            )
         except Exception:
-            pass
+            try:
+                await handle.run_command(f"mkdir -p {shlex_quote(self.upload_dir)}", timeout=20)
+            except Exception:
+                pass
         return handle
 
     async def connect(
@@ -384,15 +507,36 @@ class FreestyleProvider(SandboxProvider):
         options: dict | None = None,
     ) -> FreestyleSandboxHandle:
         vm_id = urllib.parse.quote(str(sandbox_id), safe="")
-        await self._request_json(
-            "POST",
-            f"/v5/vms/{vm_id}/start",
-            api_key=api_key,
-            proxy=proxy,
-            body={},
-            timeout=30,
-            options=options,
-        )
+        try:
+            data = await self._request_json(
+                "POST",
+                f"/v5/vms/{vm_id}/start",
+                api_key=api_key,
+                proxy=proxy,
+                timeout=30,
+                options=options,
+            )
+            if isinstance(data, dict) and str(data.get("state") or "").lower() == "starting":
+                await self._wait_for_running(
+                    api_key=api_key,
+                    sandbox_id=str(sandbox_id),
+                    proxy=proxy,
+                    options=options,
+                )
+        except FreestyleAPIError as exc:
+            if exc.status_code == 409:
+                info = await self.get_info(
+                    api_key=api_key,
+                    sandbox_id=str(sandbox_id),
+                    proxy=proxy,
+                    timeout=15,
+                    options=options,
+                )
+                if info is not None and info.state == "running":
+                    return FreestyleSandboxHandle(
+                        self, str(sandbox_id), api_key=api_key, proxy=proxy, options=options,
+                    )
+            raise
         return FreestyleSandboxHandle(
             self, str(sandbox_id), api_key=api_key, proxy=proxy, options=options,
         )
@@ -406,15 +550,27 @@ class FreestyleProvider(SandboxProvider):
         options: dict | None = None,
     ):
         vm_id = urllib.parse.quote(str(sandbox_id), safe="")
-        return await self._request_json(
-            "POST",
-            f"/v5/vms/{vm_id}/pause",
-            api_key=api_key,
-            proxy=proxy,
-            body={},
-            timeout=30,
-            options=options,
-        )
+        try:
+            return await self._request_json(
+                "POST",
+                f"/v5/vms/{vm_id}/pause",
+                api_key=api_key,
+                proxy=proxy,
+                timeout=30,
+                options=options,
+            )
+        except FreestyleAPIError as exc:
+            if exc.status_code == 409:
+                info = await self.get_info(
+                    api_key=api_key,
+                    sandbox_id=str(sandbox_id),
+                    proxy=proxy,
+                    timeout=15,
+                    options=options,
+                )
+                if info is not None and info.state == "paused":
+                    return {"id": info.sandbox_id, "state": "paused"}
+            raise
 
     async def kill_by_id(
         self,
@@ -458,12 +614,9 @@ class FreestyleProvider(SandboxProvider):
                 return None
             raise
         raw_state = str(data.get("state") or "").lower()
-        state = "running" if raw_state == "running" else (
-            "paused" if raw_state in ("paused", "stopped", "hibernated") else "unknown"
-        )
         return CloudSandboxInfo(
             sandbox_id=str(data.get("id") or sandbox_id),
-            state=state,
+            state=self._map_vm_state(raw_state),
             metadata=dict(data.get("metadata") or {}),
             provider_id=self.provider_id,
         )
@@ -476,40 +629,62 @@ class FreestyleProvider(SandboxProvider):
         metadata: dict | None = None,
         options: dict | None = None,
     ) -> tuple[list[CloudSandboxInfo], bool]:
-        data = await self._request_json(
-            "GET",
-            "/v5/vms",
-            api_key=api_key,
-            proxy=proxy,
-            query={"limit": 1000},
-            timeout=20,
-            options=options,
+        page_limit = 200
+        offset = 0
+        fetched_raw = 0
+        total_count = None
+        results: list[CloudSandboxInfo] = []
+        clean_filter = self._sanitize_metadata(metadata)
+        meta_query = (
+            ",".join(f"{k}:{v}" for k, v in clean_filter.items())
+            if clean_filter
+            else None
         )
-        vms = data.get("vms") if isinstance(data, dict) else data
-        if not isinstance(vms, list):
-            return [], True
-        results = []
-        for item in vms:
-            if not isinstance(item, dict):
-                continue
-            raw_state = str(item.get("state") or "").lower()
-            if raw_state in ("deleted", "destroyed", "terminated"):
-                continue
-            item_meta = dict(item.get("metadata") or {})
-            if metadata and not all(item_meta.get(k) == v for k, v in metadata.items()):
-                continue
-            state = "running" if raw_state == "running" else (
-                "paused" if raw_state in ("paused", "stopped", "hibernated") else "unknown"
+
+        while True:
+            query = {"limit": page_limit, "offset": offset}
+            if meta_query:
+                query["metadata"] = meta_query
+            data = await self._request_json(
+                "GET",
+                "/v5/vms",
+                api_key=api_key,
+                proxy=proxy,
+                query=query,
+                timeout=20,
+                options=options,
             )
-            results.append(
-                CloudSandboxInfo(
-                    sandbox_id=str(item.get("id") or ""),
-                    state=state,
-                    metadata=item_meta,
-                    provider_id=self.provider_id,
+            if isinstance(data, dict) and data.get("totalCount") is not None:
+                total_count = int(data["totalCount"])
+            vms = data.get("vms") if isinstance(data, dict) else data
+            if not isinstance(vms, list) or not vms:
+                break
+            fetched_raw += len(vms)
+            for item in vms:
+                if not isinstance(item, dict):
+                    continue
+                raw_state = str(item.get("state") or "").lower()
+                if raw_state in ("deleted", "destroyed", "terminated"):
+                    continue
+                item_meta = dict(item.get("metadata") or {})
+                if clean_filter and not all(item_meta.get(k) == v for k, v in clean_filter.items()):
+                    continue
+                results.append(
+                    CloudSandboxInfo(
+                        sandbox_id=str(item.get("id") or ""),
+                        state=self._map_vm_state(raw_state),
+                        metadata=item_meta,
+                        provider_id=self.provider_id,
+                    )
                 )
-            )
-        return results, True
+            if total_count is not None and fetched_raw >= total_count:
+                break
+            if len(vms) < page_limit:
+                break
+            offset += len(vms)
+
+        complete = (total_count is None) or (fetched_raw >= total_count)
+        return results, complete
 
     async def test_connection(
         self, *, api_key: str, proxy: str = "", options: dict | None = None,

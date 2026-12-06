@@ -1,6 +1,8 @@
 """面向无原生 Jupyter 内核云沙箱的纯标准库常驻 Python 执行器（支持跨轮变量与绘图回传）。"""
 
 import ast
+import asyncio
+import importlib
 import io
 import json
 import os
@@ -69,6 +71,7 @@ def _extract_display_payload(obj, raw: bool = False) -> dict:
 
 def execute_in_namespace(code: str, namespace: dict, work_dir: str = "") -> dict:
     """在持久化字典命名空间中执行 Python 代码，捕获 stdout/stderr/表达式值/绘图与异常。"""
+    importlib.invalidate_caches()
     if work_dir and os.path.isdir(work_dir) and not namespace.get("_astrbot_cwd_ready"):
         try:
             os.chdir(work_dir)
@@ -128,6 +131,7 @@ def execute_in_namespace(code: str, namespace: dict, work_dir: str = "") -> dict
 # 沙箱端常驻 Unix Socket 服务端脚本（纯标准库，兼容 Python 3.8+）
 WORKER_SERVER_SCRIPT = r'''import ast
 import base64
+import importlib
 import io
 import json
 import os
@@ -178,6 +182,7 @@ def _alarm_handler(signum, frame):
 
 
 def _run_code(code, work_dir, timeout_sec=0):
+    importlib.invalidate_caches()
     if work_dir and os.path.isdir(work_dir) and not NAMESPACE.get("_astrbot_cwd_ready"):
         try:
             os.chdir(work_dir)
@@ -318,8 +323,14 @@ import subprocess
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 SOCK_PATH = "/tmp/.astrbot_py_worker.sock"
 PID_PATH = "/tmp/.astrbot_py_worker.pid"
+LOCK_PATH = "/tmp/.astrbot_py_worker.lock"
 SERVER_PATH = "/tmp/.astrbot_py_worker.py"
 BEGIN_MARK = "<<<ASTRBOT_PY_RESULT>>>"
 END_MARK = "<<<END_ASTRBOT_PY_RESULT>>>"
@@ -332,6 +343,7 @@ def _connect():
 
 
 def _kill_stuck_server():
+    pid = None
     try:
         with open(PID_PATH, "r", encoding="utf-8") as fp:
             pid = int(fp.read().strip())
@@ -340,12 +352,21 @@ def _kill_stuck_server():
         else:
             os.kill(pid, signal.SIGTERM)
     except Exception:
-        pass
-    try:
-        if os.path.exists(SOCK_PATH):
-            os.unlink(SOCK_PATH)
-    except OSError:
-        pass
+        pid = None
+    if pid is not None:
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.02)
+            except OSError:
+                break
+    for path in (SOCK_PATH, PID_PATH):
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
 
 
 def _ensure_server(timeout_sec):
@@ -353,27 +374,42 @@ def _ensure_server(timeout_sec):
         return _connect(), False
     except OSError:
         pass
-    devnull = open(os.devnull, "r+b")
+    lock_fp = open(LOCK_PATH, "w", encoding="utf-8")
     try:
-        subprocess.Popen(
-            [sys.executable, SERVER_PATH],
-            stdin=devnull,
-            stdout=devnull,
-            stderr=devnull,
-            start_new_session=True,
-            close_fds=True,
-        )
-    finally:
-        devnull.close()
-    deadline = time.monotonic() + min(5.0, max(1.0, float(timeout_sec)))
-    last_err = None
-    while time.monotonic() < deadline:
+        if fcntl is not None:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
         try:
-            return _connect(), True
-        except OSError as exc:
-            last_err = exc
-            time.sleep(0.05)
-    raise RuntimeError("Python worker failed to start: " + str(last_err))
+            return _connect(), False
+        except OSError:
+            pass
+        devnull = open(os.devnull, "r+b")
+        try:
+            subprocess.Popen(
+                [sys.executable, SERVER_PATH],
+                stdin=devnull,
+                stdout=devnull,
+                stderr=devnull,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            devnull.close()
+        deadline = time.monotonic() + min(5.0, max(1.0, float(timeout_sec)))
+        last_err = None
+        while time.monotonic() < deadline:
+            try:
+                return _connect(), True
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.05)
+        raise RuntimeError("Python worker failed to start: " + str(last_err))
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        lock_fp.close()
 
 
 def _recv_frame(conn):
@@ -447,15 +483,28 @@ def _parse_worker_envelope(stdout: str) -> dict:
 
 
 class ManagedPythonWorker:
-    """管理沙箱内常驻 Python Worker 的脚本部署、代码投递与进程重启感知。"""
+    """管理沙箱内常驻 Python Worker 的脚本部署、并发隔离、代码投递与进程重启感知。"""
 
     def __init__(self):
         self._deployed_sandboxes: set[str] = set()
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _get_lock(self, sandbox_id: str) -> asyncio.Lock | None:
+        if not sandbox_id:
+            return None
+        lock = self._locks.get(sandbox_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[sandbox_id] = lock
+        return lock
 
     def invalidate(self, sandbox_id: str) -> None:
-        """沙箱销毁后移除已部署标记。"""
+        """沙箱销毁后移除已部署标记并释放空闲会话锁。"""
         if sandbox_id:
             self._deployed_sandboxes.discard(sandbox_id)
+            lock = self._locks.get(sandbox_id)
+            if lock is not None and not lock.locked():
+                self._locks.pop(sandbox_id, None)
 
     async def _deploy_scripts(self, handle: SandboxHandle) -> None:
         await handle.write_bytes(WORKER_SERVER_PATH, WORKER_SERVER_SCRIPT.encode("utf-8"))
@@ -475,6 +524,39 @@ class ManagedPythonWorker:
         known_pid: int | None = None,
     ) -> tuple[ExecutionResult, int | None]:
         """在目标沙箱运行一段 Python 代码并返回标准化 ExecutionResult 与当前 Worker PID。"""
+        lock = self._get_lock(handle.sandbox_id)
+        if lock is None:
+            return await self._execute_locked(
+                handle,
+                code,
+                timeout=timeout,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                on_result=on_result,
+                known_pid=known_pid,
+            )
+        async with lock:
+            return await self._execute_locked(
+                handle,
+                code,
+                timeout=timeout,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                on_result=on_result,
+                known_pid=known_pid,
+            )
+
+    async def _execute_locked(
+        self,
+        handle: SandboxHandle,
+        code: str,
+        *,
+        timeout: int,
+        on_stdout=None,
+        on_stderr=None,
+        on_result=None,
+        known_pid: int | None = None,
+    ) -> tuple[ExecutionResult, int | None]:
         if not handle.sandbox_id or handle.sandbox_id not in self._deployed_sandboxes:
             await self._deploy_scripts(handle)
 
@@ -490,6 +572,8 @@ class ManagedPythonWorker:
             f"{shlex_quote(req_path)} {int(timeout)}"
         )
         cmd_res = await handle.run_command(cmd, timeout=int(timeout) + 5)
+        if getattr(cmd_res, "timed_out", False):
+            raise TimeoutError(f"Execution timed out (>{timeout}s).")
         exit_code = getattr(cmd_res, "exit_code", 0)
         raw_stdout = str(getattr(cmd_res, "stdout", "") or "")
         raw_stderr = str(getattr(cmd_res, "stderr", "") or "")
@@ -500,6 +584,8 @@ class ManagedPythonWorker:
                 await self._deploy_scripts(handle)
                 await handle.write_bytes(req_path, req_bytes)
                 cmd_res = await handle.run_command(cmd, timeout=int(timeout) + 5)
+                if getattr(cmd_res, "timed_out", False):
+                    raise TimeoutError(f"Execution timed out (>{timeout}s).")
                 raw_stdout = str(getattr(cmd_res, "stdout", "") or "")
                 raw_stderr = str(getattr(cmd_res, "stderr", "") or "")
                 exit_code = getattr(cmd_res, "exit_code", 0)

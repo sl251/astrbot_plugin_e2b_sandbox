@@ -120,6 +120,8 @@ class _MockFreestyleState:
         self.vms: dict[str, dict] = {}
         self.uploads: dict[str, dict] = {}
         self.create_payloads: list[dict] = []
+        self.patch_payloads: list[dict] = []
+        self.exec_requests: list[tuple[str, dict]] = []
         self.exec_commands: list[tuple[str, str]] = []
         self.forced_status: dict[str, int] = {}
         self.abort_chunk_on_offset: int | None = None
@@ -289,12 +291,24 @@ def _start_mock_freestyle_server(valid_api_key: str = "fs_test_key"):
             if self._check_forced_error(f"GET {parsed.path}"):
                 return
             if parsed.path == "/v5/vms":
+                qs = urllib.parse.parse_qs(parsed.query)
+                limit = int((qs.get("limit") or ["200"])[0])
+                offset = int((qs.get("offset") or ["0"])[0])
+                raw_meta = (qs.get("metadata") or [""])[0]
+                meta_filters = {}
+                if raw_meta:
+                    for pair in raw_meta.split(","):
+                        if ":" in pair:
+                            k, v = pair.split(":", 1)
+                            meta_filters[k] = v
                 with state.lock:
-                    vms = [
+                    all_vms = [
                         {"id": vm_id, "state": vm["state"], "metadata": vm["metadata"]}
                         for vm_id, vm in state.vms.items()
+                        if all(vm["metadata"].get(k) == v for k, v in meta_filters.items())
                     ]
-                self._send_json(200, {"vms": vms})
+                page = all_vms[offset:offset + limit]
+                self._send_json(200, {"vms": page, "totalCount": len(all_vms)})
                 return
 
             parts = parsed.path.strip("/").split("/")
@@ -361,6 +375,8 @@ def _start_mock_freestyle_server(valid_api_key: str = "fs_test_key"):
                     self._send_json(404, {"error": "VM not found"})
                     return
                 if action == "exec-await":
+                    with state.lock:
+                        state.exec_requests.append((vm_id, dict(payload)))
                     res = state.exec_vm_command(vm_id, payload.get("command", ""))
                     self._send_json(200, res)
                     return
@@ -374,6 +390,19 @@ def _start_mock_freestyle_server(valid_api_key: str = "fs_test_key"):
                         state.vms[vm_id]["state"] = "running"
                     self._send_json(200, {"id": vm_id, "state": "running"})
                     return
+
+            if len(parts) == 5 and parts[:2] == ["v5", "vms"] and parts[3:] == ["fs", "mkdir"]:
+                vm_id = urllib.parse.unquote(parts[2])
+                if vm_id not in state.vms:
+                    self._send_json(404, {"error": "VM not found"})
+                    return
+                with state.lock:
+                    mapped = state._vm_dir_map(state.vms[vm_id], payload.get("path", ""))
+                    if mapped is not None:
+                        mapped.mkdir(parents=True, exist_ok=True)
+                self.send_response(204)
+                self.end_headers()
+                return
 
             if len(parts) == 5 and parts[:2] == ["v5", "vms"] and parts[3:] == ["fs", "uploads"]:
                 vm_id = urllib.parse.unquote(parts[2])
@@ -390,7 +419,7 @@ def _start_mock_freestyle_server(valid_api_key: str = "fs_test_key"):
                         "sha256": payload["sha256"],
                         "buf": bytearray(),
                     }
-                self._send_json(201, {"uploadId": upload_id, "receivedBytes": 0})
+                self._send_json(200, {"uploadId": upload_id, "receivedBytes": 0})
                 return
 
             if len(parts) == 7 and parts[:2] == ["v5", "vms"] and parts[3:5] == ["fs", "uploads"] and parts[6] == "commit":
@@ -406,9 +435,30 @@ def _start_mock_freestyle_server(valid_api_key: str = "fs_test_key"):
                     self._send_json(400, {"error": "Checksum or size mismatch"})
                     return
                 state.write_vm_file(vm_id, up["path"], raw)
-                self._send_json(200, {"ok": True})
+                self.send_response(204)
+                self.end_headers()
                 return
 
+            self._send_json(404, {"error": "Unknown endpoint"})
+
+        def do_PATCH(self):
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            raw_body = self._read_body()
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) == 3 and parts[:2] == ["v5", "vms"]:
+                vm_id = urllib.parse.unquote(parts[2])
+                with state.lock:
+                    vm = state.vms.get(vm_id)
+                    if vm is None:
+                        self._send_json(404, {"error": "VM not found"})
+                        return
+                    state.patch_payloads.append(payload)
+                    vm["maxRunSeconds"] = payload.get("maxRunSeconds")
+                self._send_json(200, {"id": vm_id, "state": vm["state"], "metadata": vm["metadata"]})
+                return
             self._send_json(404, {"error": "Unknown endpoint"})
 
         def do_PUT(self):
@@ -436,7 +486,11 @@ def _start_mock_freestyle_server(valid_api_key: str = "fs_test_key"):
             if len(parts) == 6 and parts[:2] == ["v5", "vms"] and parts[3:5] == ["fs", "uploads"]:
                 vm_id = urllib.parse.unquote(parts[2])
                 upload_id = urllib.parse.unquote(parts[5])
-                offset = int(self.headers.get("Upload-Offset") or 0)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if "offset" not in qs:
+                    self._send_json(400, {"code": "BAD_REQUEST", "message": "Missing offset query param"})
+                    return
+                offset = int(qs["offset"][0])
                 if state.abort_chunk_on_offset is not None and offset >= state.abort_chunk_on_offset:
                     self._send_json(500, {"error": "Simulated chunk failure"})
                     return
@@ -576,6 +630,50 @@ class ManagedPythonWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(WORKER_SERVER_PATH, write_paths)
         self.assertIn(WORKER_CLIENT_PATH, write_paths)
 
+    async def test_per_sandbox_serialization_and_cross_sandbox_concurrency(self):
+        import asyncio
+
+        worker = ManagedPythonWorker()
+        box_a = _InMemoryWorkerHandle("box-a")
+        box_b = _InMemoryWorkerHandle("box-b")
+        active_per_box: dict[str, int] = {"box-a": 0, "box-b": 0}
+        max_active_per_box: dict[str, int] = {"box-a": 0, "box-b": 0}
+        cross_box_overlap = False
+
+        def make_slow_runner(box, delay):
+            orig = box.run_command
+
+            async def slow_run(cmd, timeout=60):
+                nonlocal cross_box_overlap
+                active_per_box[box.sandbox_id] += 1
+                max_active_per_box[box.sandbox_id] = max(
+                    max_active_per_box[box.sandbox_id], active_per_box[box.sandbox_id]
+                )
+                if active_per_box["box-a"] > 0 and active_per_box["box-b"] > 0:
+                    cross_box_overlap = True
+                try:
+                    await asyncio.sleep(delay)
+                    return await orig(cmd, timeout=timeout)
+                finally:
+                    active_per_box[box.sandbox_id] -= 1
+
+            return slow_run
+
+        box_a.run_command = make_slow_runner(box_a, 0.05)
+        box_b.run_command = make_slow_runner(box_b, 0.05)
+
+        r1, r2, r3 = await asyncio.gather(
+            worker.execute(box_a, "x = 1\nx", timeout=20),
+            worker.execute(box_a, "x + 1", timeout=20),
+            worker.execute(box_b, "y = 99\ny", timeout=20),
+        )
+        self.assertEqual(max_active_per_box["box-a"], 1)
+        self.assertTrue(cross_box_overlap)
+        self.assertEqual(r1[0].text, "1")
+        self.assertEqual(r2[0].text, "2")
+        self.assertEqual(r3[0].text, "99")
+        self.assertNotIn("x", box_b.namespace)
+
 
 class FreestyleProviderTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -601,17 +699,31 @@ class FreestyleProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(handle.upload_dir, "/root/workspace/uploads")
         created_payload = self.state.create_payloads[-1]
         self.assertNotIn("snapshotId", created_payload)
+        self.assertNotIn("ttlSeconds", created_payload)
+        self.assertNotIn("autoDeleteSeconds", created_payload)
+        self.assertEqual(created_payload["maxRunSeconds"], 120)
         self.assertEqual(
             created_payload["firewall"],
             {"rules": [{"action": "allow", "source": {}, "destination": {"public": True}}]},
         )
+
+        # exec-await 应使用 linuxUser="root" 且钳制 timeoutMs <= 300000
+        cmd_res = await handle.run_command("echo ok", timeout=999)
+        self.assertEqual(cmd_res.exit_code, 0)
+        self.assertFalse(cmd_res.timed_out)
+        self.assertEqual(self.state.exec_requests[-1][1]["linuxUser"], "root")
+        self.assertEqual(self.state.exec_requests[-1][1]["timeoutMs"], 300000)
+
+        # set_timeout 调用 PATCH /v5/vms/{id}
+        self.assertTrue(await handle.set_timeout(240))
+        self.assertEqual(self.state.patch_payloads[-1]["maxRunSeconds"], 240)
 
         # 小文件读写（校验 SHA-256）
         small = b"hello freestyle"
         await handle.write_bytes("/root/workspace/a.txt", small)
         self.assertEqual(await handle.read_bytes("/root/workspace/a.txt"), small)
 
-        # 超过 4 MiB 分片断点上传与提交
+        # 超过 4 MiB 分片断点上传与提交（使用 query ?offset=...）
         large = os.urandom(4 * 1024 * 1024 + 512)
         await handle.write_bytes("/root/workspace/large.bin", large)
         self.assertEqual(await handle.read_bytes("/root/workspace/large.bin"), large)
@@ -646,7 +758,7 @@ class FreestyleProviderTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await strict_provider.test_connection(api_key="fs_test_key")
 
-        # 401/402/404/429/500/网络/超时 分类
+        # 401/402/404/409(VM_NON_RESPONSIVE)/429/500/网络/超时 分类
         self.assertEqual(
             self.provider.classify_error(FreestyleAPIError(401, "unauthorized")),
             ProviderErrorKind.AUTH,
@@ -660,8 +772,28 @@ class FreestyleProviderTests(unittest.IsolatedAsyncioTestCase):
             ProviderErrorKind.NOT_FOUND,
         )
         self.assertEqual(
+            self.provider.classify_error(
+                FreestyleAPIError(
+                    409,
+                    "409 conflict",
+                    json.dumps({"code": "VM_NON_RESPONSIVE", "message": "vm hung"}),
+                )
+            ),
+            ProviderErrorKind.NETWORK,
+        )
+        self.assertEqual(
             self.provider.classify_error(FreestyleAPIError(429, "too many requests")),
             ProviderErrorKind.RATE_LIMITED,
+        )
+        self.assertEqual(
+            self.provider.classify_error(
+                FreestyleAPIError(
+                    429,
+                    "limit",
+                    json.dumps({"code": "LIMIT_EXCEEDED", "message": "saved VMs plan limit reached"}),
+                )
+            ),
+            ProviderErrorKind.QUOTA_EXHAUSTED,
         )
         self.assertEqual(
             self.provider.classify_error(FreestyleAPIError(502, "bad gateway")),
@@ -671,6 +803,49 @@ class FreestyleProviderTests(unittest.IsolatedAsyncioTestCase):
         net_err.__cause__ = urllib.error.URLError("connection refused")
         self.assertEqual(self.provider.classify_error(net_err), ProviderErrorKind.NETWORK)
         self.assertEqual(self.provider.classify_error(TimeoutError("timed out")), ProviderErrorKind.TIMEOUT)
+
+    async def test_metadata_sanitization_and_proxy_routing(self):
+        long_install_id = "a" * 64
+        handle = await self.provider.create(
+            api_key="fs_test_key",
+            timeout=120,
+            metadata={"installation": long_install_id, "k" * 70: "v"},
+        )
+        sent_meta = self.state.create_payloads[-1]["metadata"]
+        self.assertEqual(sent_meta["installation"], "a" * 63)
+        self.assertIn("k" * 63, sent_meta)
+
+        listed, complete = await self.provider.list_instances(
+            api_key="fs_test_key",
+            metadata={"installation": long_install_id},
+        )
+        self.assertTrue(complete)
+        self.assertEqual([item.sandbox_id for item in listed], [handle.sandbox_id])
+        await self.provider.kill_by_id(api_key="fs_test_key", sandbox_id=handle.sandbox_id)
+
+        # 验证代理路由策略：本地回环绕过代理（无 ProxyHandler），公网未指定代理时继承默认代理，显式代理优先
+        with patch.object(urllib.request, "getproxies", return_value={"https": "http://127.0.0.1:7890"}):
+            loopback_opener = self.provider._build_opener("", "http://127.0.0.1:8080/v5/vms")
+            loopback_proxy_handlers = [
+                h for h in loopback_opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+            ]
+            self.assertEqual(loopback_proxy_handlers, [])
+
+            public_opener = self.provider._build_opener("", "https://api.freestyle.sh/v5/vms")
+            public_proxy_handlers = [
+                h for h in public_opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+            ]
+            self.assertTrue(public_proxy_handlers)
+            self.assertEqual(public_proxy_handlers[0].proxies, {"https": "http://127.0.0.1:7890"})
+
+        explicit_opener = self.provider._build_opener("http://10.0.0.1:8888", "https://api.freestyle.sh/v5/vms")
+        explicit_proxy_handlers = [
+            h for h in explicit_opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+        ]
+        self.assertEqual(
+            explicit_proxy_handlers[0].proxies,
+            {"http": "http://10.0.0.1:8888", "https": "http://10.0.0.1:8888"},
+        )
 
 
 class FreestyleEndToEndPluginTests(unittest.IsolatedAsyncioTestCase):

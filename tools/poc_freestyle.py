@@ -52,6 +52,7 @@ async def run_poc(
     api_key: str,
     base_url: str = "",
     proxy: str = "",
+    template: str = "",
     allow_private_endpoint: bool = False,
     keep_vm: bool = False,
 ) -> dict:
@@ -83,6 +84,7 @@ async def run_poc(
             api_key=api_key,
             timeout=300,
             proxy=proxy,
+            template=template,
             metadata={"purpose": "astrbot_phase1_poc"},
         )
         vm_id = handle.sandbox_id
@@ -199,6 +201,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="HTTP/HTTPS 代理地址（默认读取环境变量 HTTPS_PROXY / HTTP_PROXY）",
     )
     parser.add_argument(
+        "--snapshot",
+        default="",
+        help="可选基础快照或自定义快照标识（例如 freestyle/ubuntu-sm，留空则使用平台默认镜像）",
+    )
+    parser.add_argument(
         "--allow-private-endpoint",
         action="store_true",
         help="允许连接本地或私网端点（仅限本地联调测试环境使用）",
@@ -230,6 +237,7 @@ def main(argv=None) -> int:
             api_key=api_key,
             base_url=base_url,
             proxy=proxy,
+            template=str(args.snapshot or "").strip(),
             allow_private_endpoint=args.allow_private_endpoint,
             keep_vm=args.keep,
         )
