@@ -27,15 +27,12 @@
   <a class="skip-link" href="#main-content">跳到主要内容</a>
 
   <main class="shell" id="main-content" tabindex="-1">
-    <!-- 顶部极简标题与控制栏 -->
+    <!-- 顶部极简标题栏（零多余计数与解释文字） -->
     <header class="page-header">
       <div class="header-main">
         <div class="title-row">
           <h1>云沙箱</h1>
-          <span class="chip chip--primary mono" id="plugin-version">v—</span>
-        </div>
-        <div class="header-meta">
-          <span>同步 <span class="mono" id="last-updated">—</span></span>
+          <span class="header-version mono" id="plugin-version">v—</span>
         </div>
       </div>
 
@@ -80,7 +77,7 @@
       </div>
     </noscript>
 
-    <!-- AstrBot 风格单行下划线主导航（拆开监控、实例、群聊规则、Key 与配额） -->
+    <!-- AstrBot 风格单行下划线主导航 -->
     <div class="nav-tabs" role="tablist" aria-label="控制台视图" id="main-tablist">
       <button class="nav-tab" id="tab-monitor" type="button" role="tab" aria-controls="tabpanel-monitor" aria-selected="true" tabindex="0">
         <span>概览</span>
@@ -97,163 +94,171 @@
         <span>访问控制</span>
         <span class="tab-count mono" id="group-rules-count">0</span>
       </button>
-      <button class="nav-tab" id="tab-settings" type="button" role="tab" aria-controls="tabpanel-settings" aria-selected="false" tabindex="-1"><span>设置</span></button>
+      <button class="nav-tab" id="tab-settings" type="button" role="tab" aria-controls="tabpanel-settings" aria-selected="false" tabindex="-1">
+        <span>设置</span>
+      </button>
     </div>
 
-    <!-- ==================== Tab 1：运行监控 + 独立折叠执行历史 ==================== -->
+    <!-- ==================== Tab 1：概览 ==================== -->
     <div id="tabpanel-monitor" class="overview-page" role="tabpanel" aria-labelledby="tab-monitor" tabindex="0">
-    <dl class="overview-metrics" aria-label="关键指标">
-      <div class="overview-metric">
-        <dt>运行实例</dt>
-        <dd id="overview-running">—</dd>
-        <dd class="overview-metric-note" id="overview-capacity">等待同步</dd>
-      </div>
-      <div class="overview-metric">
-        <dt>可用云服务</dt>
-        <dd id="overview-available-providers">—</dd>
-        <dd class="overview-metric-note" id="overview-credentials">等待同步</dd>
-      </div>
-      <div class="overview-metric">
-        <dt>执行成功率</dt>
-        <dd id="overview-success">—</dd>
-        <dd class="overview-metric-note" id="overview-execution-count">等待同步</dd>
-      </div>
-      <div class="overview-metric">
-        <dt>本月计费用量</dt>
-        <dd id="overview-billed">—</dd>
-        <dd class="overview-metric-note" id="overview-cost">等待同步</dd>
-      </div>
-    </dl>
+      <dl class="overview-metrics" aria-label="关键指标">
+        <div class="overview-metric">
+          <dt>运行实例</dt>
+          <dd id="overview-running">—</dd>
+          <dd class="overview-metric-note" id="overview-capacity">—</dd>
+        </div>
+        <div class="overview-metric">
+          <dt>可用云商</dt>
+          <dd id="overview-available-providers">—</dd>
+          <dd class="overview-metric-note" id="overview-credentials">—</dd>
+        </div>
+        <div class="overview-metric">
+          <dt>执行成功率</dt>
+          <dd id="overview-success">—</dd>
+          <dd class="overview-metric-note" id="overview-execution-count">—</dd>
+        </div>
+        <div class="overview-metric">
+          <dt>本月用量</dt>
+          <dd id="overview-billed">—</dd>
+          <dd class="overview-metric-note" id="overview-cost">—</dd>
+        </div>
+      </dl>
 
-    <div class="overview-columns">
-      <section class="overview-section overview-trend" aria-labelledby="monitor-heading">
-        <div class="overview-heading">
-          <h2 id="monitor-heading">运行趋势</h2>
-          <div class="seg-group" role="group" aria-label="统计时间范围">
-            <button class="seg-btn is-active" id="window-day" type="button" aria-pressed="true">近 24 小时</button>
-            <button class="seg-btn" id="window-week" type="button" aria-pressed="false">近 7 天</button>
+      <div class="overview-main-stack">
+        <section class="overview-section" aria-labelledby="monitor-heading">
+          <div class="overview-heading">
+            <h2 id="monitor-heading">运行趋势</h2>
+            <div class="seg-group" role="group" aria-label="统计时间范围">
+              <button class="seg-btn is-active" id="window-day" type="button" aria-pressed="true">24 小时</button>
+              <button class="seg-btn" id="window-week" type="button" aria-pressed="false">7 天</button>
+            </div>
+            <select hidden id="usage-window" aria-label="统计时间范围">
+              <option value="day" selected>近 24 小时</option>
+              <option value="week">近 7 天</option>
+            </select>
           </div>
-          <select hidden id="usage-window" aria-label="统计时间范围">
-            <option value="day" selected>近 24 小时</option>
-            <option value="week">近 7 天</option>
-          </select>
-        </div>
-        <div class="overview-chart-toolbar">
-          <div class="seg-group" role="group" aria-label="趋势指标">
-            <button class="seg-btn is-active" id="trend-time" type="button" aria-pressed="true">运行与空载</button>
-            <button class="seg-btn" id="trend-calls" type="button" aria-pressed="false">执行次数</button>
-            <button class="seg-btn" id="trend-latency" type="button" aria-pressed="false">执行耗时</button>
+          <div class="overview-chart-toolbar">
+            <div class="seg-group" role="group" aria-label="趋势指标">
+              <button class="seg-btn is-active" id="trend-time" type="button" aria-pressed="true">运行与空载</button>
+              <button class="seg-btn" id="trend-calls" type="button" aria-pressed="false">执行次数</button>
+              <button class="seg-btn" id="trend-latency" type="button" aria-pressed="false">耗时</button>
+            </div>
+            <span id="overview-chart-summary" class="overview-secondary mono"></span>
           </div>
-          <span id="overview-chart-summary" class="overview-secondary"></span>
-        </div>
-        <div id="overview-trend-graph" class="overview-graph" aria-label="趋势数据">
-          <span id="trend-title" hidden></span>
-          <span id="trend-meta" hidden></span>
-          <div class="chart-stage" id="chart-trend"><p class="overview-empty">正在加载趋势</p></div>
-          <div class="chart-foot">
-            <div class="chart-legend" id="trend-legend"></div>
-            <span class="chart-axis-note" id="trend-range-note"></span>
+          <div id="overview-trend-graph" class="overview-graph" aria-label="趋势数据">
+            <span id="trend-title" hidden></span>
+            <span id="trend-meta" hidden></span>
+            <div class="chart-stage" id="chart-trend"><p class="overview-empty">加载中…</p></div>
+            <div class="chart-foot">
+              <div class="chart-legend" id="trend-legend"></div>
+              <span class="chart-axis-note mono" id="trend-range-note"></span>
+            </div>
           </div>
-        </div>
-        <div id="overview-latency-graph" class="overview-graph" aria-label="区间内最近 20 次执行耗时" hidden>
-          <div class="chart-stage" id="chart-latency"></div>
-          <div class="chart-foot">
-            <span id="overview-latency-summary"></span>
-            <span class="chart-axis-note">区间内最近 20 次</span>
-            <span id="latency-meta" hidden></span>
-            <span id="latency-peak" hidden></span>
+          <div id="overview-latency-graph" class="overview-graph" aria-label="近期执行耗时" hidden>
+            <div class="chart-stage" id="chart-latency"></div>
+            <div class="chart-foot">
+              <span id="overview-latency-summary" class="mono"></span>
+              <span class="chart-axis-note">近 20 次</span>
+              <span id="latency-meta" hidden></span>
+              <span id="latency-peak" hidden></span>
+            </div>
           </div>
-        </div>
 
-        <details class="overview-disclosure">
-          <summary>用量明细</summary>
-          <div class="overview-breakdown">
-            <div class="overview-heading">
-              <h3 id="split-title">计费时间构成</h3>
-              <span class="overview-secondary" id="split-total">—</span>
+          <details class="overview-disclosure">
+            <summary>构成与 Key 负载</summary>
+            <div class="overview-breakdown">
+              <div class="overview-heading">
+                <h3 id="split-title">计费构成</h3>
+                <span class="overview-secondary mono" id="split-total">—</span>
+              </div>
+              <div id="split-bar"></div>
+              <div class="chart-legend" id="split-legend"></div>
+              <p class="overview-secondary" id="split-advice" hidden></p>
+              <div class="overview-heading">
+                <h3>Key 负载</h3>
+                <button class="btn btn--text btn--sm" id="goto-keys" type="button">云服务 →</button>
+              </div>
+              <div class="key-load-grid" id="key-load-grid"></div>
             </div>
-            <div id="split-bar"></div>
-            <div class="chart-legend" id="split-legend"></div>
-            <p class="overview-secondary" id="split-advice"></p>
-            <div class="overview-heading">
-              <h3>旧版 E2B Key 负载</h3>
-              <button class="btn btn--text btn--sm" id="goto-keys" type="button">云服务</button>
-            </div>
-            <div class="key-load-grid" id="key-load-grid"></div>
+          </details>
+        </section>
+
+        <section class="overview-section" aria-labelledby="overview-activity-title">
+          <div class="overview-heading">
+            <h2 id="overview-activity-title">近期执行</h2>
+            <span class="overview-secondary" id="overview-activity-range"></span>
           </div>
-        </details>
-      </section>
+          <ul class="overview-recent" id="overview-recent">
+            <li class="overview-empty">加载中…</li>
+          </ul>
+          <details class="overview-disclosure" id="history-panel">
+            <summary>全部历史</summary>
+            <div class="overview-history-body">
+              <search>
+                <form id="history-form" class="history-toolbar" novalidate>
+                  <div class="seg-group" id="history-result-pills" role="group" aria-label="按结果筛选">
+                    <button class="seg-btn is-active" type="button" data-result="" aria-pressed="true">全部</button>
+                    <button class="seg-btn" type="button" data-result="success" aria-pressed="false">成功</button>
+                    <button class="seg-btn" type="button" data-result="timeout" aria-pressed="false">超时</button>
+                    <button class="seg-btn" type="button" data-result="failure" aria-pressed="false">失败</button>
+                  </div>
+                  <select class="sr-only" id="history-result" name="result" aria-label="按结果筛选">
+                    <option value="">全部</option>
+                    <option value="success">成功</option>
+                    <option value="timeout">超时</option>
+                    <option value="failure">失败</option>
+                  </select>
+                  <select class="select" id="history-key" name="key_ref" aria-label="按 Key 筛选">
+                    <option value="">全部 Key</option>
+                  </select>
+                  <input class="text-input mono history-session-input" id="history-session" name="session" type="text" placeholder="会话编号" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="按会话编号筛选">
+                  <button class="btn btn--sm btn--tonal" id="history-search" type="submit">筛选</button>
+                  <button class="btn btn--sm btn--text" id="history-reset" type="button" hidden>重置</button>
+                </form>
+              </search>
+              <div class="table-wrap history-table-wrap">
+                <table class="data-table history-table" aria-label="执行历史">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">结果</th>
+                      <th scope="col">会话</th>
+                      <th scope="col">Key</th>
+                      <th scope="col" class="col-num">耗时</th>
+                    </tr>
+                  </thead>
+                  <tbody id="history-rows"></tbody>
+                </table>
+              </div>
+              <div class="history-pager">
+                <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
+                <span id="history-page" class="page-label mono" aria-live="polite">第 1 页</span>
+                <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
+              </div>
+            </div>
+          </details>
+        </section>
+      </div>
 
       <aside class="overview-aside" aria-label="云服务状态">
         <section class="overview-section" aria-labelledby="overview-providers-title">
           <div class="overview-heading">
-            <h2 id="overview-providers-title">云服务状态</h2>
-            <button class="btn btn--text btn--sm" id="overview-open-services" type="button">管理</button>
+            <h2 id="overview-providers-title">云服务</h2>
+            <button class="btn btn--text btn--sm" id="overview-open-services" type="button">管理 →</button>
           </div>
           <ul class="overview-providers" id="overview-provider-list">
-            <li class="overview-empty">正在加载云服务</li>
+            <li class="overview-empty">加载中…</li>
           </ul>
         </section>
-        <section class="overview-section overview-anomalies" id="health-card" aria-labelledby="health-heading" hidden>
+        <section class="overview-section" id="health-card" aria-labelledby="health-heading" hidden>
           <div class="overview-heading">
-            <h2 id="health-heading">需要留意</h2>
+            <h2 id="health-heading">提醒</h2>
             <span id="health-count" hidden></span>
           </div>
           <ul class="health-list" id="health-list"></ul>
         </section>
       </aside>
     </div>
-
-    <section class="overview-section overview-activity" aria-labelledby="overview-activity-title">
-      <div class="overview-heading">
-        <h2 id="overview-activity-title">近期执行</h2>
-        <span class="overview-secondary" id="overview-activity-range"></span>
-      </div>
-      <ul class="overview-recent" id="overview-recent">
-        <li class="overview-empty">正在加载执行记录</li>
-      </ul>
-      <details class="overview-disclosure" id="history-panel">
-        <summary>全部执行历史</summary>
-        <div class="overview-history-body">
-          <search>
-            <form id="history-form" class="history-toolbar" novalidate>
-              <select class="select" id="history-result" name="result" aria-label="按结果筛选">
-                <option value="">所有结果</option>
-                <option value="success">成功</option>
-                <option value="timeout">超时</option>
-                <option value="failure">失败</option>
-              </select>
-              <select class="select" id="history-key" name="key_ref" aria-label="按 Key 筛选">
-                <option value="">全部 Key</option>
-              </select>
-              <input class="text-input mono history-session-input" id="history-session" name="session" type="text" placeholder="会话编号（24 位）" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" enterkeyhint="search" aria-label="按会话编号筛选">
-              <button class="btn btn--sm btn--tonal" id="history-search" type="submit">筛选</button>
-              <button class="btn btn--sm btn--text" id="history-reset" type="button" hidden>重置</button>
-            </form>
-          </search>
-          <div class="table-wrap history-table-wrap">
-            <table class="data-table history-table" aria-label="执行历史">
-              <thead>
-                <tr>
-                  <th scope="col">时间</th>
-                  <th scope="col">结果</th>
-                  <th scope="col">会话</th>
-                  <th scope="col">Key</th>
-                  <th scope="col" class="col-num">耗时</th>
-                </tr>
-              </thead>
-              <tbody id="history-rows"></tbody>
-            </table>
-          </div>
-          <div class="history-pager">
-            <button class="btn btn--sm btn--text" id="history-prev" type="button" disabled>上一页</button>
-            <span id="history-page" class="page-label mono" aria-live="polite">第 1 页</span>
-            <button class="btn btn--sm btn--text" id="history-next" type="button" disabled>下一页</button>
-          </div>
-        </div>
-      </details>
-    </section>
-  </div>
 
     <!-- ==================== Tab 2：沙箱实例 ==================== -->
     <div id="tabpanel-sessions" class="instances-page" role="tabpanel" aria-labelledby="tab-sessions" hidden>
@@ -263,9 +268,15 @@
             <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
             <input id="session-search" type="search" placeholder="搜索实例、会话或 Key" maxlength="240" autocomplete="off" aria-label="搜索云沙箱实例">
           </label>
-          <select id="provider-filter" class="select" aria-label="按云商筛选"><option value="all">全部云商</option></select>
-          <select id="status-filter" class="select" aria-label="按状态筛选">
-            <option value="all">全部状态</option>
+
+          <div class="seg-group" id="status-pills" role="group" aria-label="按状态筛选">
+            <button class="seg-btn is-active" type="button" data-filter="all" aria-pressed="true">全部</button>
+            <button class="seg-btn" type="button" data-filter="running" aria-pressed="false">运行中</button>
+            <button class="seg-btn" type="button" data-filter="paused" aria-pressed="false">已休眠</button>
+            <button class="seg-btn" type="button" data-filter="pending" aria-pressed="false">待确认</button>
+          </div>
+          <select id="status-filter" class="sr-only" aria-label="按状态筛选">
+            <option value="all">全部</option>
             <option value="running">运行中</option>
             <option value="paused">已休眠</option>
             <option value="starting">唤醒中</option>
@@ -273,13 +284,15 @@
             <option value="pending">唤醒 / 待确认</option>
             <option value="busy">执行中</option>
           </select>
+
+          <select id="provider-filter" class="select" aria-label="按云商筛选"><option value="all">全部云商</option></select>
           <select id="session-sort" class="select" aria-label="排序方式">
             <option value="last_active_desc">最近活跃</option>
             <option value="last_active_asc">最早活跃</option>
             <option value="created_at_desc">最新创建</option>
             <option value="created_at_asc">最早创建</option>
           </select>
-          <button class="btn btn--sm btn--tonal" id="cloud-check" type="button" title="只读核对云端状态，不唤醒休眠沙箱">
+          <button class="btn btn--sm btn--tonal" id="cloud-check" type="button" title="只读核对云端状态">
             <span id="cloud-check-label">核对云端</span>
           </button>
         </div>
@@ -299,18 +312,18 @@
                 <tr role="row">
                   <th scope="col" class="instance-identity">实例 / 会话</th>
                   <th scope="col" class="instance-state">状态</th>
-                  <th scope="col" class="instance-provider">云服务商</th>
+                  <th scope="col" class="instance-provider">云商</th>
                   <th scope="col" class="instance-activity">最近活跃</th>
-                  <th scope="col" class="instance-billed" title="本地记录的近 7 天计费时长，不是云商账单">近 7 天计费</th>
-                  <th scope="col" class="instance-actions"><span class="sr-only">操作</span></th>
+                  <th scope="col" class="instance-billed">近 7 天</th>
+                  <th scope="col" class="instance-actions"><span class="sr-only">详情</span></th>
                 </tr>
               </thead>
               <tbody id="session-list" role="rowgroup"></tbody>
             </table>
           </div>
-          <div class="instance-loading" role="status">正在读取实例…</div>
+          <div class="instance-loading" role="status">读取中…</div>
           <div id="session-empty" class="instance-empty" hidden>
-            <p id="empty-title">暂无云沙箱实例</p>
+            <p id="empty-title">暂无沙箱实例</p>
             <button id="reset-filters" class="btn btn--sm btn--tonal" type="button" hidden>重置筛选</button>
           </div>
         </div>
@@ -331,23 +344,22 @@
         </nav>
       </section>
 
-      <dialog id="session-detail" class="instance-detail" aria-labelledby="session-detail-title">
+      <dialog id="session-detail" class="instance-detail" closedby="any" aria-labelledby="session-detail-title">
         <div class="instance-detail-layout">
           <header class="instance-detail-head">
-            <div><p class="instance-secondary">沙箱实例</p><h2 id="session-detail-title"></h2></div>
-            <button class="btn btn--sm btn--text" type="button" id="session-detail-close" autofocus aria-label="关闭实例详情">关闭</button>
+            <div><h2 id="session-detail-title" class="mono"></h2></div>
+            <button class="btn btn--sm btn--text btn--icon" type="button" id="session-detail-close" autofocus aria-label="关闭">✕</button>
           </header>
           <div class="instance-detail-scroll" id="session-detail-scroller">
-            <p id="session-detail-stale" class="instance-warning" role="status" hidden>实例已结束或已更换，以下仅保留该会话的历史记录</p>
+            <p id="session-detail-stale" class="instance-warning" role="status" hidden>实例已结束或已更换</p>
             <div id="session-detail-summary">
               <section class="instance-detail-section" aria-labelledby="session-detail-life-title">
                 <h3 id="session-detail-life-title">生命周期</h3>
                 <div id="session-detail-status"></div>
                 <div id="session-detail-lifecycle"></div>
-                <p class="instance-secondary">计费时长按本地运行记录估算，实际费用以云服务商账单为准</p>
               </section>
               <section class="instance-detail-section" aria-labelledby="session-detail-binding-title">
-                <h3 id="session-detail-binding-title">会话与凭据</h3>
+                <h3 id="session-detail-binding-title">连接信息</h3>
                 <div id="session-detail-binding"></div>
               </section>
               <section class="instance-detail-section" aria-labelledby="session-detail-files-title">
@@ -357,20 +369,19 @@
             </div>
             <section class="instance-detail-section" aria-labelledby="session-detail-history-title">
               <h3 id="session-detail-history-title">会话执行记录</h3>
-              <p class="instance-secondary">包含同一会话之前的实例</p>
               <p id="session-detail-history-empty" class="instance-secondary" role="status"></p>
               <button id="session-detail-history-retry" class="btn btn--sm btn--text" type="button" hidden>重试</button>
               <ul id="session-detail-history" class="instance-history"></ul>
               <div class="instance-history-pages">
                 <button id="session-detail-history-prev" class="btn btn--sm btn--text" type="button" disabled>上一页</button>
-                <span id="session-detail-history-page" class="instance-secondary"></span>
+                <span id="session-detail-history-page" class="instance-secondary mono"></span>
                 <button id="session-detail-history-next" class="btn btn--sm btn--text" type="button" disabled>下一页</button>
               </div>
             </section>
           </div>
           <footer id="session-detail-actions" class="instance-detail-actions">
             <p id="session-detail-blocked" class="instance-warning" role="status" hidden></p>
-            <button class="btn btn--sm btn--text" type="button" id="session-detail-copy">复制实例 ID</button>
+            <button class="btn btn--sm btn--text" type="button" id="session-detail-copy">复制 ID</button>
             <button class="btn btn--sm btn--tonal" type="button" id="session-detail-pause">休眠</button>
             <button class="btn btn--sm btn--tonal-danger" type="button" id="session-detail-kill">销毁</button>
           </footer>
@@ -378,102 +389,68 @@
       </dialog>
     </div>
 
-    <!-- ==================== Tab 3：群聊规则（独立页签 + 快捷选群 + 弹窗编辑） ==================== -->
-    <div id="tabpanel-groups" role="tabpanel" aria-labelledby="tab-groups" hidden>
-      <section class="native-panel" aria-labelledby="access-default-heading">
-        <div class="native-panel-head"><h2 id="access-default-heading">全局默认策略</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="access" disabled>编辑配置</button></div>
-        <div class="access-default-grid">
-          <div>
+    <!-- ==================== Tab 3：云服务（方案 A：卡片平铺 · 供应商即池） ==================== -->
+    <div id="tabpanel-keys" class="cloud-page" role="tabpanel" aria-labelledby="tab-keys" hidden>
+      <div class="cloud-page-head">
+        <h2 id="cloud-services-title">云服务</h2>
+        <button class="btn btn--sm btn--flat" id="provider-add-btn" type="button" disabled>+ 添加 Key</button>
+      </div>
+      <div id="cloud-empty-state" class="cloud-empty-state" role="status">
+        <span id="cloud-empty-text">读取中…</span>
+        <button class="btn btn--sm btn--flat" id="cloud-empty-add-btn" type="button" hidden>+ 添加 Key</button>
+      </div>
+      <div id="cloud-provider-cards" class="cloud-cards" hidden></div>
+      <div id="cloud-legacy-storage" hidden>
+        <span id="key-count"></span>
+        <div id="key-list"></div>
+      </div>
+    </div>
 
+    <!-- ==================== Tab 4：访问控制 ==================== -->
+    <div id="tabpanel-groups" class="access-stack" role="tabpanel" aria-labelledby="tab-groups" hidden>
+      <section class="native-panel" aria-labelledby="access-default-heading">
+        <div class="native-panel-head">
+          <h2 id="access-default-heading">全局默认策略</h2>
+          <button type="button" class="btn btn--tonal btn--sm" data-edit-config="access" disabled>编辑</button>
+        </div>
+        <div class="access-columns">
+          <div class="access-col">
             <dl class="console-list">
               <div><dt>访问权限</dt><dd id="access-admission">—</dd></div>
               <div><dt>群聊沙箱</dt><dd id="access-isolation">—</dd></div>
-              <div><dt>全局日运行时长</dt><dd id="access-global-runtime">—</dd></div>
+              <div><dt>全局日时长</dt><dd class="mono" id="access-global-runtime">—</dd></div>
+              <div><dt>个人 / 群聊冷却</dt><dd class="mono" id="access-cooldown-pair">—</dd></div>
             </dl>
-            <p id="access-whitelist-warning" class="console-warning" hidden>白名单已开启，但还没有允许的用户</p>
           </div>
-          <details class="access-limits">
-            <summary>使用限制</summary>
+          <div class="access-col">
             <dl class="console-list">
-              <div><dt>个人调用</dt><dd id="access-user-calls">—</dd></div>
-              <div><dt>群聊调用</dt><dd id="access-group-calls">—</dd></div>
-              <div><dt>个人日运行时长</dt><dd id="access-user-runtime">—</dd></div>
-              <div><dt>群聊日运行时长</dt><dd id="access-group-runtime">—</dd></div>
-              <div><dt>个人冷却</dt><dd id="access-user-cooldown">—</dd></div>
-              <div><dt>群聊冷却</dt><dd id="access-group-cooldown">—</dd></div>
+              <div><dt>个人日调用</dt><dd class="mono" id="access-user-calls">—</dd></div>
+              <div><dt>群聊日调用</dt><dd class="mono" id="access-group-calls">—</dd></div>
+              <div><dt>个人日时长</dt><dd class="mono" id="access-user-runtime">—</dd></div>
+              <div><dt>群聊日时长</dt><dd class="mono" id="access-group-runtime">—</dd></div>
             </dl>
-          </details>
+          </div>
         </div>
+        <p id="access-whitelist-warning" class="console-warning" hidden>白名单已开启，当前没有允许的用户</p>
       </section>
+
       <section class="native-panel" aria-labelledby="groups-heading">
         <div class="native-panel-head">
           <h2 id="groups-heading">群聊例外</h2>
-          <button class="btn btn--flat" id="group-add-btn" type="button" disabled>添加规则</button>
+          <button class="btn btn--sm btn--flat" id="group-add-btn" type="button" disabled>+ 添加规则</button>
         </div>
-        <ul id="group-rules" class="management-list" aria-live="polite"><li class="muted small">正在加载规则…</li></ul>
+        <ul id="group-rules" class="management-list" aria-live="polite"><li class="muted small">加载中…</li></ul>
       </section>
     </div>
 
-    <!-- ==================== Tab 4：云商与密钥（零废话 Master-Detail 多云工作台） ==================== -->
-<div id="tabpanel-keys" class="cloud-page" role="tabpanel" aria-labelledby="tab-keys" hidden>
-  <div class="cloud-page-head">
-    <div class="cloud-heading">
-      <h2 id="cloud-services-title">云服务商</h2>
-      <span class="cloud-meta" id="pool-summary" aria-live="polite"></span>
-    </div>
-    <div class="head-right"><button class="btn btn--text btn--sm" id="cloud-routing-shortcut" type="button">全局调度</button>
-    <button class="btn btn--sm btn--flat" id="provider-add-btn" type="button" disabled>＋ 添加服务商</button>
-    </div>
-  </div>
-  <div id="cloud-empty-state" class="cloud-empty-state" role="status">正在读取云服务配置…</div>
-  <div class="cloud-workbench" id="provider-workbench" hidden>
-    <aside class="cloud-catalog" aria-label="已配置服务商">
-      <div id="provider-master-list" class="cloud-catalog-list"></div>
-      <label class="cloud-provider-picker" for="cloud-provider-select">
-        <span>服务商</span>
-        <select id="cloud-provider-select" class="select" disabled>
-          <option value="">加载中…</option>
-        </select>
-      </label>
-    </aside>
-
-    <section class="cloud-detail" id="cloud-provider-detail" aria-labelledby="provider-detail-title" aria-busy="true">
-      <div class="cloud-detail-head">
-        <div>
-          <h3 id="provider-detail-title">服务商详情</h3>
-          <p class="cloud-meta" id="provider-detail-status"></p>
-        </div>
-        <button class="btn btn--sm btn--tonal" id="account-add-btn" type="button" disabled>添加账号</button>
-      </div>
-      <details class="cloud-tech" id="cloud-provider-tech" hidden>
-        <summary>服务商设置</summary>
-        <div class="cloud-tech-content">
-          <label class="cloud-tech-row">
-            <span class="cloud-meta">调度状态</span>
-            <select id="provider-state-select" class="select" disabled>
-              <option value="enabled">允许分配</option>
-              <option value="draining">停止新分配</option>
-              <option value="disabled">停用</option>
-            </select>
-          </label>
-          <p class="cloud-meta" id="provider-detail-hint"></p>
-          <div id="provider-detail-caps"></div>
-        </div>
-      </details>
-      <div id="account-list" class="cloud-accounts"><p class="cloud-empty">正在加载账号…</p></div>
-    </section>
-  </div>
-  <div id="cloud-legacy-storage" hidden>
-    <div id="legacy-key-section" class="cloud-legacy-credentials">
-      <div class="cloud-key-heading"><h4 id="keys-heading">API Key</h4><span id="key-count" class="cloud-meta"></span></div>
-      <div id="key-list" class="key-list"></div>
-    </div>
-  </div>
-</div>
+    <!-- ==================== Tab 5：设置（2×2 极简卡片，无全局调度废话） ==================== -->
     <div id="tabpanel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <div class="native-settings-grid">
         <section class="native-panel" aria-labelledby="capacity-heading">
-          <div class="native-panel-head"><h2 id="capacity-heading">运行与生命周期</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="runtime" disabled>编辑配置</button></div>
+          <div class="native-panel-head">
+            <h2 id="capacity-heading">运行与并发</h2>
+            <button type="button" class="btn btn--tonal btn--sm" data-edit-config="runtime" disabled>编辑</button>
+          </div>
           <dl class="console-list">
             <div><dt>并发占用 / 上限</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
             <div><dt>排队 / 上限</dt><dd class="mono" id="capacity-queue">—</dd></div>
@@ -482,62 +459,63 @@
           </dl>
           <p id="capacity-pending" class="console-warning" role="status" hidden></p>
         </section>
+
         <section class="native-panel" aria-labelledby="settings-usage-heading">
-          <div class="native-panel-head"><h2 id="settings-usage-heading">用量与预算</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="usage" disabled>编辑配置</button></div>
+          <div class="native-panel-head">
+            <h2 id="settings-usage-heading">用量与预算</h2>
+            <button type="button" class="btn btn--tonal btn--sm" data-edit-config="usage" disabled>编辑</button>
+          </div>
           <dl class="console-list">
             <div><dt>本月计费时长</dt><dd class="mono" id="settings-billed">—</dd></div>
-            <div><dt>本月费用 <span class="native-tag" title="按本地计量估算，以云商账单为准" tabindex="0">估算</span></dt><dd class="mono" id="settings-estimate">—</dd></div>
+            <div><dt>本月估算</dt><dd class="mono" id="settings-estimate">—</dd></div>
             <div><dt>月预算</dt><dd class="mono" id="settings-budget">—</dd></div>
-            <div><dt>费率</dt><dd id="settings-rate">—</dd></div>
+            <div><dt>估算费率</dt><dd id="settings-rate">—</dd></div>
           </dl>
         </section>
+
         <section class="native-panel" aria-labelledby="settings-files-heading">
-          <div class="native-panel-head"><h2 id="settings-files-heading">文件与输出</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="files" disabled>编辑配置</button></div>
+          <div class="native-panel-head">
+            <h2 id="settings-files-heading">文件与保留</h2>
+            <button type="button" class="btn btn--tonal btn--sm" data-edit-config="files" disabled>编辑</button>
+          </div>
           <dl class="console-list">
             <div><dt>上传上限</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
             <div><dt>回传上限</dt><dd class="mono" id="policy-return-limit">—</dd></div>
-            <div><dt>导出缓存保留</dt><dd class="mono" id="settings-file-retention">—</dd></div>
-            <div><dt>执行历史保留</dt><dd class="mono" id="settings-history-days">—</dd></div>
+            <div><dt>导出缓存</dt><dd class="mono" id="settings-file-retention">—</dd></div>
+            <div><dt>执行历史</dt><dd class="mono" id="settings-history-days">—</dd></div>
           </dl>
         </section>
+
         <section class="native-panel" aria-labelledby="settings-diag-heading">
-          <div class="native-panel-head"><h2 id="settings-diag-heading">诊断与维护</h2><button class="btn btn--tonal btn--sm" id="export-diagnostics" type="button"><span id="export-diagnostics-label">导出 JSON</span></button></div>
+          <div class="native-panel-head">
+            <h2 id="settings-diag-heading">系统与诊断</h2>
+            <button class="btn btn--tonal btn--sm" id="export-diagnostics" type="button">
+              <span id="export-diagnostics-label">导出诊断</span>
+            </button>
+          </div>
           <dl class="console-list">
-            <div><dt>同步方式</dt><dd><label class="sync-inline" id="poll-pill" for="auto-refresh" title="每 10 秒同步一次">
-              <input id="auto-refresh" type="checkbox" checked><span class="sync-dot" aria-hidden="true"></span><span id="poll-state">准备中</span>
-            </label></dd></div>
+            <div>
+              <dt>自动同步</dt>
+              <dd>
+                <label class="sync-inline" id="poll-pill" for="auto-refresh">
+                  <span class="sync-dot" aria-hidden="true"></span>
+                  <span id="poll-state">连接中</span>
+                  <input id="auto-refresh" class="native-switch" type="checkbox" role="switch" checked>
+                </label>
+              </dd>
+            </div>
             <div><dt>运行时长</dt><dd class="mono" id="plugin-uptime">—</dd></div>
+            <div><dt>最近同步</dt><dd class="mono" id="last-updated">—</dd></div>
           </dl>
-        </section>
-        <section class="cloud-routing native-panel" id="routing-bar" aria-labelledby="cloud-routing-title">
-  <div class="cloud-heading"><h2 id="cloud-routing-title">全局调度</h2></div>
-  <div class="cloud-routing-controls">
-    <label class="cloud-strategy">
-      <span>策略</span>
-      <select id="routing-strategy" class="select">
-        <option value="free_first">免费优先</option>
-        <option value="priority">优先级</option>
-        <option value="round_robin">轮询均衡</option>
-        <option value="least_loaded">最少负载</option>
-      </select>
-    </label>
-    <label class="routing-toggle" for="routing-paid-fallback">
-      <input id="routing-paid-fallback" type="checkbox">
-      <span>允许付费回退</span>
-    </label>
-    <div class="cloud-routing-actions">
-      <button class="btn btn--sm btn--flat" id="routing-save" type="button" disabled>保存策略</button>
-      <button class="btn btn--sm btn--text" id="routing-simulate" type="button" disabled>试算</button>
-    </div>
-  </div>
-  <p class="cloud-fee-note" id="routing-fee-note" hidden>免费账号不可用时，可能调度付费账号并产生费用。</p>
-  <div class="routing-preview cloud-simulation" id="routing-preview" role="status" aria-live="polite" hidden></div>
-</section>
-        <section class="native-panel" aria-labelledby="settings-ext-heading">
-          <div class="native-panel-head"><h2 id="settings-ext-heading">扩展管理</h2></div>
-          <div id="extension-list" class="ext-list"></div>
         </section>
       </div>
+
+      <section class="native-panel native-settings-ext" id="settings-ext-section" aria-labelledby="settings-ext-heading" hidden>
+        <div class="native-panel-head">
+          <h2 id="settings-ext-heading">第三方扩展</h2>
+        </div>
+        <div id="extension-list" class="ext-list"></div>
+      </section>
     </div>
   </main>
 
@@ -552,12 +530,12 @@
       <dl class="dialog-target">
         <div><dt>来源</dt><dd id="confirm-session"></dd></div>
         <div><dt>沙箱 ID</dt><dd class="mono" id="confirm-sandbox"></dd></div>
-        <div><dt>绑定 Key</dt><dd id="confirm-key"></dd></div>
+        <div><dt>Key</dt><dd id="confirm-key"></dd></div>
       </dl>
 
       <label class="dialog-check" id="pause-ack-label" for="pause-ack">
         <input id="pause-ack" type="checkbox">
-        <span>确认休眠（停止计费并释放槽位）</span>
+        <span>确认休眠</span>
       </label>
 
       <div class="dialog-field" id="kill-input-label" hidden>
@@ -572,72 +550,79 @@
       <p id="action-feedback" class="dialog-feedback" role="status" aria-live="polite"></p>
 
       <div class="dialog-actions">
-        <button id="cancel-action" class="btn btn--text btn--pill" type="button">取消</button>
-        <button id="confirm-action" class="btn btn--flat btn--pill" type="button" disabled>确认</button>
+        <button id="cancel-action" class="btn btn--text" type="button">取消</button>
+        <button id="confirm-action" class="btn btn--flat" type="button" disabled>确认</button>
       </div>
     </div>
   </dialog>
 
-  <!-- 弹窗 2：添加 / 编辑群聊规则 -->
-  <dialog id="group-dialog" closedby="closerequest" aria-labelledby="group-dialog-title">
+  <!-- 弹窗 2：添加 / 编辑群聊规则（全分段胶囊 + 定制下拉） -->
+  <dialog id="group-dialog" closedby="any" aria-labelledby="group-dialog-title">
     <form id="group-form" class="dialog-body" novalidate>
       <div class="dialog-header">
         <h2 id="group-dialog-title">群聊规则</h2>
-        <button id="group-dialog-close" class="btn btn--text btn--sm" type="button">关闭</button>
+        <button id="group-dialog-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
       </div>
 
       <div class="form-field">
-        <label for="group-search">查找已知群聊</label>
-        <input id="group-search" class="text-input" type="search" aria-controls="group-known" placeholder="搜索名称、群号或平台" autocomplete="off">
-        <select class="select" id="group-known" name="known" aria-label="匹配的群聊">
-          <option value="">选择群聊或手动填写</option>
+        <label for="group-search">群聊</label>
+        <input id="group-search" class="text-input" type="search" aria-controls="group-known" placeholder="搜索已知群聊或下方手填" autocomplete="off">
+        <select class="select" id="group-known" name="known" aria-label="匹配群聊">
+          <option value="">选择已知群聊</option>
         </select>
         <p id="group-known-feedback" class="muted small" aria-live="polite" hidden></p>
       </div>
 
       <div class="form-row-2">
         <div class="form-field">
-          <label for="group-platform">平台 ID</label>
-          <input class="text-input mono" id="group-platform" name="platform" type="text" list="group-platform-list" maxlength="80" placeholder="如 default" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
+          <label for="group-platform">平台</label>
+          <input class="text-input mono" id="group-platform" name="platform" type="text" list="group-platform-list" maxlength="80" placeholder="default" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="next">
           <datalist id="group-platform-list"></datalist>
         </div>
         <div class="form-field">
           <label for="group-name">群号</label>
-          <input class="text-input mono" id="group-name" name="group_name" type="text" maxlength="160" placeholder="填写群号" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
+          <input class="text-input mono" id="group-name" name="group_name" type="text" maxlength="160" placeholder="群号" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done">
         </div>
       </div>
 
-      <div class="form-row-2">
-        <div class="form-field">
-          <label for="group-scope">沙箱隔离</label>
-          <select class="select" id="group-scope" name="scope">
-            <option value="inherit">跟随全局</option>
-            <option value="session">全群共享</option>
-            <option value="group_member">成员独立</option>
-            <option value="disabled">禁用沙箱</option>
-          </select>
+      <div class="form-field">
+        <span class="form-field-label">沙箱隔离</span>
+        <div class="seg-group seg-group--stretch" id="group-scope-seg" role="group" aria-label="沙箱隔离">
+          <button class="seg-btn is-active" type="button" data-val="inherit" aria-pressed="true">默认</button>
+          <button class="seg-btn" type="button" data-val="session" aria-pressed="false">全群共享</button>
+          <button class="seg-btn" type="button" data-val="group_member" aria-pressed="false">成员独立</button>
+          <button class="seg-btn" type="button" data-val="disabled" aria-pressed="false">禁用</button>
         </div>
-        <div class="form-field" id="group-admission-field">
-          <label for="group-admission">用户准入</label>
-          <select class="select" id="group-admission" name="admission">
-            <option value="inherit">跟随白名单</option>
-            <option value="all">允许全群</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="form-field" id="group-policy-field">
-        <label for="group-provider-policy">云商路由</label>
-        <select class="select" id="group-provider-policy" name="provider_policy">
-          <option value="">跟随全局调度</option>
+        <select class="sr-only" id="group-scope" name="scope" aria-label="沙箱隔离">
+          <option value="inherit">跟随全局</option>
+          <option value="session">全群共享</option>
+          <option value="group_member">成员独立</option>
+          <option value="disabled">禁用沙箱</option>
         </select>
       </div>
 
-      <p class="rule-effect" id="group-effect-preview" aria-live="polite"></p>
+      <div class="form-field" id="group-admission-field">
+        <span class="form-field-label">用户准入</span>
+        <div class="seg-group seg-group--stretch" id="group-admission-seg" role="group" aria-label="用户准入">
+          <button class="seg-btn is-active" type="button" data-val="inherit" aria-pressed="true">跟随白名单</button>
+          <button class="seg-btn" type="button" data-val="all" aria-pressed="false">允许全群</button>
+        </div>
+        <select class="sr-only" id="group-admission" name="admission" aria-label="用户准入">
+          <option value="inherit">跟随白名单</option>
+          <option value="all">允许全群</option>
+        </select>
+      </div>
+
+      <div class="form-field" id="group-policy-field">
+        <label for="group-provider-policy">指定云商</label>
+        <select class="select" id="group-provider-policy" name="provider_policy">
+          <option value="">自动选择</option>
+        </select>
+      </div>
 
       <div class="dialog-actions">
-        <button id="group-cancel" class="btn btn--text btn--pill" type="button">取消</button>
-        <button id="group-save" class="btn btn--flat btn--pill" type="submit">保存</button>
+        <button id="group-cancel" class="btn btn--text" type="button">取消</button>
+        <button id="group-save" class="btn btn--flat" type="submit">保存</button>
       </div>
     </form>
   </dialog>
@@ -651,86 +636,92 @@
       <p id="management-confirm-message" class="dialog-desc"></p>
       <dl id="management-confirm-meta" class="dialog-target" hidden></dl>
       <div class="dialog-actions">
-        <button id="management-cancel" class="btn btn--text btn--pill" value="cancel" type="submit" autofocus>取消</button>
-        <button id="management-approve" class="btn btn--flat btn--pill" value="confirm" type="submit">确认</button>
+        <button id="management-cancel" class="btn btn--text" value="cancel" type="submit" autofocus>取消</button>
+        <button id="management-approve" class="btn btn--flat" value="confirm" type="submit">确认</button>
       </div>
     </form>
   </dialog>
 
-  <!-- 弹窗 4：新增 / 编辑云商账号 -->
-  <dialog id="account-dialog" closedby="closerequest" aria-labelledby="account-dialog-title">
-    <form id="account-form" class="dialog-body" novalidate>
+  <!-- 弹窗 4：方案 A 极简添加 Key（支持多行批量粘贴 + 图标网格选云商） -->
+  <dialog id="key-add-dialog" closedby="any" aria-labelledby="key-add-title">
+    <form id="key-add-form" class="dialog-body" novalidate>
       <div class="dialog-header">
-        <h2 id="account-dialog-title">账号配置</h2>
-        <button id="account-dialog-close" class="btn btn--text btn--sm" type="button">关闭</button>
-      </div>
-      <input id="account-id" type="hidden">
-      <input id="account-provider-id" type="hidden">
-
-      <div class="form-row-2">
-        <div class="form-field">
-          <label for="account-alias">账号名称</label>
-          <input class="text-input" id="account-alias" type="text" maxlength="60" placeholder="如 Freestyle 免费号" autocomplete="off">
-        </div>
-        <div class="form-field">
-          <label for="account-priority">优先级 (1 最高)</label>
-          <input class="text-input mono" id="account-priority" type="number" min="1" max="9999" value="50">
-        </div>
+        <h2 id="key-add-title">添加 API Key</h2>
+        <button id="key-add-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
       </div>
 
-      <div class="form-row-2">
-        <div class="form-field">
-          <label for="account-lane">资费属性</label>
-          <select class="select" id="account-lane">
-            <option value="free">免费层 (free)</option>
-            <option value="paid">付费号 (paid)</option>
-          </select>
-        </div>
-        <div class="form-field">
-          <label for="account-state">初始状态</label>
-          <select class="select" id="account-state">
-            <option value="enabled">启用</option>
-            <option value="draining">停新</option>
-            <option value="disabled">停用</option>
-          </select>
-        </div>
+      <div class="form-field" id="key-add-provider-wrap">
+        <span class="form-field-label">云商</span>
+        <div id="key-add-provider-grid" class="provider-picker-grid"></div>
       </div>
 
-      <div class="form-row-2" id="account-secret-row">
-        <div class="form-field">
-          <label for="account-apikey">API Key / Token</label>
-          <input class="text-input mono" id="account-apikey" type="password" maxlength="512" autocomplete="new-password">
-        </div>
-        <div class="form-field">
-          <label for="account-key-alias">密钥备注</label>
-          <input class="text-input" id="account-key-alias" type="text" maxlength="40" placeholder="可选" autocomplete="off">
-        </div>
+      <div class="form-field">
+        <label for="key-add-secrets">API Key</label>
+        <textarea class="textarea-input mono" id="key-add-secrets" rows="3" placeholder="粘贴 Key，多把可换行" autocomplete="off" spellcheck="false"></textarea>
       </div>
 
-      <div id="account-extra-options" class="form-stack"></div>
+      <div class="form-field">
+        <label for="key-add-alias">名称</label>
+        <input class="text-input" id="key-add-alias" type="text" maxlength="40" placeholder="可选" autocomplete="off">
+      </div>
+
+      <div id="key-add-required-opts" class="form-stack" hidden></div>
 
       <div class="dialog-actions">
-        <button id="account-cancel" class="btn btn--text btn--pill" type="button">取消</button>
-        <button id="account-save" class="btn btn--flat btn--pill" type="submit">保存</button>
+        <button id="key-add-cancel" class="btn btn--text" type="button">取消</button>
+        <button id="key-add-submit" class="btn btn--flat" type="submit">保存</button>
       </div>
     </form>
   </dialog>
 
-  <!-- 弹窗 5：单值快捷输入（校准额度 / 追加凭据） -->
-  <dialog id="input-modal" closedby="closerequest" aria-labelledby="input-modal-title">
+  <!-- 弹窗 5：云商连接设置（剥离低频端点/镜像/高级选项） -->
+  <dialog id="provider-settings-dialog" closedby="any" aria-labelledby="provider-settings-title">
+    <form id="provider-settings-form" class="dialog-body" novalidate>
+      <div class="dialog-header">
+        <h2 id="provider-settings-title">连接设置</h2>
+        <button id="provider-settings-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div id="provider-settings-fields" class="form-stack"></div>
+      <div class="dialog-actions">
+        <button id="provider-settings-cancel" class="btn btn--text" type="button">取消</button>
+        <button id="provider-settings-save" class="btn btn--flat" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 6：单值快捷输入（改名 / 校准额度） -->
+  <dialog id="input-modal" closedby="any" aria-labelledby="input-modal-title">
     <form id="input-modal-form" class="dialog-body" novalidate>
       <div class="dialog-header">
-        <h2 id="input-modal-title">输入参数</h2>
+        <h2 id="input-modal-title">编辑</h2>
+        <button id="input-modal-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="form-field">
-        <input class="text-input mono" id="input-modal-value" type="text" maxlength="512" autocomplete="off">
-      </div>
-      <div class="form-field">
-        <input class="text-input" id="input-modal-extra" type="text" maxlength="40" placeholder="可选密钥备注" autocomplete="off" hidden>
+        <input class="text-input mono" id="input-modal-value" type="text" maxlength="120" autocomplete="off">
       </div>
       <div class="dialog-actions">
-        <button id="input-modal-cancel" class="btn btn--text btn--pill" type="button">取消</button>
-        <button id="input-modal-submit" class="btn btn--flat btn--pill" type="submit">确认</button>
+        <button id="input-modal-cancel" class="btn btn--text" type="button">取消</button>
+        <button id="input-modal-submit" class="btn btn--flat" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 弹窗 7：插件配置编辑 -->
+  <dialog id="panel-config-dialog" class="native-config-dialog" closedby="closerequest" aria-labelledby="panel-config-title">
+    <form class="dialog-body" id="panel-config-form">
+      <div class="dialog-header">
+        <h2 id="panel-config-title">编辑配置</h2>
+        <button type="button" id="panel-config-close" class="btn btn--text btn--icon" aria-label="关闭">✕</button>
+      </div>
+      <div class="native-config-fields" id="panel-config-fields"></div>
+      <label id="panel-config-risk" class="native-config-risk" hidden>
+        <input id="panel-config-ack" type="checkbox">
+        <span id="panel-config-risk-text"></span>
+      </label>
+      <p id="panel-config-error" class="native-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="panel-config-cancel" type="button" class="btn btn--text">取消</button>
+        <button id="panel-config-save" type="submit" class="btn btn--flat" disabled>保存</button>
       </div>
     </form>
   </dialog>
@@ -773,29 +764,5 @@
       <path d="M17 6l3 3"/>
     </svg>
   </template>
-<dialog id="cloud-preset-dialog" closedby="closerequest" aria-labelledby="cloud-preset-title">
-  <div class="dialog-body">
-    <header class="cloud-preset-head">
-      <h2 id="cloud-preset-title">选择服务商</h2>
-      <input class="text-input" type="search" id="cloud-preset-search" aria-label="搜索服务商" placeholder="搜索服务商" autocomplete="off">
-      <button type="button" class="btn btn--text btn--sm" id="cloud-preset-close" aria-label="关闭">关闭</button>
-    </header>
-    <div class="cloud-preset-grid" id="cloud-preset-list"></div>
-    <p class="cloud-meta" id="cloud-preset-empty" role="status" hidden>未找到匹配的服务商</p>
-  </div>
-</dialog>
-  <dialog id="panel-config-dialog" class="native-config-dialog" aria-labelledby="panel-config-title">
-    <form class="dialog-body" id="panel-config-form">
-      <div class="dialog-header"><h2 id="panel-config-title">编辑配置</h2><button type="button" id="panel-config-close" class="btn btn--text btn--sm">关闭</button></div>
-      <div class="native-config-fields" id="panel-config-fields"></div>
-      <p class="console-note" id="panel-config-note" hidden></p>
-      <label id="panel-config-risk" class="native-config-risk" hidden><input id="panel-config-ack" type="checkbox"><span id="panel-config-risk-text"></span></label>
-      <p id="panel-config-error" class="native-error" role="alert" hidden></p>
-      <div class="dialog-actions">
-        <button id="panel-config-cancel" type="button" class="btn btn--text">取消</button>
-        <button id="panel-config-save" type="submit" class="btn btn--tonal" disabled>保存</button>
-      </div>
-    </form>
-  </dialog>
 </body>
 </html>

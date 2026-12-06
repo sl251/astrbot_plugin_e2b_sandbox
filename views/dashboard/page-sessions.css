@@ -1,17 +1,22 @@
-/* Instance inventory, adaptive list and modal detail drawer. */
+/* 沙箱实例页 — 极简状态胶囊筛选 + 自适应表格 + 侧滑详情抽屉 */
 .instances-page { min-width: 0; }
 .instances-surface {
-  min-width: 0; overflow: hidden;
-  border: 1px solid var(--border); border-radius: var(--radius-card);
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
   background: var(--surface);
 }
 .instances-toolbar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-  padding: 10px 16px; border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
 }
-.instances-toolbar .search-field { flex: 1 1 200px; min-width: 170px; max-width: none; }
-.instances-toolbar .select { min-width: 110px; max-width: 180px; }
-.instances-toolbar #cloud-check { min-height: var(--control-height); }
+.instances-toolbar .search-field { flex: 1 1 180px; min-width: 150px; }
+.instances-toolbar .select { min-width: 108px; max-width: 168px; }
 .instances-surface:not([data-inventory="ready"]) .instances-toolbar > :not(#cloud-check),
 .instances-surface:not([data-inventory="ready"]) .instances-pagination,
 .instances-surface[data-adjust-page-size="false"] .instances-pagination #page-size,
@@ -20,87 +25,117 @@
 }
 .instances-surface[data-inventory="empty"] .instances-toolbar { border-bottom: 0; }
 .instances-toolbar #cloud-check { margin-inline-start: auto; white-space: nowrap; }
-.instances-page .cloud-drawer { padding-inline: 16px; }
+
 .instances-table { table-layout: fixed; }
-.instances-table :is(th, td) { padding: 7px 12px; }
-.instances-table th { height: 34px; font-weight: 550; background: var(--surface); }
+.instances-table :is(th, td) { padding: 9px 12px; }
+.instances-table th { height: 34px; font-weight: 550; background: var(--surface-subtle); }
 .instances-table .instance-row { cursor: pointer; }
 .instances-table .instance-row:focus-within td { background: var(--hover); }
-.instances-table .instance-identity { width: 34%; padding-inline-start: 16px; }
-.instances-table .instance-state { width: 15%; }
-.instances-table .instance-provider { width: 17%; overflow-wrap: anywhere; }
+.instances-table .instance-identity { width: 35%; padding-inline-start: 16px; }
+.instances-table .instance-state { width: 16%; }
+.instances-table .instance-provider { width: 16%; overflow-wrap: anywhere; }
 .instances-table .instance-activity { width: 14%; }
 .instances-table .instance-billed { width: 13%; }
-.instances-table .instance-actions { width: 34px; padding-inline-end: 14px; text-align: right; }
+.instances-table .instance-actions { width: 32px; padding-inline-end: 14px; text-align: right; }
+
 .instance-chevron {
-  display: inline-block; width: 7px; height: 7px; margin-inline-end: 2px;
-  border-block-start: 1px solid currentColor; border-inline-end: 1px solid currentColor;
-  transform: rotate(45deg); color: var(--muted);
+  display: inline-block; width: 6px; height: 6px;
+  border-block-start: 1.5px solid currentColor; border-inline-end: 1.5px solid currentColor;
+  transform: rotate(45deg); color: var(--subtle);
 }
-.instance-row:hover .instance-chevron, .instance-row:focus-within .instance-chevron { color: var(--primary-ink); }
+.instance-row:hover .instance-chevron, .instance-row:focus-within .instance-chevron { color: var(--primary); }
+
 .instance-link {
   display: block; max-width: 100%; min-width: 0; padding: 1px 0;
-  border: 0; background: none; color: var(--primary-ink);
+  border: 0; background: none; color: var(--text);
   font-family: var(--font-mono); font-size: 13px; font-weight: 600;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start;
 }
-.instance-link:hover { text-decoration: underline; }
-.instance-link:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.instance-link:hover { color: var(--primary); }
 .instance-secondary {
   display: block; color: var(--muted); font-size: 12px;
   min-width: 0; overflow-wrap: anywhere;
 }
 .instance-identity .instance-secondary { margin-block-start: 2px; }
-.instance-status { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; row-gap: 2px; }
-.instance-status-text { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
-.instance-status-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); flex: 0 0 6px; }
-.instance-status-dot[data-state="running"] { background: var(--muted); }
-.instance-status-dot[data-state="unknown"] { background: var(--paused); }
-.instance-warning { color: var(--danger-ink); font-size: 12px; overflow-wrap: anywhere; }
+
+/* 清晰语义状态点：运行绿、休眠琥珀、唤醒蓝、待确认灰 */
+.instance-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.instance-status-text { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12.5px; }
+.instance-status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--unknown); flex: 0 0 7px; }
+.instance-status-dot[data-state="running"] { background: var(--running); animation: pulse-dot 2.2s ease-in-out infinite; }
+.instance-status-dot[data-state="paused"] { background: var(--paused); }
+.instance-status-dot[data-state="starting"] { background: var(--primary); animation: pulse-dot 1.5s ease-in-out infinite; }
+.instance-status-dot[data-state="unknown"] { background: var(--unknown); }
+
+.instance-warning { color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
 .instance-mobile-label { display: none; }
-.instances-pagination { padding: 7px 16px; }
-.instance-empty, .instance-loading { padding: 19px 16px 25px; color: var(--muted); text-align: center; }
-.instance-empty > button { margin-block-start: 7px; }
+.instances-pagination { padding: 8px 16px; }
+.instance-empty, .instance-loading { padding: 26px 16px; color: var(--muted); text-align: center; font-size: 13px; }
+.instance-empty > button { margin-block-start: 10px; }
 .instance-loading { display: none; }
 #sessions-region[aria-busy="true"]:has(#table-wrap[hidden]):has(#session-empty[hidden]) .instance-loading { display: block; }
+
+/* 右侧滑出实例详情抽屉（覆盖默认居中弹窗动效为水平滑入） */
 dialog.instance-detail {
-  margin: 0 0 0 auto; inset: 0 0 0 auto; padding: 0; max-width: 100%; max-height: 100%;
-  width: min(500px, 96vw); height: 100dvh; border-radius: 0;
-  border-width: 0 0 0 1px; box-shadow: none;
+  margin: 0 0 0 auto;
+  inset: 0 0 0 auto;
+  padding: 0;
+  max-width: 100%;
+  max-height: 100%;
+  width: min(470px, 100vw);
+  height: 100dvh;
+  border-radius: 16px 0 0 16px;
+  border-inline-end: 0;
+  border-block: 0;
 }
+@media (prefers-reduced-motion: no-preference) {
+  dialog.instance-detail { transform: translateX(30px); }
+}
+:is(dialog.instance-detail[open]):where(:not([data-closing])) {
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateX(0);
+    @starting-style { transform: translateX(30px); }
+  }
+}
+
 .instance-detail-layout { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 .instance-detail-head {
-  padding: 13px 18px; display: flex; justify-content: space-between;
-  align-items: center; gap: 10px; border-bottom: 1px solid var(--border);
+  padding: 15px 18px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid var(--border);
 }
 .instance-detail-head div { min-width: 0; }
-.instance-detail-head > div > .instance-secondary { display: none; }
-.instance-detail-head h2 { font-size: 16px; line-height: 1.4; overflow-wrap: anywhere; }
+.instance-detail-head h2 { font-size: 15px; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; }
 .instance-detail-head button { flex: none; }
 .instance-detail-scroll { min-height: 0; overflow: auto; padding-inline: 18px; flex: 1; }
 .instance-detail-scroll > .instance-warning { margin-block: 12px; }
 .instance-detail-section {
-  display: grid; align-content: start; gap: 8px; padding-block: 15px;
+  display: grid; align-content: start; gap: 9px; padding-block: 14px;
   border-bottom: 1px solid var(--border);
 }
 .instance-detail-section:last-child { border-bottom: 0; }
-.instance-detail-section h3 { font-size: 13px; font-weight: 650; }
-.instance-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 14px; }
-.instance-detail-field dt { color: var(--muted); font-size: 12px; }
-.instance-detail-field dd { font-size: 13px; overflow-wrap: anywhere; }
+.instance-detail-section h3 { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+.instance-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.instance-detail-field dt { color: var(--subtle); font-size: 11.5px; }
+.instance-detail-field dd { font-size: 13px; margin-top: 2px; overflow-wrap: anywhere; }
 .instance-detail-actions {
-  display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap;
-  border-top: 1px solid var(--border); padding: 10px 18px max(10px, env(safe-area-inset-bottom));
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap;
+  border-top: 1px solid var(--border); padding: 12px 18px max(12px, env(safe-area-inset-bottom));
   background: var(--surface); flex: none;
 }
 .instance-detail-actions > .instance-warning { flex-basis: 100%; }
 .instance-detail-actions > #session-detail-copy { margin-inline-end: auto; }
+
 .instance-history { list-style: none; display: grid; margin: 0; padding: 0; }
 .instance-history-item {
-  display: grid; grid-template-columns: auto auto minmax(40px,1fr) auto;
+  display: grid; grid-template-columns: auto auto minmax(40px, 1fr) auto;
   align-items: baseline; gap: 6px 10px; padding-block: 7px; font-size: 12px;
   border-bottom: 1px solid var(--border);
 }
+.instance-history-item:last-child { border-bottom: 0; }
 .instance-history-pages { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
 .instance-history-pages:has(#session-detail-history-prev:disabled):has(#session-detail-history-next:disabled) { display: none; }
 
@@ -111,27 +146,23 @@ dialog.instance-detail {
     display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-areas: "identity identity actions" "provider provider status" "activity billed billed";
     row-gap: 5px; column-gap: 9px; align-items: center;
-    border-bottom: 1px solid var(--border); padding: 10px 12px;
+    border-bottom: 1px solid var(--border); padding: 11px 14px;
   }
   .instances-table .instance-row:last-child { border: 0; }
   .instances-table .instance-row td { width: auto; min-width: 0; padding: 0; border: 0; }
   .instances-table .instance-row:hover td { background: transparent; }
   .instances-table .instance-identity { grid-area: identity; }
   .instances-table .instance-state { grid-area: status; justify-self: end; }
-  .instances-table .instance-provider { grid-area: provider; font-size: 12px; }
+  .instances-table .instance-provider { grid-area: provider; font-size: 12px; color: var(--muted); }
   .instances-table .instance-activity { grid-area: activity; }
   .instances-table .instance-billed { grid-area: billed; justify-self: end; }
   .instances-table .instance-actions { grid-area: actions; justify-self: end; padding-inline-end: 2px; }
-  .instance-mobile-label { display: inline; color: var(--muted); margin-inline-end: 4px; }
-  .instances-table :is(.instance-activity, .instance-billed) { font-size: 11px; white-space: nowrap; }
-  .instances-pagination { padding-inline: 12px; }
-  .instances-toolbar { padding-inline: 12px; }
+  .instance-mobile-label { display: inline; color: var(--subtle); margin-inline-end: 4px; }
+  .instances-table :is(.instance-activity, .instance-billed) { font-size: 11.5px; }
+  .instances-toolbar, .instances-pagination { padding-inline: 12px; }
 }
 @media (max-width: 520px) {
-  dialog.instance-detail { width: 100vw; border-width: 0; }
+  dialog.instance-detail { width: 100vw; border-radius: 0; border-inline-start: 0; }
   .instances-toolbar .search-field { flex-basis: 100%; }
-  .instances-toolbar .select { flex: 1 1 92px; min-width: 0; max-width: none; }
-  .instances-toolbar .btn { flex: none; }
-  .instances-pagination .page-controls { flex-wrap: wrap; }
-  .instance-history-item { grid-template-columns: auto auto minmax(0,1fr) auto; gap: 5px 7px; }
+  .instances-toolbar .select { flex: 1 1 92px; max-width: none; }
 }

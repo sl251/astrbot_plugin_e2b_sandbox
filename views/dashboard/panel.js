@@ -202,11 +202,70 @@
     (dom.dialog && dom.dialog.open)
     || (dom.groupDialog && dom.groupDialog.open)
     || (dom.managementDialog && dom.managementDialog.open)
-    || ($('account-dialog') && $('account-dialog').open)
-    || ($('input-modal') && $('input-modal').open)
-    || $('cloud-preset-dialog')?.open
-    || $('panel-config-dialog')?.open || $('cloud-account-detail')?.open
+    || $('key-add-dialog')?.open
+    || $('provider-settings-dialog')?.open
+    || $('input-modal')?.open
+    || $('panel-config-dialog')?.open
+    || $('session-detail')?.open
   );
+
+  /* 现代顶层 <dialog> 退出动效探测与 closedby="any" 坐标外部点击回退 */
+  let _supportsDisplayTransition;
+  function canTransitionDisplay() {
+    if (_supportsDisplayTransition !== undefined) return _supportsDisplayTransition;
+    if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body || typeof window.getComputedStyle !== 'function') {
+      return false;
+    }
+    const probe = document.createElement('div');
+    probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+    document.body.appendChild(probe);
+    window.getComputedStyle(probe).display;
+    probe.style.display = 'none';
+    _supportsDisplayTransition = window.getComputedStyle(probe).display === 'block';
+    probe.remove();
+    return _supportsDisplayTransition;
+  }
+
+  function supportsTopLayerExit() {
+    return Boolean(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
+  }
+
+  async function closeTopLayer(dlg) {
+    if (!dlg || !dlg.open || typeof dlg.close !== 'function') return;
+    if (!supportsTopLayerExit() && typeof dlg.getAnimations === 'function') {
+      dlg.setAttribute('data-closing', '');
+      const anims = dlg.getAnimations({subtree: true});
+      if (anims.length > 0) {
+        await Promise.race([
+          Promise.allSettled(anims.map((a) => a.finished)),
+          new Promise((r) => window.setTimeout(r, 320)),
+        ]);
+      }
+      if (!dlg.hasAttribute('data-closing')) return;
+      dlg.removeAttribute('data-closing');
+    }
+    dlg.close();
+  }
+
+  function initDialogEnhancements() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    const nativeClosedBy = typeof window.HTMLDialogElement === 'function'
+      && 'closedBy' in window.HTMLDialogElement.prototype;
+    document.querySelectorAll('dialog').forEach((dlg) => {
+      if (dlg.id !== 'management-confirm') {
+        dlg.addEventListener('close', () => { dlg.returnValue = ''; });
+      }
+      if (!nativeClosedBy && dlg.getAttribute('closedby') === 'any') {
+        const outside = (e) => {
+          const r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let pressedOutside = false;
+        dlg.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+        dlg.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) void closeTopLayer(dlg); });
+      }
+    });
+  }
   const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   const isFiniteNum = (value) => typeof value === 'number' && Number.isFinite(value);
   const number = (value) => (isFiniteNum(value) ? value : 0);
@@ -525,12 +584,13 @@
 
   function syncStatusPills(filterValue) {
     if (!dom.statusPills || !dom.statusPills.querySelectorAll) return;
-    const pills = dom.statusPills.querySelectorAll('.filter-pill');
+    const pills = dom.statusPills.querySelectorAll('.seg-btn, .filter-pill');
     for (let i = 0; i < pills.length; i += 1) {
       const btn = pills[i];
       const val = btn.getAttribute('data-filter');
       const active = val === filterValue || ((filterValue === 'starting' || filterValue === 'unknown') && val === 'pending');
-      btn.className = active ? 'filter-pill is-active' : 'filter-pill';
+      const base = btn.classList && btn.classList.contains('filter-pill') ? 'filter-pill' : 'seg-btn';
+      btn.className = active ? `${base} is-active` : base;
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
   }
@@ -1431,8 +1491,10 @@
     text(dom.version, typeof pluginInfo.version === 'string' && pluginInfo.version.trim()
       ? `v${pluginInfo.version.trim()}` : 'v—');
     text(dom.lastUpdated, formatClockTime(snapshot.generated_at, '—'));
-    if (dom.lastUpdated && isFiniteNum(snapshot.generated_at)) {
-      dom.lastUpdated.setAttribute('title', formatLocalTime(snapshot.generated_at));
+    if (isFiniteNum(snapshot.generated_at)) {
+      const fullTs = formatLocalTime(snapshot.generated_at);
+      if (dom.lastUpdated) dom.lastUpdated.setAttribute('title', fullTs);
+      if (dom.refresh) dom.refresh.setAttribute('title', `上次同步 ${fullTs}`);
     }
 
     const counts = snapshot.counts;
@@ -1484,6 +1546,7 @@
     if (!settingsController && window.E2BPanelConfig && $('panel-config-dialog')) {
       settingsController = window.E2BPanelConfig.create({
         $, element, text, manage, stopPolling, schedulePoll, showToast, formatDuration,
+        closeDialog: closeTopLayer,
         canOpen: () => !disposed && !actionBusy && !isAnyDialogOpen(),
       });
     }
@@ -1497,6 +1560,7 @@
         confirmManagement,
         stopPolling,
         schedulePoll,
+        closeDialog: closeTopLayer,
       });
     }
     if (providerController) providerController.render(snapshot);
@@ -1696,13 +1760,31 @@
   }
 
   /* ==================== 群聊例外规则（独立 Tab + 模态框） ==================== */
+  function syncGroupSegs() {
+    const scopeVal = $('group-scope')?.value || 'inherit';
+    const admVal = $('group-admission')?.value || 'inherit';
+    $('group-scope-seg')?.querySelectorAll?.('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-val') === scopeVal;
+      btn.className = active ? 'seg-btn is-active' : 'seg-btn';
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    $('group-admission-seg')?.querySelectorAll?.('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-val') === admVal;
+      btn.className = active ? 'seg-btn is-active' : 'seg-btn';
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
   function syncGroupAdmissionVisibility() {
     const scopeSelect = $('group-scope');
     const admissionSelect = $('group-admission');
     const admissionField = $('group-admission-field');
+    const policyField = $('group-policy-field');
     const hidden = Boolean(scopeSelect && scopeSelect.value === 'disabled');
     if (admissionSelect) admissionSelect.hidden = hidden;
     if (admissionField) admissionField.hidden = hidden;
+    if (policyField) policyField.hidden = hidden;
+    syncGroupSegs();
   }
 
   function updateGroupEffectPreview() {
@@ -1775,7 +1857,7 @@
 
   function closeGroupDialog() {
     const dlg = dom.groupDialog || $('group-dialog');
-    if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close();
+    if (dlg && dlg.open) void closeTopLayer(dlg);
     schedulePoll();
   }
 
@@ -1858,17 +1940,15 @@
     const policySelect = $('group-provider-policy');
     if (policySelect) {
       const cur = policySelect.value;
-      const defaultOpt = element('option', '', '跟随全局调度');
+      const defaultOpt = element('option', '', '自动选择');
       defaultOpt.value = '';
       const opts = [defaultOpt];
+      const hasLegacyE2b = Array.isArray(snapshot.keys) && snapshot.keys.length > 0;
       (Array.isArray(snapshot.providers) ? snapshot.providers : []).forEach((p) => {
-        const o = element('option', '', `指定云商: ${p.display_name || p.provider_id}`);
+        const added = Number(p.account_count) > 0 || (p.provider_id === 'e2b' && hasLegacyE2b);
+        if (!added) return;
+        const o = element('option', '', p.display_name || p.provider_id);
         o.value = `provider:${p.provider_id}`;
-        opts.push(o);
-      });
-      (Array.isArray(snapshot.accounts) ? snapshot.accounts : []).forEach((a) => {
-        const o = element('option', '', `指定账号: ${a.alias} (${a.provider_id})`);
-        o.value = `account:${a.account_id}`;
         opts.push(o);
       });
       policySelect.replaceChildren(...opts);
@@ -1886,6 +1966,8 @@
       list.replaceChildren(element('li', 'muted small', '暂无例外规则'));
       return;
     }
+    const provNames = new Map((Array.isArray(snapshot.providers) ? snapshot.providers : [])
+      .map((p) => [p.provider_id, p.display_name || p.provider_id]));
     list.replaceChildren(...snapshot.group_rules.map((rule) => {
       const row = element('li');
       const main = element('div', 'management-row-main');
@@ -1894,19 +1976,32 @@
         || {title: fallback.title, secondary: rule.group.split(':GroupMessage:', 1)[0]};
       main.appendChild(element('strong', '', label.title));
       if (label.secondary) main.appendChild(element('span', 'rule-detail mono', label.secondary));
-      const overriding = rule.scope !== 'inherit' || rule.admission !== 'inherit' || Boolean(rule.provider_policy);
-      const scope = hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope;
-      const details = rule.scope === 'disabled' ? '禁用沙箱'
-        : [rule.scope !== 'inherit' ? scope : '', rule.admission === 'all' ? '允许全群' : '', rule.provider_policy ? '指定云服务' : ''].filter(Boolean).join(' · ');
-      main.appendChild(element('span', rule.scope === 'disabled' ? 'rule-type rule-type--disabled' : 'rule-type',
-        overriding ? `独立覆盖${details ? `：${details}` : ''}` : '继承全局'));
+      const badges = element('div', 'rule-badges');
+      if (rule.scope === 'disabled') {
+        badges.appendChild(element('span', 'chip chip--danger', '禁用沙箱'));
+      } else {
+        if (rule.scope && rule.scope !== 'inherit') {
+          badges.appendChild(element('span', 'chip chip--primary', hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope));
+        }
+        if (rule.admission === 'all') {
+          badges.appendChild(element('span', 'chip chip--running', '允许全群'));
+        }
+        if (rule.provider_policy) {
+          const pText = rule.provider_policy.startsWith('provider:')
+            ? (provNames.get(rule.provider_policy.slice(9)) || rule.provider_policy.slice(9))
+            : '指定云商';
+          badges.appendChild(element('span', 'chip chip--neutral', pText));
+        }
+        if (!badges.children.length) badges.appendChild(element('span', 'chip chip--neutral', '默认'));
+      }
+      main.appendChild(badges);
       row.appendChild(main);
       const actions = element('div', 'management-row-actions');
       actions.appendChild(managementButton('编辑', () => openGroupDialog(rule.group)));
       actions.appendChild(managementButton('删除', () => {
         confirmManagement({
           title: '删除群聊例外？',
-          message: `删除后 ${label.title} 将恢复沿用全局设置。`,
+          message: `删除后 ${label.title} 将恢复全局默认策略。`,
           confirmLabel: '删除',
           destructive: true,
         }, () => saveGroup(rule.group, 'inherit', 'inherit', true));
@@ -2084,6 +2179,7 @@
       sessionPage = window.E2BSessionPage.createController({
         $, element, text, parseSessionIdentity, formatRelativeTime, formatLocalTime, formatDuration,
         formatKeyDisplay, displayNumber, copySandboxId, openConfirmation, safeFailure,
+        closeDialog: closeTopLayer,
         fetchHistory: (body) => {
           if (!client || disposed || actionBusy) return Promise.reject(new Error('panel unavailable'));
           return client.act(body);
@@ -2109,8 +2205,10 @@
     if (dom.providerFilter) {
       const provOpts = [['all', '全部云商']];
       const seenPids = new Set();
+      const hasLegacy = Array.isArray(snapshot.keys) && snapshot.keys.length > 0;
       (Array.isArray(snapshot.providers) ? snapshot.providers : []).forEach((p) => {
-        if (p && p.provider_id && !seenPids.has(p.provider_id)) {
+        const added = Number(p.account_count) > 0 || (p.provider_id === 'e2b' && hasLegacy);
+        if (p && p.provider_id && added && !seenPids.has(p.provider_id)) {
           seenPids.add(p.provider_id);
           provOpts.push([p.provider_id, p.display_name || p.provider_id]);
         }
@@ -2129,6 +2227,7 @@
         return o;
       }));
       dom.providerFilter.value = provOpts.some(([val]) => val === prev) ? prev : 'all';
+      dom.providerFilter.hidden = seenPids.size <= 1;
     }
     const activeProviderFilter = dom.providerFilter ? dom.providerFilter.value : providerFilter;
     const filtered = allSessions.filter((session) => matchesFilter(session, query, filter, activeProviderFilter));
@@ -2791,7 +2890,6 @@
   $('overview-open-services')?.addEventListener('click', () => switchTab('keys'));
   $('goto-sessions')?.addEventListener('click', () => switchTab('sessions'));
   $('goto-keys')?.addEventListener('click', () => switchTab('keys'));
-  $('cloud-routing-shortcut')?.addEventListener('click', () => { switchTab('settings', true); $('routing-bar')?.scrollIntoView({block:'nearest'}); });
 
   $('history-panel')?.addEventListener('toggle', () => {
     const isOpen = Boolean($('history-panel').open);
@@ -2839,11 +2937,34 @@
   $('group-known')?.addEventListener('change', () => { if (snapshot) fillGroupForm($('group-known').value); });
   $('group-platform')?.addEventListener('input', () => $('group-platform').removeAttribute('aria-invalid'));
   $('group-name')?.addEventListener('input', () => $('group-name').removeAttribute('aria-invalid'));
+  $('group-scope-seg')?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('.seg-btn');
+    if (!btn) return;
+    const val = btn.getAttribute('data-val');
+    if (val && $('group-scope')) {
+      $('group-scope').value = val;
+      syncGroupAdmissionVisibility();
+      updateGroupEffectPreview();
+    }
+  });
+  $('group-admission-seg')?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('.seg-btn');
+    if (!btn) return;
+    const val = btn.getAttribute('data-val');
+    if (val && $('group-admission')) {
+      $('group-admission').value = val;
+      syncGroupSegs();
+      updateGroupEffectPreview();
+    }
+  });
   $('group-scope')?.addEventListener('change', () => {
     syncGroupAdmissionVisibility();
     updateGroupEffectPreview();
   });
-  $('group-admission')?.addEventListener('change', updateGroupEffectPreview);
+  $('group-admission')?.addEventListener('change', () => {
+    syncGroupSegs();
+    updateGroupEffectPreview();
+  });
   $('group-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const platform = $('group-platform') ? $('group-platform').value.trim() : '';
@@ -2900,7 +3021,7 @@
   });
 
   dom.statusPills?.addEventListener('click', (event) => {
-    const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('.filter-pill') : null;
+    const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('.seg-btn, .filter-pill') : null;
     if (!target) return;
     const filterVal = target.getAttribute('data-filter');
     if (filterVal) setStatusFilter(filterVal);
@@ -2976,6 +3097,7 @@
   });
 
   window.addEventListener('pagehide', destroy, {once: true});
+  initDialogEnhancements();
   switchTab(activeTab);
   void initialize();
 })();

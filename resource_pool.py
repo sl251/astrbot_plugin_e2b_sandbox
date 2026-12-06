@@ -96,6 +96,7 @@ class ResourcePool:
         self.key_pool = key_pool
         self.registry = registry
         self._cooldown_until: dict[str, float] = {}
+        self._cred_health: dict[str, dict] = {}
         self._creation_locks: dict[str, asyncio.Lock] = {}
         self._rr_cursors: dict[str, int] = {}
         self._rr_lock = asyncio.Lock()
@@ -542,6 +543,8 @@ class ResourcePool:
         accounts = self._build_accounts_map()
 
         bound_by_account: dict[str, int] = {}
+        running_by_cred: dict[str, int] = {}
+        bound_by_cred: dict[str, int] = {}
         if isinstance(sandbox_sessions, dict):
             for meta in sandbox_sessions.values():
                 if not isinstance(meta, dict):
@@ -551,6 +554,12 @@ class ResourcePool:
                     acc_id = LEGACY_E2B_ACCOUNT_ID
                 if acc_id:
                     bound_by_account[acc_id] = bound_by_account.get(acc_id, 0) + 1
+                kid = str(meta.get("key_id") or "")
+                if kid:
+                    ckey = f"{acc_id}:{kid}" if acc_id else kid
+                    bound_by_cred[ckey] = bound_by_cred.get(ckey, 0) + 1
+                    if meta.get("status") != "paused":
+                        running_by_cred[ckey] = running_by_cred.get(ckey, 0) + 1
 
         items = []
         for acc_id, acc in accounts.items():
@@ -562,17 +571,25 @@ class ResourcePool:
             creds_safe = []
             for idx, cred in enumerate(acc.get("credentials") or (), start=1):
                 cd = self._cred_cooldown_remaining(acc_id, cred, now)
+                fp = cred["fingerprint"]
+                health = self._cred_health.get(f"{acc_id}:{fp}") or {}
+                ckey = f"{acc_id}:{fp}"
                 creds_safe.append(
                     {
                         "cred_id": cred["cred_id"],
-                        "key_ref": self.usage.ref("key", cred["fingerprint"]),
+                        "key_ref": self.usage.ref("key", fp),
                         "label": cred["alias"] or f"凭据 #{idx}",
                         "alias": cred["alias"],
                         "retired": bool(cred["retired"]),
                         "cooldown_seconds": cd,
                         "available": not cred["retired"] and cd <= 0,
-                        "fingerprint_short": cred["fingerprint"][-8:],
+                        "fingerprint_short": fp[-8:],
                         "source": cred.get("source") or acc["source"],
+                        "bound_sessions": bound_by_cred.get(ckey, 0),
+                        "running_sessions": running_by_cred.get(ckey, 0),
+                        "latency_ms": health.get("latency_ms"),
+                        "last_check_ok": health.get("ok"),
+                        "last_check_error": health.get("error", ""),
                     }
                 )
             items.append(
@@ -937,6 +954,43 @@ class ResourcePool:
         if acc is None or acc.get("readonly_keys"):
             raise ValueError("该账号凭据不支持在控制台删除。")
         self.usage.remove_account_credential(cred_id)
+
+    def update_credential(self, *, account_id: str, cred_id: str, alias=None, retired=None):
+        """更新动态账号下单把凭据的备注名称或启停状态。"""
+        acc = self.get_internal_account(account_id)
+        if acc is None:
+            raise ValueError("目标账号不存在。")
+        if acc.get("readonly_keys"):
+            raise ValueError("遗留或静态配置账号的密钥请在插件配置中修改。")
+        existing = next(
+            (row for row in self.usage.list_account_credentials(account_id) if row["cred_id"] == str(cred_id)),
+            None,
+        )
+        if existing is None:
+            raise ValueError("目标凭据不存在。")
+        if alias is not None:
+            self.usage.rename_account_credential(cred_id, _clean_alias(alias))
+        if retired is not None:
+            self.usage.set_credential_retired(cred_id, bool(retired))
+
+    def record_credential_health(
+        self,
+        account_id: str,
+        fingerprint: str,
+        *,
+        ok: bool,
+        latency_ms: int | None = None,
+        error: str = "",
+    ):
+        """在内存中缓存单把凭据最近一次测活的连通性与延迟结果。"""
+        if not account_id or not fingerprint:
+            return
+        self._cred_health[f"{account_id}:{fingerprint}"] = {
+            "ok": bool(ok),
+            "latency_ms": int(latency_ms) if isinstance(latency_ms, (int, float)) and latency_ms >= 0 else None,
+            "error": self.redact(error)[:160] if error else "",
+            "checked_at": time.time(),
+        }
 
     def calibrate_quota(self, account_id: str, remaining_usd):
         acc = self.get_internal_account(account_id)

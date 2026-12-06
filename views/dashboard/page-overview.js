@@ -1,4 +1,4 @@
-/* Overview: present one local snapshot without mixing current, selected-range and calendar-month totals. */
+/* 概览页 — 极简指标、趋势与已添加云商状态（纯 DOM 安全构建） */
 (function initOverview(root) {
   'use strict';
 
@@ -8,36 +8,36 @@
   const $ = (id) => document.getElementById(id);
   const finite = (value) => typeof value === 'number' && Number.isFinite(value);
   const quantity = (value) => (finite(value) ? value : 0);
-  const list = (value) => Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : [];
+  const list = (value) => (Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : []);
   const print = (id, content) => {
-    const node = $(id);
-    if (node) node.textContent = content;
+    const target = $(id);
+    if (target) target.textContent = content;
   };
   const show = (id, visible) => {
-    const node = $(id);
-    if (node) node.hidden = !visible;
+    const target = $(id);
+    if (target) target.hidden = !visible;
   };
 
   function node(tag, className, content) {
     const result = document.createElement(tag);
-    result.className = className;
-    if (content !== undefined) result.textContent = content;
+    if (className) result.className = className;
+    if (content !== undefined) result.textContent = String(content);
     return result;
   }
 
   function providerStatus(provider) {
-    if (provider.state === 'disabled' || provider.enabled === false) return {label: '已停用'};
-    if (provider.state === 'draining') return {label: '停止分配', tone: 'warning'};
+    if (provider.state === 'disabled' || provider.enabled === false) return {label: '已停用', dot: 'dot'};
+    if (provider.state === 'draining') return {label: '停新', tone: 'warning', dot: 'dot dot--paused'};
     const hasAccountCount = finite(provider.account_count);
-    if (hasAccountCount && provider.account_count === 0) return {label: '未配置'};
-    if (provider.available === false) return {label: '依赖不可用', tone: 'warning'};
+    if (hasAccountCount && provider.account_count === 0) return {label: '未配置', dot: 'dot'};
+    if (provider.available === false) return {label: '缺依赖', tone: 'warning', dot: 'dot dot--paused'};
     if (finite(provider.enabled_account_count) && provider.enabled_account_count === 0) {
-      return {label: '无可用账号', tone: hasAccountCount ? 'warning' : ''};
+      return {label: '无可用 Key', tone: hasAccountCount ? 'warning' : '', dot: 'dot dot--paused'};
     }
     if (provider.available === true && quantity(provider.enabled_account_count) > 0) {
-      return {label: '可用', available: true};
+      return {label: '正常', available: true, dot: 'dot dot--running'};
     }
-    return {label: '待确认'};
+    return {label: '待确认', dot: 'dot'};
   }
 
   function credentials(accounts, legacyKeys) {
@@ -51,29 +51,57 @@
     });
     legacyKeys.forEach((key, index) => {
       const ref = key.key_ref || key.cred_id || `legacy:${index}`;
-      // The account snapshot contains effective provider/account state. Favor it
-      // over the legacy pool's key-only state when both describe the same ref.
       if (!refs.has(ref)) refs.set(ref, key.available === true);
     });
     return {total: refs.size, available: [...refs.values()].filter(Boolean).length};
   }
 
-  function renderProviders(providers) {
+  function keyCountByProvider(accounts, legacyKeys) {
+    const map = new Map();
+    accounts.forEach((acc) => {
+      const pid = acc.provider_id || '';
+      if (!pid) return;
+      const cnt = Array.isArray(acc.credentials) ? acc.credentials.length : quantity(acc.credential_count);
+      map.set(pid, (map.get(pid) || 0) + cnt);
+    });
+    if (!map.has('e2b') && legacyKeys.length > 0) {
+      map.set('e2b', legacyKeys.length);
+    }
+    return map;
+  }
+
+  function renderProviders(providers, accounts, legacyKeys) {
     const target = $('overview-provider-list');
     if (!target) return;
     if (!providers.length) {
-      target.replaceChildren(node('li', 'overview-empty', '没有云服务状态'));
+      target.replaceChildren(node('li', 'overview-empty', '未添加云商'));
       return;
     }
+    const countsByPid = keyCountByProvider(accounts, legacyKeys);
+    const visualFor = root.E2BPanelProviders?.visualFor;
     target.replaceChildren(...providers.map((provider) => {
       const status = providerStatus(provider);
+      const pid = provider.provider_id || '';
+      const visual = typeof visualFor === 'function'
+        ? visualFor(pid)
+        : {initials: String(provider.display_name || pid || '?').charAt(0).toUpperCase(), badgeClass: ''};
+      const keyNum = countsByPid.get(pid) || 0;
       const row = node('li', 'overview-provider-row');
-      const group = node('span', 'overview-provider-label');
-      group.append(
-        node('span', 'overview-provider-name', provider.display_name || provider.provider_id || '未知云商'),
-        node('span', 'overview-secondary', finite(provider.account_count) ? `${provider.account_count} 个账号` : '账号数未知'),
+      const label = node('span', 'overview-provider-label');
+      const badge = node('span', `provider-badge provider-badge--sm ${visual.badgeClass || ''}`, visual.initials);
+      badge.setAttribute('aria-hidden', 'true');
+      const textWrap = node('span', 'overview-provider-text');
+      textWrap.append(
+        node('span', 'overview-provider-name', provider.display_name || pid || '未知云商'),
+        node('span', 'overview-secondary mono', `${keyNum} Key`),
       );
-      row.append(group, node('span', `overview-provider-status${status.tone ? ` overview-tone--${status.tone}` : ''}`, status.label));
+      label.append(badge, textWrap);
+
+      const st = node('span', `overview-provider-status${status.tone ? ` overview-tone--${status.tone}` : ''}`);
+      const dot = node('span', status.dot || 'dot');
+      dot.setAttribute('aria-hidden', 'true');
+      st.append(dot, node('span', '', status.label));
+      row.append(label, st);
       return row;
     }));
   }
@@ -91,22 +119,28 @@
     if (!target) return;
     const visible = rows.slice(-5).reverse();
     if (visible.length === 0) {
-      target.replaceChildren(node('li', 'overview-empty', '此时间范围内没有执行记录'));
+      target.replaceChildren(node('li', 'overview-empty', '暂无执行记录'));
       return;
     }
     const labels = new Map(keys.map((key) => [key.key_ref, formatKeyDisplay(key.label, key.alias)]));
     target.replaceChildren(...visible.map((row) => {
       const item = node('li', 'overview-recent-row');
-      const when = node('time', 'overview-secondary', formatLocalTime(row.started));
-      const keyName = row.key_ref ? (labels.get(row.key_ref) || '未列出的凭据') : '无凭据记录';
-      const duration = finite(row.seconds) ? `${row.seconds.toFixed(1)} 秒` : '—';
+      const when = node('time', 'overview-secondary mono', formatLocalTime(row.started));
+      const keyName = row.key_ref ? (labels.get(row.key_ref) || '—') : '—';
+      const duration = finite(row.seconds) ? `${row.seconds.toFixed(1)}s` : '—';
       const result = Object.hasOwn(resultLabels, row.result) ? resultLabels[row.result] : '未知';
-      const tone = row.result === 'failure' ? ' overview-tone--danger' : row.result === 'timeout' ? ' overview-tone--warning' : '';
+      const chipCls = row.result === 'success'
+        ? 'chip chip--running'
+        : row.result === 'timeout'
+          ? 'chip chip--paused'
+          : row.result === 'failure'
+            ? 'chip chip--danger'
+            : 'chip chip--neutral';
       item.append(
         when,
         node('span', 'overview-recent-key', keyName),
-        node('span', `overview-recent-result${tone}`, result),
-        node('span', 'overview-recent-duration', duration),
+        node('span', chipCls, result),
+        node('span', 'overview-recent-duration mono', duration),
       );
       return item;
     }));
@@ -115,14 +149,19 @@
   function render(deps) {
     if (!$('overview-running')) return false;
     $('tabpanel-monitor')?.classList.add('overview-ready');
-    const {snapshot, trendMetric, renderTrendChart, renderLatencyChart, renderSplitBar, renderKeyLoadGrid,
-      formatDuration, formatUsd, formatLocalTime, formatKeyDisplay} = deps;
+    const {
+      snapshot, trendMetric, renderTrendChart, renderLatencyChart, renderSplitBar, renderKeyLoadGrid,
+      formatDuration, formatUsd, formatLocalTime, formatKeyDisplay,
+    } = deps;
     const usage = snapshot.usage || {};
     const capacity = snapshot.capacity || {};
     const counts = snapshot.counts || {};
-    const providers = list(snapshot.providers).filter((provider) => Number(provider.account_count) > 0);
     const accounts = list(snapshot.accounts);
     const keys = list(snapshot.keys);
+    const providers = list(snapshot.providers).filter((provider) => (
+      Number(provider.account_count) > 0
+      || (provider.provider_id === 'e2b' && keys.length > 0)
+    ));
     const isWeek = $('usage-window')?.value === 'week';
     const range = isWeek ? '近 7 天' : '近 24 小时';
     const shortRange = isWeek ? '7 天' : '24 小时';
@@ -132,20 +171,20 @@
     const rate = finite(stats.success_rate) ? stats.success_rate : (calls ? succeeded / calls : null);
     const effectiveLimit = finite(capacity.runtime_limit) ? capacity.runtime_limit : capacity.limit;
     const supply = credentials(accounts, keys);
-    const currentCapacity = finite(effectiveLimit) ? `并发上限 ${effectiveLimit}` : '并发上限未知';
+    const currentCapacity = finite(effectiveLimit) ? `上限 ${effectiveLimit}` : '—';
     const availableCount = providers.filter((provider) => providerStatus(provider).available).length;
     const recent = inWindow(usage.recent, snapshot.generated_at, isWeek);
 
-    print('overview-running', finite(counts.running) ? counts.running : '—');
-    print('overview-capacity', quantity(capacity.waiting) > 0 ? `${currentCapacity} · 等待 ${capacity.waiting}` : currentCapacity);
-    print('overview-available-providers', providers.length ? `${availableCount} / ${providers.length}` : '—');
-    print('overview-credentials', supply.total ? `可用凭据 ${supply.available} / ${supply.total}` : '未配置凭据');
+    print('overview-running', finite(counts.running) ? String(counts.running) : '—');
+    print('overview-capacity', quantity(capacity.waiting) > 0 ? `${currentCapacity} · 排队 ${capacity.waiting}` : currentCapacity);
+    print('overview-available-providers', providers.length ? `${availableCount} / ${providers.length}` : '0');
+    print('overview-credentials', supply.total ? `${supply.available} / ${supply.total} Key` : '未添加 Key');
     print('overview-success', rate === null ? '—' : `${(rate * 100).toFixed(1)}%`);
-    print('overview-execution-count', finite(stats.count) ? `${range} · ${calls} 次` : `${range} · 无统计`);
+    print('overview-execution-count', finite(stats.count) ? `${shortRange} · ${calls} 次` : shortRange);
     print('overview-billed', finite(usage.month_runtime_seconds) ? formatDuration(usage.month_runtime_seconds) : '—');
     print('overview-cost', finite(usage.estimated_month_usd) && quantity(usage.hourly_usd) > 0
-      ? `按全局费率估算 ${formatUsd(usage.estimated_month_usd)}`
-      : '未启用费用估算');
+      ? `估算 ${formatUsd(usage.estimated_month_usd)}`
+      : '本月累计');
 
     const latency = trendMetric === 'latency';
     show('overview-trend-graph', !latency);
@@ -162,8 +201,8 @@
     const hourlyUsd = quantity(usage.hourly_usd);
     if (latency) {
       renderLatencyChart(recent);
-      print('overview-chart-summary', calls && finite(stats.average_seconds) ? `区间均值 ${stats.average_seconds.toFixed(1)} 秒` : '');
-      print('overview-latency-summary', calls && finite(stats.p95_seconds) ? `区间 P95 ${stats.p95_seconds.toFixed(1)} 秒` : '');
+      print('overview-chart-summary', calls && finite(stats.average_seconds) ? `均值 ${stats.average_seconds.toFixed(1)}s` : '');
+      print('overview-latency-summary', calls && finite(stats.p95_seconds) ? `P95 ${stats.p95_seconds.toFixed(1)}s` : '');
     } else {
       const hasSamples = trendMetric === 'calls' ? calls > 0 : billed > 0;
       renderTrendChart(hasSamples ? stats : {...stats, trend: []}, isWeek, shortRange, hourlyUsd);
@@ -187,7 +226,7 @@
       detailsRenderers.set(breakdown, renderBreakdown);
       if (breakdown.open) renderBreakdown();
     }
-    renderProviders(providers);
+    renderProviders(providers, accounts, keys);
     print('overview-activity-range', range);
     renderRecent(recent, keys, formatLocalTime, formatKeyDisplay);
     return true;

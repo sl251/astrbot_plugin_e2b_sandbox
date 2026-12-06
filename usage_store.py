@@ -1034,6 +1034,13 @@ class UsageStore:
                 (1 if retired else 0, str(cred_id)),
             )
 
+    def rename_account_credential(self, cred_id: str, alias: str):
+        with self.db:
+            self.db.execute(
+                "UPDATE account_credentials SET alias = ? WHERE cred_id = ?",
+                (str(alias or ""), str(cred_id)),
+            )
+
     def record_account_usage(
         self,
         account_id: str,

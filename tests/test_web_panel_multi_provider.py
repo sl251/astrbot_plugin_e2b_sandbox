@@ -126,20 +126,48 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
         acc_id = saved.content["data"]["account_id"]
         self.assertNotIn(blaxel_secret, json.dumps(saved.content, ensure_ascii=False))
 
-        # 3. 追加与移除凭据，及对遗留账号拒绝删改凭据
+        # 3. 追加、改名/启停与移除凭据，及对遗留账号拒绝删改凭据
         added = await self.act("add_credential", account_id=acc_id, secret="bx_backup_112233", alias="备号")
         self.assertEqual(added.status_code, 200)
         cred_id = added.content["data"]["cred_id"]
+
+        upd = await self.act("update_credential", account_id=acc_id, cred_id=cred_id, alias="备号改名", retired=True)
+        self.assertEqual(upd.status_code, 200)
+        snap_upd = self.panel.snapshot()
+        acc_upd = next(a for a in snap_upd["accounts"] if a["account_id"] == acc_id)
+        cred_upd = next(c for c in acc_upd["credentials"] if c["cred_id"] == cred_id)
+        self.assertEqual(cred_upd["alias"], "备号改名")
+        self.assertTrue(cred_upd["retired"])
+
+        readonly_upd = await self.act("update_credential", account_id="e2b_legacy", cred_id="sha256:x", alias="禁止")
+        self.assertEqual(readonly_upd.status_code, 409)
+        self.assertEqual(readonly_upd.content["data"]["code"], "account_readonly")
 
         readonly_err = await self.act("add_credential", account_id="e2b_legacy", secret="e2b_nope")
         self.assertEqual(readonly_err.status_code, 409)
         self.assertEqual(readonly_err.content["data"]["code"], "account_readonly")
 
+        # 3.5 指定 cred_id 精准测活并在快照中记住该 Key 延迟
+        blaxel_prov = self.plugin._get_provider("blaxel")
+        with patch.object(
+            blaxel_prov,
+            "test_connection",
+            AsyncMock(return_value={"ok": True, "latency_ms": 28}),
+        ) as mock_tc:
+            tested_cred = await self.act("test_account", account_id=acc_id, cred_id=cred_id)
+        self.assertEqual(tested_cred.status_code, 200)
+        self.assertTrue(tested_cred.content["data"]["ok"])
+        self.assertEqual(mock_tc.await_args.kwargs["api_key"], "bx_backup_112233")
+        snap_lat = self.panel.snapshot()
+        acc_lat = next(a for a in snap_lat["accounts"] if a["account_id"] == acc_id)
+        cred_lat = next(c for c in acc_lat["credentials"] if c["cred_id"] == cred_id)
+        self.assertIsInstance(cred_lat["latency_ms"], int)
+        self.assertTrue(cred_lat["last_check_ok"])
+
         removed = await self.act("remove_credential", account_id=acc_id, cred_id=cred_id)
         self.assertEqual(removed.status_code, 200)
 
         # 4. test_account 测活写入健康度与实测配额，异常信息严格脱敏
-        blaxel_prov = self.plugin._get_provider("blaxel")
         with patch.object(
             blaxel_prov,
             "test_connection",
@@ -261,7 +289,7 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("eval(", js_src, f"{js_name} 禁止使用 eval")
 
     @unittest.skipUnless(shutil.which("node"), "Node unavailable; JS VM workbench test skipped")
-    def test_master_detail_provider_workbench_vm_interactions(self):
+    def test_provider_cards_workbench_vm_interactions(self):
         script = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -306,15 +334,17 @@ class FakeEl {
     this.append(...nodes);
   }
   contains(other) { return Boolean(other && (other === this || this.children.some((node) => node.contains(other)))); }
-  querySelector(selector) {
-    if (selector === '[aria-pressed="true"]') return this.children.find((node) => node.getAttribute('aria-pressed') === 'true') || null;
-    return null;
-  }
   querySelectorAll(selector) {
-    if (selector === '[data-focus-key]') {
-      return this.children.flatMap((node) => node.dataset?.focusKey ? [node] : node.querySelectorAll(selector));
-    }
-    return [];
+    const out = [];
+    const walk = (n) => {
+      n.children.forEach((c) => {
+        if (selector === '[data-req-opt]' && c.attributes['data-req-opt']) out.push(c);
+        if (selector === '.seg-btn' && String(c.className).includes('seg-btn')) out.push(c);
+        walk(c);
+      });
+    };
+    walk(this);
+    return out;
   }
   addEventListener(name, fn) {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
@@ -327,35 +357,31 @@ class FakeEl {
     fns.forEach((fn) => fn(event));
   }
   focus() {}
+  select() {}
   showModal() { this.open = true; }
-  close() { this.open = false; }
+  close() { this.open = false; this.dispatch('close'); }
 }
 
 const ids = [
   'refresh-button', 'refresh-label', 'auto-refresh', 'poll-state', 'notice-bar', 'notice',
-  'tab-monitor', 'tab-sessions', 'tab-groups', 'tab-keys', 'tab-keys-dot',
-  'tabpanel-monitor', 'tabpanel-sessions', 'tabpanel-groups', 'tabpanel-keys',
+  'tab-monitor', 'tab-sessions', 'tab-groups', 'tab-keys', 'tab-settings', 'tab-keys-dot',
+  'tabpanel-monitor', 'tabpanel-sessions', 'tabpanel-groups', 'tabpanel-keys', 'tabpanel-settings',
   'session-list', 'session-search', 'status-filter', 'provider-filter', 'session-sort', 'page-size',
   'previous-page', 'next-page', 'page-label', 'page-summary', 'key-list', 'key-count',
   'confirm-dialog', 'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
   'toast', 'toast-text', 'toast-close',
-  'pool-summary', 'routing-strategy', 'routing-paid-fallback', 'routing-save', 'routing-simulate', 'routing-preview',
-  'provider-master-list', 'provider-detail-title', 'provider-detail-hint', 'provider-detail-caps',
-  'cloud-provider-select', 'cloud-provider-detail', 'provider-state-select', 'provider-detail-status',
-  'cloud-provider-tech', 'cloud-legacy-storage', 'routing-fee-note',
-  'provider-workbench', 'cloud-empty-state', 'provider-add-btn', 'cloud-preset-dialog', 'cloud-preset-search',
-  'cloud-preset-close', 'cloud-preset-list', 'cloud-preset-empty',
-  'account-add-btn', 'account-list', 'legacy-key-section', 'extension-list',
-  'account-dialog', 'account-dialog-title', 'account-dialog-close', 'account-cancel', 'account-form', 'account-save',
-  'account-id', 'account-provider-id', 'account-alias', 'account-priority', 'account-lane', 'account-state',
-  'account-apikey', 'account-key-alias', 'account-secret-row', 'account-extra-options',
-  'input-modal', 'input-modal-title', 'input-modal-value', 'input-modal-extra', 'input-modal-form', 'input-modal-cancel',
+  'cloud-empty-state', 'cloud-empty-text', 'cloud-empty-add-btn', 'cloud-provider-cards', 'provider-add-btn',
+  'key-add-dialog', 'key-add-title', 'key-add-form', 'key-add-close', 'key-add-cancel', 'key-add-submit',
+  'key-add-provider-wrap', 'key-add-provider-grid', 'key-add-secrets', 'key-add-alias', 'key-add-required-opts',
+  'provider-settings-dialog', 'provider-settings-title', 'provider-settings-form', 'provider-settings-fields',
+  'provider-settings-close', 'provider-settings-cancel', 'provider-settings-save',
+  'input-modal', 'input-modal-title', 'input-modal-value', 'input-modal-form', 'input-modal-close', 'input-modal-cancel',
+  'settings-ext-section', 'extension-list',
   'group-provider-policy', 'group-scope', 'group-admission', 'group-platform', 'group-name', 'group-form', 'group-save', 'group-rules',
 ];
 const els = new Map(ids.map((id) => [id, new FakeEl('div', id)]));
 els.get('status-filter').value = 'all';
 els.get('provider-filter').value = 'all';
-els.get('routing-strategy').value = 'free_first';
 
 const fakeDoc = {
   hidden: false,
@@ -367,6 +393,7 @@ const fakeDoc = {
   createDocumentFragment: () => ({_isFragment: true, children: [], appendChild(c) { this.children.push(c); }}),
   addEventListener: () => {},
   querySelector: () => null,
+  querySelectorAll: () => [],
 };
 
 const calls = [];
@@ -376,20 +403,15 @@ const snap = {
   counts: {total: 1, running: 1, paused: 0, unknown: 0, busy: 0},
   capacity: {limit: 3, occupied: 1, available: 2, waiting: 0, max_queue: 10},
   limits: {},
-  routing: {strategy: 'free_first', allow_paid_fallback: false},
   providers: [
     {
       provider_id: 'e2b', display_name: 'E2B', state: 'enabled', available: true,
       account_count: 1, enabled_account_count: 1, active_sandboxes: 1, paused_sandboxes: 0,
-      free_tier_hint: '一次性 $100 额度',
-      capabilities: {pause_mode: 'memory_and_disk', inventory_list: true, quota_query: false},
       config_schema: [{key: 'domain', label: '域名', type: 'text', default: ''}],
     },
     {
       provider_id: 'blaxel', display_name: 'Blaxel', state: 'enabled', available: true,
       account_count: 1, enabled_account_count: 1, active_sandboxes: 0, paused_sandboxes: 0,
-      free_tier_hint: '无限期休眠免账单',
-      capabilities: {pause_mode: 'memory_and_disk', inventory_list: true, quota_query: false},
       config_schema: [
         {name: 'workspace', label: 'Workspace', type: 'text', default: ''},
         {name: 'allow_private_endpoint', label: '允许私网端点', type: 'bool', default: false},
@@ -398,31 +420,31 @@ const snap = {
     {
       provider_id: 'e2b_compatible', display_name: 'E2B 兼容 / Novita', state: 'enabled', available: true,
       account_count: 0, enabled_account_count: 0, active_sandboxes: 0, paused_sandboxes: 0,
-      default_lane: 'monthly_free',
       config_schema: [
         {name: 'preset', label: '预设', type: 'select', default: 'novita',
-          options: [{value:'novita', label:'Novita'}, {value:'custom',label:'自定义'}]},
+          options: [{value: 'novita', label: 'Novita'}, {value: 'custom', label: '自定义'}]},
         {name: 'domain', label: '域名', type: 'text', default: ''},
-        {name: 'api_url', label: 'API URL', type: 'text', default: ''},
       ],
     },
-    {provider_id:'freestyle', display_name:'Freestyle', state:'disabled', available:true,
-      account_count:1, enabled_account_count:0, active_sandboxes:0, paused_sandboxes:0},
+    {
+      provider_id: 'freestyle', display_name: 'Freestyle', state: 'enabled', available: true,
+      account_count: 0, enabled_account_count: 0, active_sandboxes: 0, paused_sandboxes: 0,
+    },
   ],
   accounts: [
     {
       account_id: 'e2b_legacy', provider_id: 'e2b', alias: 'E2B 默认池',
       lane: 'free', priority: 10, state: 'enabled', effective_status: 'enabled',
       source: 'legacy_e2b', readonly_keys: true, credential_count: 1, active_credential_count: 1,
-      credentials: [{cred_id: 'sha256:aaa', label: '主力', fingerprint_short: 'aaaaaaaa', available: true, cooldown_seconds: 0}],
-      quota: {quota_source: 'local_estimate', quota_confidence: 'low', remaining_usd: 99.5, month_calls: 2, month_runtime_seconds: 120, saved_vm_limit: 0},
+      credentials: [{cred_id: 'sha256:aaa', key_ref: 'f'.repeat(64), label: '主力', fingerprint_short: 'aaaaaaaa', available: true, cooldown_seconds: 0, latency_ms: 88, last_check_ok: true}],
+      quota: {quota_source: 'local_estimate', remaining_usd: 99.5, saved_vm_limit: 0},
     },
     {
-      account_id: 'acc_bx_1', provider_id: 'blaxel', alias: 'Blaxel主号',
+      account_id: 'acc_bx_1', provider_id: 'blaxel', alias: 'Blaxel',
       lane: 'free', priority: 50, state: 'enabled', effective_status: 'enabled',
       source: 'sqlite', readonly_keys: false, credential_count: 1, active_credential_count: 1,
-      credentials: [{cred_id: 'c1', label: 'Token', fingerprint_short: '11223344', available: true, cooldown_seconds: 0}],
-      quota: {quota_source: 'unknown', quota_confidence: 'low', remaining_usd: null, month_calls: 0, month_runtime_seconds: 0, saved_vm_limit: 0},
+      credentials: [{cred_id: 'c1', label: 'Token-1', fingerprint_short: '11223344', available: true, cooldown_seconds: 0, retired: false}],
+      quota: {quota_source: 'unknown', remaining_usd: null, saved_vm_limit: 0},
       options: {workspace: 'my-ws'},
     },
   ],
@@ -446,11 +468,9 @@ const fakeWin = {
       getSnapshot: async () => snap,
       act: async (body) => {
         calls.push(body);
-        if (body.action === 'simulate_routing') {
-          return {selected: {provider_id: 'e2b', alias: 'E2B 默认池', priority: 10}, backups: [], rejected: [], strategy: 'free_first'};
-        }
         if (body.action === 'test_account') return {ok: true, latency_ms: 42};
-        return {saved: true};
+        if (body.action === 'save_account') return {saved: true, account_id: 'acc_new_1'};
+        return {saved: true, updated: true, cred_id: 'cred_new'};
       },
       destroy: () => {},
     }),
@@ -460,96 +480,87 @@ const fakeWin = {
 };
 const ctx = vm.createContext({
   window: fakeWin, document: fakeDoc, HTMLElement: FakeEl, AbortController,
-  Date, Math, Number, String, Array, Object, Promise, Error, Set, Map,
+  Date, Math, Number, String, Array, Object, Promise, Error, Set, Map, Intl,
 });
 vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
 
+function findNodes(rootNode, pred, out = []) {
+  if (pred(rootNode)) out.push(rootNode);
+  (rootNode.children || []).forEach((c) => findNodes(c, pred, out));
+  return out;
+}
+
 (async () => {
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(els.get('pool-summary').textContent, '2 / 3 个可调度');
-  assert.equal(els.get('provider-master-list').children.length, 3);
-  assert.deepEqual(els.get('provider-master-list').children.map((node) => node.dataset.providerId),
-    ['e2b', 'blaxel', 'freestyle']);
-  assert.equal(els.get('provider-detail-title').textContent, 'E2B');
-  assert.equal(els.get('legacy-key-section').parentElement, els.get('account-list').children[0].children[1]);
+  // 1. 仅显示已添加的 2 家云商（E2B、Blaxel），未添加的 Freestyle 与 Novita 不生成卡片
+  const cards = els.get('cloud-provider-cards').children;
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.map((c) => c.dataset.providerId), ['e2b', 'blaxel']);
+  assert.equal(els.get('cloud-empty-state').hidden, true);
 
-  // 点击左侧 Blaxel 切换右侧工作台，并验证旧 key-list 容器自动隐藏
-  const blaxelNavBtn = els.get('provider-master-list').children[1];
-  blaxelNavBtn.dispatch('click');
-  assert.equal(els.get('provider-detail-title').textContent, 'Blaxel');
-  assert.equal(els.get('legacy-key-section').parentElement, els.get('cloud-legacy-storage'));
-  assert.equal(els.get('account-list').children.length, 1);
-
-  // 点击测活按钮发送 test_account
-  const testBtn = els.get('account-list').children[0].children[1].children[0].children[0];
-  testBtn.dispatch('click');
+  // 2. Blaxel 卡片内单把 Key 测活应精确传递 cred_id
+  const blaxelCard = cards[1];
+  const testBtns = findNodes(blaxelCard, (n) => n.tagName === 'BUTTON' && n.textContent === '测活');
+  assert.equal(testBtns.length, 1);
+  testBtns[0].dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(calls.some((c) => c.action === 'test_account' && c.account_id === 'acc_bx_1'), true);
+  assert.equal(calls.some((c) => c.action === 'test_account' && c.account_id === 'acc_bx_1' && c.cred_id === 'c1'), true);
 
-  // 点击试算命中并渲染 preview 芯片
-  els.get('routing-simulate').dispatch('click');
+  // 3. Blaxel 卡片内单把 Key 开关 Switch 应调用 update_credential(retired=true)
+  const keySwitches = findNodes(blaxelCard, (n) => n.tagName === 'INPUT' && n.attributes['aria-label'] === '启停 Token-1');
+  assert.equal(keySwitches.length, 1);
+  keySwitches[0].checked = false;
+  keySwitches[0].dispatch('change');
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(els.get('routing-preview').children[0].textContent.includes('预计命中：E2B'));
+  assert.equal(calls.some((c) => c.action === 'update_credential' && c.account_id === 'acc_bx_1' && c.cred_id === 'c1' && c.retired === true), true);
 
-  // 修改未保存的调度策略时，试算不可用且显示费用提醒；后台刷新不能覆盖草稿。
-  els.get('routing-paid-fallback').checked = true;
-  els.get('routing-paid-fallback').dispatch('change');
-  assert.equal(els.get('routing-fee-note').hidden, false);
-  assert.equal(els.get('routing-simulate').disabled, true);
-  assert.equal(els.get('routing-save').disabled, false);
-  els.get('routing-paid-fallback').checked = false;
-  els.get('routing-paid-fallback').dispatch('change');
-  assert.equal(els.get('routing-simulate').disabled, false);
+  // 4. 供应商总开关切换为 disabled
+  const provSwitch = findNodes(blaxelCard, (n) => n.tagName === 'INPUT' && n.attributes['aria-label'] === '启停 Blaxel')[0];
+  provSwitch.checked = false;
+  provSwitch.dispatch('change');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.some((c) => c.action === 'set_provider_enabled' && c.provider_id === 'blaxel' && c.state === 'disabled'), true);
 
-  // 扩展批准切换
+  // 5. 批量添加多行 Key（通过主按钮选择 Novita AI 并一次粘贴两行）
+  els.get('provider-add-btn').dispatch('click');
+  assert.equal(els.get('key-add-dialog').open, true);
+  const novitaBtn = findNodes(els.get('key-add-provider-grid'), (n) => n.tagName === 'BUTTON' && n.children.some((c) => c.textContent === 'Novita AI'))[0];
+  assert.ok(novitaBtn);
+  novitaBtn.dispatch('click');
+  els.get('key-add-secrets').value = '主号=nv_key_111\n备号=nv_key_222';
+  els.get('key-add-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 30));
+  const nvSave = calls.find((c) => c.action === 'save_account' && c.provider_id === 'e2b_compatible');
+  assert.equal(nvSave?.options?.preset, 'novita');
+  assert.equal(nvSave?.api_key, 'nv_key_111');
+  assert.equal(nvSave?.key_alias, '主号');
+  const nvSecond = calls.find((c) => c.action === 'add_credential' && c.account_id === 'acc_new_1');
+  assert.equal(nvSecond?.secret, 'nv_key_222');
+  assert.equal(nvSecond?.alias, '备号');
+
+  // 6. 扩展批准切换
+  assert.equal(els.get('settings-ext-section').hidden, false);
   const extApproveBtn = els.get('extension-list').children[0].children[1];
   extApproveBtn.dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls.some((c) => c.action === 'set_extension' && c.package === 'ext-pkg' && c.approved === true), true);
 
-  // 行内供应商状态切换
-  const blaxelSelect = els.get('provider-state-select');
-  blaxelSelect.value = 'draining';
-  blaxelSelect.dispatch('change');
+  // 7. 云商设置弹窗保存（校验 bool 开关与文本字段收集）
+  const settingsBtn = findNodes(blaxelCard, (n) => n.tagName === 'BUTTON' && n.textContent === '设置')[0];
+  settingsBtn.dispatch('click');
+  assert.equal(els.get('provider-settings-dialog').open, true);
+  const wsInput = findNodes(els.get('provider-settings-fields'), (n) => n.attributes['data-opt-key'] === 'workspace')[0];
+  const privSwitch = findNodes(els.get('provider-settings-fields'), (n) => n.attributes['data-opt-key'] === 'allow_private_endpoint')[0];
+  wsInput.value = 'new-ws';
+  privSwitch.checked = true;
+  els.get('provider-settings-form').dispatch('submit');
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(calls.some((c) => c.action === 'set_provider_enabled' && c.provider_id === 'blaxel' && c.state === 'draining'), true);
+  const bxSave = calls.find((c) => c.action === 'save_account' && c.account_id === 'acc_bx_1');
+  assert.equal(bxSave?.options?.workspace, 'new-ws');
+  assert.equal(bxSave?.options?.allow_private_endpoint, true);
 
-  // 打开新增 Blaxel 账号弹窗：验证 schema.name 文本框与 type:'bool' 复选框可渲染并被保存收集
-  els.get('account-add-btn').dispatch('click');
-  const extraRows = els.get('account-extra-options').children;
-  const wsInput = extraRows[0].children[1];
-  const privCheckbox = extraRows[1].children[1].children[0].children[0].children[0];
-  assert.equal(wsInput.attributes['data-opt-key'], 'workspace');
-  assert.equal(privCheckbox.type, 'checkbox');
-  wsInput.value = 'custom-ws';
-  privCheckbox.checked = true;
-  els.get('account-alias').value = 'NewBlaxel';
-  els.get('account-form').dispatch('submit');
-  await new Promise((r) => setTimeout(r, 20));
-  const saveCall = calls.find((c) => c.action === 'save_account');
-  assert.ok(saveCall);
-  assert.equal(saveCall.options.workspace, 'custom-ws');
-  assert.equal(saveCall.options.allow_private_endpoint, true);
-
-  // Novita 预设应使用 E2B 兼容适配器的已知选项，不创建虚构的 Provider。
-  els.get('provider-add-btn').dispatch('click');
-  assert.equal(els.get('cloud-preset-dialog').open, true);
-  els.get('cloud-preset-search').value = 'Novita';
-  els.get('cloud-preset-search').dispatch('input');
-  assert.equal(els.get('cloud-preset-list').children.length, 1);
-  els.get('cloud-preset-list').children[0].dispatch('click');
-  assert.equal(els.get('cloud-preset-dialog').open, false);
-  assert.equal(els.get('account-provider-id').value, 'e2b_compatible');
-  assert.equal(els.get('account-lane').value, 'free');
-  els.get('account-alias').value = 'Novita fixture';
-  els.get('account-form').dispatch('submit');
-  await new Promise((r) => setTimeout(r, 20));
-  const novitaSave = calls.find((c) => c.action === 'save_account' && c.alias === 'Novita fixture');
-  assert.equal(novitaSave?.provider_id, 'e2b_compatible');
-  assert.equal(novitaSave?.options?.preset, 'novita');
-
-  // 验证 panel-insights 在仅有多云账号时不会误报 no_keys
+  // 8. panel-insights 在仅有多云账号时不会误报 no_keys
   const insightsCtx = vm.createContext({
     window: {E2BPanelInsights: null}, Date, Math, Number, String, Array, Object, Set, Map,
   });
@@ -564,7 +575,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   }, {});
   assert.equal(insights.some((it) => it.id === 'no_keys'), false);
 
-  console.log('master-detail provider workbench VM assertions passed');
+  console.log('provider cards workbench VM assertions passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 """
         node = shutil.which("node")
@@ -579,7 +590,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("master-detail provider workbench VM assertions passed", res.stdout)
+        self.assertIn("provider cards workbench VM assertions passed", res.stdout)
 
 
 if __name__ == "__main__":

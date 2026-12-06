@@ -1,11 +1,11 @@
-/* Resource list and detail drawer. Server text is inserted with textContent. */
+/* 沙箱实例列表与右侧滑出详情抽屉（纯 DOM 安全构建） */
 (function initSessionsModule(root) {
   'use strict';
 
   function createController(deps) {
     const {
       $, element, text, parseSessionIdentity, formatRelativeTime, formatLocalTime, formatDuration,
-      formatKeyDisplay, displayNumber, copySandboxId, openConfirmation, fetchHistory,
+      formatKeyDisplay, displayNumber, copySandboxId, openConfirmation, fetchHistory, closeDialog,
       safeFailure, statusLabels, blockedLabels, executionLabels, isActionBusy,
     } = deps;
     const inventory = $('sessions-section');
@@ -19,6 +19,12 @@
     let retentionSeconds = 0;
     let latestSnapshot = null;
     let sessionRefreshNeeded = false;
+
+    function closeDrawer() {
+      if (!dialog?.open) return;
+      if (typeof closeDialog === 'function') closeDialog(dialog);
+      else dialog.close();
+    }
 
     function providerName(session) {
       return session.provider_name || session.provider_id || 'E2B';
@@ -45,8 +51,8 @@
       if (session.busy === true && state !== 'running') node.appendChild(element('span', 'instance-secondary', '执行中'));
       if (session.owner_known === false) node.appendChild(element('span', 'instance-warning', 'Key 缺失'));
       if (session.legacy_scope === true) {
-        const legacy = element('span', 'instance-secondary', '旧作用域');
-        legacy.title = '隔离策略已变更，新对话不再复用';
+        const legacy = element('span', 'instance-secondary', '旧模式');
+        legacy.title = '隔离策略已变更';
         node.appendChild(legacy);
       }
       return node;
@@ -67,10 +73,13 @@
       if (parsed.raw) origin.title = parsed.raw;
       identity.appendChild(origin);
       tr.appendChild(identity);
+
       const status = element('td', 'col-status instance-state');
       status.appendChild(statusBadge(session));
       tr.appendChild(status);
+
       tr.appendChild(element('td', 'instance-provider', providerName(session)));
+
       const time = element('td', 'instance-activity');
       const relative = element('span', 'mono', formatRelativeTime(session.last_active, Date.now()));
       relative.title = formatLocalTime(session.last_active);
@@ -78,14 +87,17 @@
       time.appendChild(element('span', 'instance-mobile-label', '活跃'));
       time.appendChild(relative);
       tr.appendChild(time);
+
       const bill = element('td', 'instance-billed');
-      bill.appendChild(element('span', 'instance-mobile-label', '近 7 天计费'));
+      bill.appendChild(element('span', 'instance-mobile-label', '近 7 天'));
       bill.appendChild(element('span', 'mono', runtimeLabel(session)));
       tr.appendChild(bill);
+
       const actions = element('td', 'instance-actions');
       actions.setAttribute('aria-hidden', 'true');
       actions.appendChild(element('span', 'instance-chevron'));
       tr.appendChild(actions);
+
       tr.addEventListener('click', (event) => {
         if (event.target.closest('button, a, input, select') || globalThis.getSelection?.()?.type === 'Range') return;
         show(session, open);
@@ -132,22 +144,21 @@
         ['最近活跃', formatLocalTime(session.last_active), 'mono'],
         ['创建时间', formatLocalTime(session.created_at), 'mono'],
         ['休眠时间', formatLocalTime(session.paused_at), 'mono'],
-        ['近 7 天计费时长', runtimeLabel(session), 'mono'],
+        ['近 7 天计费', runtimeLabel(session), 'mono'],
       ]);
       if (hasRetention) {
         const field = element('div', 'instance-detail-field');
         const value = element('dd', 'mono');
         value.id = 'session-detail-expiry';
-        field.append(element('dt', '', '预计保留时长'), value);
+        field.append(element('dt', '', '剩余保留'), value);
         lifecycle.appendChild(field);
       }
       $('session-detail-lifecycle').replaceChildren(lifecycle);
       $('session-detail-binding').replaceChildren(makeDetails([
-        ['云服务商', providerName(session)],
-        ['账号', session.account_alias || session.account_id || '—'],
+        ['云商', providerName(session)],
         ['API Key', formatKeyDisplay(session.key_label, session.key_alias)],
         ['会话', [parsed.platform, parsed.title].filter(Boolean).join(' · ')],
-        ['运行环境', session.template || '默认环境'],
+        ['环境', session.template || '默认'],
       ]));
       $('session-detail-files').replaceChildren(makeDetails([
         ['待上传', displayNumber(session.pending_files), 'mono'],
@@ -179,11 +190,11 @@
       if (!selection || !dialog?.open) return;
       const ref = selection.historyRef || '';
       if (!/^[0-9a-f]{24}$/.test(ref)) {
-        renderHistoryState('当前快照未提供会话记录编号');
+        renderHistoryState('暂无会话编号');
         return;
       }
       const seq = ++historySeq;
-      renderHistoryState('正在加载记录…');
+      renderHistoryState('加载中…');
       $('session-detail-history-retry').hidden = true;
       try {
         const data = await fetchHistory({action: 'history', session: ref, key_ref: '', result: '', page});
@@ -191,7 +202,7 @@
         historyPage = page;
         const rows = Array.isArray(data?.rows) ? data.rows : [];
         if (!rows.length) {
-          renderHistoryState('暂无会话执行记录');
+          renderHistoryState('暂无记录');
           $('session-detail-history-prev').disabled = page === 0;
           return;
         }
@@ -207,7 +218,7 @@
             element('time', 'mono', formatLocalTime(entry.started)),
             resultNode,
             element('span', 'instance-secondary', keys.get(entry.key_ref) || '—'),
-            element('span', 'mono', Number.isFinite(entry.seconds) ? `${entry.seconds.toFixed(1)} s` : '—'),
+            element('span', 'mono', Number.isFinite(entry.seconds) ? `${entry.seconds.toFixed(1)}s` : '—'),
           );
           return item;
         }));
@@ -256,7 +267,7 @@
 
     function destroy() {
       historySeq += 1;
-      if (dialog?.open) dialog.close();
+      closeDrawer();
     }
 
     $('session-detail-close')?.addEventListener('click', destroy);
@@ -266,7 +277,6 @@
     $('session-detail-history-prev')?.addEventListener('click', () => { void loadHistory(Math.max(historyPage - 1, 0)); });
     $('session-detail-history-next')?.addEventListener('click', () => { void loadHistory(historyPage + 1); });
     $('session-detail-history-retry')?.addEventListener('click', () => { void loadHistory(historyPage); });
-    dialog?.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
     dialog?.addEventListener('close', () => {
       historySeq += 1;
       if (previousFocus?.isConnected && !sessionRefreshNeeded) previousFocus.focus();

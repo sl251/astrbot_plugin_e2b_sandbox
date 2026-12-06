@@ -61,6 +61,7 @@ _MANAGEMENT_FIELDS = {
     "save_account": {"provider_id", "alias"},
     "delete_account": {"account_id"},
     "add_credential": {"account_id", "secret"},
+    "update_credential": {"account_id", "cred_id"},
     "remove_credential": {"account_id", "cred_id"},
     "test_account": {"account_id"},
     "calibrate_quota": {"account_id", "remaining_usd"},
@@ -73,6 +74,8 @@ _OPTIONAL_MANAGEMENT_FIELDS = {
     "set_group": {"provider_policy"},
     "save_account": {"account_id", "api_key", "key_alias", "options", "billing_mode", "lane", "priority", "state"},
     "add_credential": {"alias"},
+    "update_credential": {"alias", "retired"},
+    "test_account": {"cred_id"},
     "simulate_routing": {"group"},
 }
 
@@ -884,7 +887,7 @@ class WebPanel:
             return {"saved": True}
         if action in (
             "set_provider_enabled", "save_account", "delete_account",
-            "add_credential", "remove_credential", "test_account",
+            "add_credential", "update_credential", "remove_credential", "test_account",
             "calibrate_quota", "set_routing", "simulate_routing", "set_extension",
         ):
             return await self._manage_multi_provider(action, data, invalid)
@@ -1002,6 +1005,34 @@ class WebPanel:
                 raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
             return {"cred_id": cred_id}
 
+        if action == "update_credential":
+            acc_id = str(data.get("account_id") or "").strip()
+            cred_id = str(data.get("cred_id") or "").strip()
+            has_alias = "alias" in data
+            has_retired = "retired" in data
+            if not acc_id or not cred_id or (not has_alias and not has_retired):
+                raise invalid
+            alias = None
+            if has_alias:
+                if not isinstance(data["alias"], str) or len(data["alias"].strip()) > 40:
+                    raise invalid
+                alias = data["alias"].strip()
+            retired = None
+            if has_retired:
+                if type(data["retired"]) is not bool:
+                    raise invalid
+                retired = data["retired"]
+            if pool.get_internal_account(acc_id) is None:
+                raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+            try:
+                pool.update_credential(account_id=acc_id, cred_id=cred_id, alias=alias, retired=retired)
+            except ValueError as exc:
+                msg = str(exc)
+                if "配置" in msg:
+                    raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
+                raise PanelError("credential_not_found", "目标凭据不存在。", 404) from None
+            return {"updated": True}
+
         if action == "remove_credential":
             acc_id = str(data.get("account_id") or "").strip()
             cred_id = str(data.get("cred_id") or "").strip()
@@ -1029,18 +1060,34 @@ class WebPanel:
 
         if action == "test_account":
             acc_id = str(data.get("account_id") or "").strip()
-            if not acc_id:
+            req_cred_id = str(data.get("cred_id") or "").strip() if "cred_id" in data else ""
+            if not acc_id or ("cred_id" in data and not isinstance(data.get("cred_id"), str)):
                 raise invalid
             acc = pool.get_internal_account(acc_id)
             if acc is None:
                 raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
             provider = plugin._get_provider(acc["provider_id"])
             creds = [c for c in (acc.get("credentials") or ()) if c.get("secret")]
-            active_creds = [c for c in creds if not c.get("retired")] or creds
-            if not active_creds:
+            target_cred = None
+            if req_cred_id:
+                target_cred = next(
+                    (
+                        c for c in creds
+                        if c.get("cred_id") == req_cred_id
+                        or c.get("fingerprint") == req_cred_id
+                        or self._key_ref(c.get("fingerprint") or "") == req_cred_id
+                    ),
+                    None,
+                )
+                if target_cred is None:
+                    raise PanelError("credential_not_found", "目标凭据不存在。", 404)
+            else:
+                active_creds = [c for c in creds if not c.get("retired")] or creds
+                target_cred = active_creds[0] if active_creds else None
+            if target_cred is None:
                 pool.record_health(acc_id, ok=False, error="未配置有效凭据")
                 return {"ok": False, "error": "未配置有效凭据", "latency_ms": 0}
-            secret = active_creds[0]["secret"]
+            secret = target_cred["secret"]
             proxy = str(config_get(plugin.config, "proxy", "") or "").strip()
             started = time.monotonic()
             ok = False
@@ -1077,6 +1124,13 @@ class WebPanel:
                 err_msg = pool.redact(f"{type(exc).__name__}: {exc}")[:160]
             latency_ms = max(0, int((time.monotonic() - started) * 1000))
             pool.record_health(acc_id, ok=ok, error=err_msg, quota_payload=quota_payload)
+            pool.record_credential_health(
+                acc_id,
+                target_cred.get("fingerprint") or "",
+                ok=ok,
+                latency_ms=latency_ms,
+                error=err_msg,
+            )
             return {"ok": ok, "error": err_msg, "latency_ms": latency_ms, "quota": quota_payload}
 
         if action == "set_routing":

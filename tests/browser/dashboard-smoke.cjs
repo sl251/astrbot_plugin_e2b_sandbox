@@ -23,7 +23,7 @@ async function load(browser, density, theme, width, height, extra = '') {
 }
 
 async function ready(frame) {
-  await frame.locator('#last-updated').filter({hasText: /\d/}).waitFor();
+  await frame.locator('#last-updated').filter({hasText: /\d/}).waitFor({state: 'attached'});
   assert.equal(await frame.locator('#notice-bar').isVisible(), false);
 }
 
@@ -103,7 +103,7 @@ async function main() {
         await frame.locator('#session-search').fill('qa-sandbox-0002');
         await page.waitForTimeout(230);
         await frame.locator('#session-list tr').filter({hasText:'qa-sandbox-0002'}).waitFor();
-        await frame.locator('#status-filter').selectOption('running');
+        await frame.locator('#status-pills button[data-filter="running"]').click();
         await frame.locator('#session-empty').waitFor();
         await frame.locator('#reset-filters').click();
         await frame.locator('#session-list tr').first().waitFor();
@@ -118,25 +118,16 @@ async function main() {
         await frame.locator('#group-search').fill('100101');
         assert.equal(await frame.locator('#group-known option').count(), 2);
         await frame.locator('#group-known').selectOption({value:'qq:GroupMessage:100101'});
-        await frame.locator('#group-scope').selectOption('group_member');
+        await frame.locator('#group-scope-seg button[data-val="group_member"]').click();
         await page.screenshot({path: path.join(output, '1440-group-dialog.png')});
         await frame.locator('#group-save').click();
         await frame.locator('#group-dialog').waitFor({state:'hidden'});
         await frame.locator('#group-rules').getByText('100101',{exact:true}).waitFor();
         await clickTab(frame, 'keys');
-        const providers = frame.locator('#provider-master-list');
-        await providers.getByText('Blaxel',{exact:true}).click();
-        await frame.locator('.cloud-account > summary').filter({hasText:'开发测试'}).click();
-        await frame.getByText('主凭据',{exact:true}).waitFor();
-        await frame.getByText('备用凭据',{exact:true}).waitFor();
-        await shot(page,frame,'1440-light-many-cloud-blaxel');
-        await frame.locator('#cloud-routing-shortcut').click();
-        await frame.locator('#tabpanel-settings').waitFor();
-        const strategy = frame.locator('#routing-strategy');
-        await strategy.selectOption(await strategy.inputValue() === 'priority' ? 'free_first' : 'priority');
-        await frame.locator('#routing-save').click();
-        await frame.locator('#routing-simulate').click();
-        await frame.locator('#routing-preview').filter({hasText:/命中|没有|未命中|无可用/}).waitFor();
+        await frame.locator('.provider-card[data-provider-id="blaxel"]').getByText('主凭据', {exact:true}).waitFor();
+        await frame.locator('.provider-card[data-provider-id="blaxel"]').getByText('备用凭据', {exact:true}).waitFor();
+        await shot(page,frame,'1440-light-many-cloud-cards');
+        await clickTab(frame, 'settings');
         const runtime = frame.locator('[data-edit-config="runtime"]');
         await runtime.click();
         const config = frame.locator('#panel-config-dialog');
@@ -148,10 +139,10 @@ async function main() {
         await frame.locator('#panel-config-save').click();
         await config.waitFor({state:'hidden'});
         await frame.locator('#capacity-limit-detail').filter({hasText:previous === '19' ? '18' : '19'}).waitFor();
-        // Security-sensitive changes require a separate acknowledgement.
+        // 安全敏感配置变动需二次勾选风险确认
         await clickTab(frame,'groups');
         await frame.locator('[data-edit-config="access"]').click();
-        const admission = config.getByRole('switch',{name:'限制为白名单用户',exact:true});
+        const admission = config.getByRole('switch',{name:'仅白名单用户可用',exact:true});
         if (!await admission.isChecked()) {
           await admission.check();
           await frame.locator('#panel-config-save').click();
@@ -166,23 +157,19 @@ async function main() {
       if (density === 'empty') {
         await clickTab(frame,'keys');
         await frame.locator('#cloud-empty-state').waitFor();
-        assert.equal(await frame.locator('#provider-workbench').isVisible(),false);
+        assert.equal(await frame.locator('#cloud-provider-cards').isVisible(),false);
         await frame.locator('#provider-add-btn').click();
-        await frame.locator('#cloud-preset-search').fill('Novita');
-        const preset = frame.locator('.cloud-preset-option');
-        assert.equal(await preset.count(),1);
-        await page.screenshot({path: path.join(output,'320-provider-picker.png')});
-        await preset.click();
-        await frame.locator('#account-dialog').waitFor();
-        await page.screenshot({path: path.join(output,'320-novita-form.png')});
-        await frame.locator('#account-cancel').click();
+        await frame.locator('#key-add-dialog').waitFor();
+        await frame.locator('#key-add-provider-grid').getByText('Novita AI', {exact:true}).click();
+        await page.screenshot({path: path.join(output,'320-key-add-dialog.png')});
+        await frame.locator('#key-add-cancel').click();
         await clickTab(frame,'sessions');
         assert.equal(await frame.locator('.instances-pagination').isVisible(),false);
         assert.equal(await frame.locator('#session-search').isVisible(),false);
         assert.equal(await frame.locator('#cloud-check').isVisible(),true);
       } else if (density === 'few') {
         await clickTab(frame,'keys');
-        assert.equal(await frame.locator('#provider-master-list button').count(),1);
+        assert.equal(await frame.locator('#cloud-provider-cards .provider-card').count(),1);
       }
       await page.close();
       console.log(`PASS ${width}px ${theme} / ${density}: all 5 pages`);
