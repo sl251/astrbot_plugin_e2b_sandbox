@@ -94,31 +94,46 @@
         const schema = Array.isArray(targetProv?.config_schema) ? targetProv.config_schema : [];
         const existingOpts = (account && account.options && typeof account.options === 'object') ? account.options : {};
         schema.forEach((field) => {
-          if (!field || !field.key) return;
+          const optKey = field && (field.key || field.name);
+          if (!optKey) return;
           const wrap = el('div', 'form-field');
-          const lbl = el('label', '', field.label || field.key);
-          lbl.setAttribute('for', `acc-opt-${field.key}`);
-          wrap.appendChild(lbl);
-
-          if (field.type === 'select' && Array.isArray(field.options)) {
-            const sel = el('select', 'select');
-            sel.id = `acc-opt-${field.key}`;
-            sel.setAttribute('data-opt-key', field.key);
-            field.options.forEach((opt) => {
-              const o = el('option', '', opt.label || opt.value);
-              o.value = opt.value;
-              sel.appendChild(o);
-            });
-            sel.value = existingOpts[field.key] ?? field.default ?? (field.options[0]?.value || '');
-            wrap.appendChild(sel);
+          if (field.type === 'bool' || field.type === 'boolean') {
+            const toggleLbl = el('label', 'routing-toggle');
+            toggleLbl.setAttribute('for', `acc-opt-${optKey}`);
+            const chk = el('input');
+            chk.id = `acc-opt-${optKey}`;
+            chk.type = 'checkbox';
+            chk.setAttribute('data-opt-key', optKey);
+            chk.setAttribute('data-opt-type', 'bool');
+            chk.checked = existingOpts[optKey] !== undefined ? Boolean(existingOpts[optKey]) : Boolean(field.default);
+            toggleLbl.appendChild(chk);
+            toggleLbl.appendChild(el('span', '', field.label || optKey));
+            wrap.appendChild(toggleLbl);
           } else {
-            const inp = el('input', 'text-input mono');
-            inp.id = `acc-opt-${field.key}`;
-            inp.type = 'text';
-            inp.setAttribute('data-opt-key', field.key);
-            inp.value = existingOpts[field.key] !== undefined ? String(existingOpts[field.key]) : String(field.default || '');
-            if (field.placeholder) inp.placeholder = field.placeholder;
-            wrap.appendChild(inp);
+            const lbl = el('label', '', field.label || optKey);
+            lbl.setAttribute('for', `acc-opt-${optKey}`);
+            wrap.appendChild(lbl);
+
+            if (field.type === 'select' && Array.isArray(field.options)) {
+              const sel = el('select', 'select');
+              sel.id = `acc-opt-${optKey}`;
+              sel.setAttribute('data-opt-key', optKey);
+              field.options.forEach((opt) => {
+                const o = el('option', '', opt.label || opt.value);
+                o.value = opt.value;
+                sel.appendChild(o);
+              });
+              sel.value = existingOpts[optKey] ?? field.default ?? (field.options[0]?.value || '');
+              wrap.appendChild(sel);
+            } else {
+              const inp = el('input', 'text-input mono');
+              inp.id = `acc-opt-${optKey}`;
+              inp.type = 'text';
+              inp.setAttribute('data-opt-key', optKey);
+              inp.value = existingOpts[optKey] !== undefined ? String(existingOpts[optKey]) : String(field.default || '');
+              if (field.placeholder) inp.placeholder = field.placeholder;
+              wrap.appendChild(inp);
+            }
           }
           optsContainer.appendChild(wrap);
         });
@@ -139,6 +154,7 @@
       if (!dlg || typeof dlg.showModal !== 'function') return;
       $('input-modal-title').textContent = title;
       const field = $('input-modal-value');
+      field.type = placeholder === 'secret' ? 'password' : 'text';
       field.value = initialValue !== undefined && initialValue !== null ? String(initialValue) : '';
       field.placeholder = placeholder || '';
       const aliasField = $('input-modal-extra');
@@ -449,9 +465,10 @@
           extList.replaceChildren(el('span', 'muted small', '未发现第三方扩展包'));
         } else {
           extList.replaceChildren(...exts.map((ext) => {
+            const epName = ext.entry_point || ext.name || '';
             const row = el('div', 'ext-row');
             const left = el('div', 'ext-info');
-            left.appendChild(el('span', 'mono', `${ext.package}:${ext.entry_point}`));
+            left.appendChild(el('span', 'mono', `${ext.package}:${epName}`));
             left.appendChild(el('span', ext.loaded ? 'chip chip--running' : 'chip chip--neutral',
               ext.loaded ? '已加载' : (ext.approved ? '已批准' : '未授权')));
             if (ext.error) {
@@ -466,7 +483,7 @@
             btn.addEventListener('click', () => {
               void deps.manage(
                 'write',
-                {action: 'set_extension', package: ext.package, entry_point: ext.entry_point, approved: !ext.approved},
+                {action: 'set_extension', package: ext.package, entry_point: epName, approved: !ext.approved},
                 () => deps.showToast(ext.approved ? '已卸载扩展' : '已加载外部扩展', 'success'),
                 {updateSnapshot: true, button: btn},
               );
@@ -513,6 +530,9 @@
       $('account-add-btn')?.addEventListener('click', () => openAccountDialog(selectedProviderId, null));
       $('account-dialog-close')?.addEventListener('click', closeAccountDialog);
       $('account-cancel')?.addEventListener('click', closeAccountDialog);
+      $('account-dialog')?.addEventListener('cancel', () => {
+        if (typeof deps.schedulePoll === 'function') deps.schedulePoll();
+      });
       $('account-form')?.addEventListener('submit', (ev) => {
         ev.preventDefault();
         const pid = $('account-provider-id')?.value || selectedProviderId;
@@ -524,18 +544,22 @@
         }
         const options = {};
         const extraWrap = $('account-extra-options');
-        if (extraWrap && Array.isArray(extraWrap.children)) {
-          extraWrap.children.forEach((fieldNode) => {
-            const inputs = fieldNode.children || [];
-            inputs.forEach((child) => {
-              const k = child.getAttribute ? child.getAttribute('data-opt-key') : '';
-              if (k) {
-                const v = String(child.value || '').trim();
-                if (v) options[k] = v;
-              }
-            });
-          });
-        }
+        const collectOptNodes = (node) => {
+          if (!node) return;
+          const k = node.getAttribute ? node.getAttribute('data-opt-key') : '';
+          if (k) {
+            if (node.type === 'checkbox' || (node.getAttribute && node.getAttribute('data-opt-type') === 'bool')) {
+              options[k] = Boolean(node.checked);
+            } else {
+              const v = String(node.value || '').trim();
+              if (v) options[k] = v;
+            }
+          }
+          if (node.children) {
+            Array.from(node.children).forEach(collectOptNodes);
+          }
+        };
+        if (extraWrap) collectOptNodes(extraWrap);
         const payload = {
           action: 'save_account',
           provider_id: pid,
@@ -566,6 +590,9 @@
       $('input-modal-cancel')?.addEventListener('click', () => {
         const dlg = $('input-modal');
         if (dlg && dlg.open) dlg.close();
+        if (typeof deps.schedulePoll === 'function') deps.schedulePoll();
+      });
+      $('input-modal')?.addEventListener('cancel', () => {
         if (typeof deps.schedulePoll === 'function') deps.schedulePoll();
       });
     }

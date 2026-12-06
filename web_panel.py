@@ -269,10 +269,14 @@ class WebPanel:
     def _public_text(self, value, limit=240):
         if not isinstance(value, str):
             return ""
-        pool = getattr(self.plugin, "_key_pool", None)
-        raw_keys = getattr(pool, "_keys", {})
+        resource_pool = getattr(self.plugin, "_resource_pool", None)
+        secrets_iter = (
+            resource_pool.all_secrets()
+            if resource_pool is not None
+            else getattr(getattr(self.plugin, "_key_pool", None), "_keys", {}).values()
+        )
         # 在截断之前先按密钥从长到短完整脱敏，防止意外混入会话名或沙箱 ID 的密钥前缀泄露
-        for key in sorted((v for v in raw_keys.values() if isinstance(v, str) and v),
+        for key in sorted({v for v in secrets_iter if isinstance(v, str) and v},
                           key=len, reverse=True):
             value = value.replace(key, "[已脱敏]")
         value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
@@ -397,7 +401,10 @@ class WebPanel:
             try:
                 prov_obj = plugin._get_provider(provider_id)
                 provider_name = prov_obj.display_name
-                supports_pause = prov_obj.capabilities.pause_mode != PauseMode.NONE
+                if hasattr(plugin, "_session_pause_mode"):
+                    supports_pause = plugin._session_pause_mode(meta, provider=prov_obj) != PauseMode.NONE
+                else:
+                    supports_pause = prov_obj.capabilities.pause_mode != PauseMode.NONE
             except Exception:
                 supports_pause = True
             account_alias = ""
@@ -771,6 +778,13 @@ class WebPanel:
             key: self._public_text(alias_getter(key), 40) if callable(alias_getter) else ""
             for key in pool._order
         }
+        resource_pool = getattr(self.plugin, "_resource_pool", None)
+        if resource_pool is not None:
+            for target in resource_pool.inventory_targets():
+                tid = target.get("key_id") or ""
+                if tid and tid not in labels:
+                    labels[tid] = f"{target.get('provider_id', 'cloud')} · {self._public_text(target.get('alias') or tid[-8:], 32)}"
+                    aliases[tid] = self._public_text(target.get("alias") or "", 40)
         for finding in findings:
             kind, session, key, sandbox_id, state, target = finding
             public_id = self._public_text(sandbox_id, 256)
@@ -779,16 +793,16 @@ class WebPanel:
             if target and repairable_target and not self._busy(session):
                 ref = secrets.token_hex(32)
                 self._findings[ref] = finding
-            rows.append({"kind": kind, "session": self._public_text(session), "key_label": labels.get(key, ""),
+            rows.append({"kind": kind, "session": self._public_text(session), "key_label": labels.get(key, key or ""),
                          "key_alias": aliases.get(key, ""), "sandbox_id": public_id, "cloud_state": state,
                          "finding_ref": ref})
         self._findings_until = time.monotonic() + 300
         self._cloud_empty_keys = candidates & empty_keys
         return {
             "findings": rows,
-            "incomplete_keys": [labels[key] for key in incomplete],
+            "incomplete_keys": [labels.get(key, key or "unknown") for key in incomplete],
             "incomplete_details": [
-                {"key_label": labels[key], "key_alias": aliases.get(key, ""),
+                {"key_label": labels.get(key, key or "unknown"), "key_alias": aliases.get(key, ""),
                  "reason": incomplete_reasons.get(key, "network")}
                 for key in incomplete
             ],
@@ -889,11 +903,21 @@ class WebPanel:
             alias = str(data.get("alias") or "").strip()
             if not pid or not alias or len(alias) > 60:
                 raise invalid
-            if plugin._providers.get(pid) is None:
+            prov_obj = plugin._providers.get(pid)
+            if prov_obj is None:
                 raise PanelError("provider_not_found", "未找到指定的云沙箱供应商。", 404)
             options = data.get("options") if "options" in data else {}
             if not isinstance(options, dict):
                 raise invalid
+            bool_keys = {"allow_private_endpoint"}
+            for field in getattr(prov_obj, "config_schema", ()) or ():
+                if isinstance(field, dict) and field.get("type") in ("bool", "boolean"):
+                    fname = str(field.get("key") or field.get("name") or "")
+                    if fname:
+                        bool_keys.add(fname)
+            for opt_k, opt_v in options.items():
+                if opt_k in bool_keys and type(opt_v) is not bool:
+                    raise invalid
             lane = str(data.get("lane") or "free").strip()
             state = str(data.get("state") or "enabled").strip()
             priority = data.get("priority", 100)
@@ -987,10 +1011,11 @@ class WebPanel:
                 raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
             provider = plugin._get_provider(acc["provider_id"])
             creds = [c for c in (acc.get("credentials") or ()) if c.get("secret")]
-            if not creds:
+            active_creds = [c for c in creds if not c.get("retired")] or creds
+            if not active_creds:
                 pool.record_health(acc_id, ok=False, error="未配置有效凭据")
                 return {"ok": False, "error": "未配置有效凭据", "latency_ms": 0}
-            secret = creds[0]["secret"]
+            secret = active_creds[0]["secret"]
             proxy = str(config_get(plugin.config, "proxy", "") or "").strip()
             started = time.monotonic()
             ok = False
@@ -1002,8 +1027,14 @@ class WebPanel:
                     timeout=15,
                 )
                 ok = bool(res.get("ok")) if isinstance(res, dict) else bool(res)
-                if isinstance(res, dict) and isinstance(res.get("quota"), dict):
-                    quota_payload = dict(res["quota"])
+                if isinstance(res, dict):
+                    if isinstance(res.get("quota"), dict):
+                        quota_payload = dict(res["quota"])
+                    elif any(k in res for k in ("saved_count", "running_count", "paused_count", "remaining_usd", "fleet_counts")):
+                        quota_payload = {
+                            k: v for k, v in res.items()
+                            if k not in ("ok", "provider_id", "latency_ms", "error", "message", "raw")
+                        }
                 if not ok:
                     err_msg = pool.redact(res.get("error") or res.get("message") or "连通性测试失败") if isinstance(res, dict) else "连通性测试失败"
                 elif provider.capabilities.quota_query and not quota_payload:

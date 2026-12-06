@@ -23,15 +23,27 @@
 
     const issues = [];
 
-    if (keys && keys.length === 0) {
+    const accounts = Array.isArray(snapshot.accounts)
+      ? snapshot.accounts.filter((item) => item && typeof item === 'object')
+      : null;
+    const hasConfiguredMultiCloud = Boolean(
+      accounts && accounts.some((acc) => Number(acc.credential_count || 0) > 0)
+    );
+    const hasActiveMultiCloud = Boolean(
+      accounts && accounts.some((acc) => acc.effective_status === 'enabled' && Number(acc.active_credential_count || 0) > 0)
+    );
+
+    if (keys && keys.length === 0 && !hasConfiguredMultiCloud) {
       issues.push({
         level: 'error',
         id: 'no_keys',
-        title: '未配置 E2B API Key',
-        detail: '需先在插件配置中填写至少一把 E2B API Key，才能创建并运行云沙箱。',
-        field: 'E2B API Keys',
+        title: '未配置云沙箱凭据',
+        detail: '需至少配置一个云商账号或 E2B API Key，才能创建并运行云沙箱。',
+        field: '云商与密钥 / E2B API Keys',
       });
-    } else if (keys && keys.length > 0 && keys.every((item) => item.available === false)) {
+    } else if (
+      keys && keys.length > 0 && keys.every((item) => item.available === false) && !hasActiveMultiCloud
+    ) {
       issues.push({
         level: 'error',
         id: 'keys_unavailable',

@@ -1053,3 +1053,18 @@ class UsageStore:
             }
             for row in rows
         }
+
+    def get_account_lifetime_cost(self, account_id: str = "") -> dict[str, float]:
+        """汇总每个账号在全部自然月累计产生的估算美元花费（防跨月校准回弹）。"""
+        if account_id:
+            rows = self.db.execute(
+                "SELECT account_id, COALESCE(SUM(estimated_cost_usd), 0) "
+                "FROM account_usage_monthly WHERE account_id = ? GROUP BY account_id",
+                (str(account_id),),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT account_id, COALESCE(SUM(estimated_cost_usd), 0) "
+                "FROM account_usage_monthly GROUP BY account_id"
+            ).fetchall()
+        return {row[0]: float(row[1] or 0.0) for row in rows}

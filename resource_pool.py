@@ -274,18 +274,29 @@ class ResourcePool:
                 "readonly_keys": True,
             }
 
-        # 3. SQLite 动态账号覆盖或新增
+        # 3. SQLite 动态账号覆盖或新增（config 来源账号仅叠加校准与健康状态，不覆盖静态配置权威性）
         for acc_id, row in db_accounts.items():
             if acc_id == LEGACY_E2B_ACCOUNT_ID:
                 continue
-            existing = accounts.get(acc_id, {})
+            existing = accounts.get(acc_id)
+            if existing and existing.get("source") == "config":
+                merged_opts = copy.deepcopy(existing["options"])
+                for cal_k in ("calibrated_month", "calibrated_spent", "calibrated_total_usd"):
+                    if cal_k in row["options"]:
+                        merged_opts[cal_k] = row["options"][cal_k]
+                existing["options"] = merged_opts
+                existing["manual_remaining_usd"] = row["manual_remaining_usd"]
+                existing["manual_calibrated_at"] = row["manual_calibrated_at"]
+                existing["last_checked_at"] = row["last_checked_at"]
+                existing["last_check_ok"] = row["last_check_ok"]
+                existing["last_check_error"] = row["last_check_error"] or ""
+                existing["last_quota"] = copy.deepcopy(row["last_quota"])
+                continue
             creds = list(creds_by_account.get(acc_id, ()))
-            if not creds and existing.get("credentials"):
-                creds = list(existing["credentials"])
             accounts[acc_id] = {
                 "account_id": acc_id,
                 "provider_id": row["provider_id"],
-                "alias": row["alias"] or existing.get("alias") or row["provider_id"],
+                "alias": row["alias"] or row["provider_id"],
                 "state": row["state"] or "enabled",
                 "priority": row["priority"],
                 "lane": row["lane"] or "free",
@@ -305,13 +316,17 @@ class ResourcePool:
         return accounts
 
     def all_secrets(self) -> list[str]:
-        """收集全部账号下的原始凭据用于日志/错误文本脱敏。"""
+        """收集全部账号下的原始凭据（含复合凭据拆分后的 token）用于全局脱敏。"""
         secrets_list = list(self.key_pool._keys.values())
         for acc in self._build_accounts_map().values():
             for cred in acc.get("credentials", ()):
                 sec = cred.get("secret")
                 if sec:
                     secrets_list.append(sec)
+                    if ":" in sec:
+                        _, _, bare = sec.partition(":")
+                        if bare and len(bare) >= 4:
+                            secrets_list.append(bare)
         return [s for s in secrets_list if s]
 
     def redact(self, value) -> str:
@@ -399,6 +414,15 @@ class ResourcePool:
             }
 
         fleet = last_quota.get("fleet_counts")
+        if (not isinstance(fleet, dict) or not fleet) and (
+            last_quota.get("source") == "fleet_counts"
+            or any(k in last_quota for k in ("saved_count", "running_count", "paused_count"))
+        ):
+            fleet = {
+                "total": int(last_quota.get("saved_count") or 0),
+                "running": int(last_quota.get("running_count") or 0),
+                "paused": int(last_quota.get("paused_count") or 0),
+            }
         if isinstance(fleet, dict) and fleet:
             total_vms = int(fleet.get("total") or 0)
             limit_vms = int(last_quota.get("saved_vm_limit") or saved_limit or 10)
@@ -416,18 +440,23 @@ class ResourcePool:
                 "exhausted": False,
             }
 
-        # 2. 手动校准账本
+        # 2. 手动校准账本（基于全历史累计花费差值，避免自然月切换时剩余额度回弹）
         manual = account.get("manual_remaining_usd")
         if manual is not None:
-            baseline_month = str(options.get("calibrated_month") or "")
-            baseline_spent = float(_safe_float(options.get("calibrated_spent"), 0.0) or 0.0)
-            current_month = self.usage.month_key()
-            if baseline_month == current_month:
-                delta_spent = max(0.0, month_cost - baseline_spent)
-            elif baseline_month:
-                delta_spent = month_cost
+            lifetime_cost = float(self.usage.get_account_lifetime_cost(account["account_id"]).get(account["account_id"], month_cost))
+            if "calibrated_total_usd" in options:
+                base_total = float(_safe_float(options.get("calibrated_total_usd"), 0.0) or 0.0)
+                delta_spent = max(0.0, lifetime_cost - base_total)
             else:
-                delta_spent = 0.0
+                baseline_month = str(options.get("calibrated_month") or "")
+                baseline_spent = float(_safe_float(options.get("calibrated_spent"), 0.0) or 0.0)
+                current_month = self.usage.month_key()
+                if baseline_month == current_month:
+                    delta_spent = max(0.0, month_cost - baseline_spent)
+                elif baseline_month:
+                    delta_spent = month_cost
+                else:
+                    delta_spent = 0.0
             remaining = max(0.0, float(manual) - delta_spent)
             return {
                 "quota_source": "calibrated_ledger",
@@ -442,10 +471,12 @@ class ResourcePool:
                 "exhausted": remaining <= 0.001,
             }
 
-        # 3. 本地免费基准估算
+        # 3. 本地免费基准估算（一次性额度按累计花费扣除，避免跨月重置）
         free_base = float(preset.get("free_tier_usd") or 0.0)
         if account.get("lane") == "free" and free_base > 0:
-            remaining = max(0.0, free_base - month_cost)
+            lifetime_cost = float(self.usage.get_account_lifetime_cost(account["account_id"]).get(account["account_id"], month_cost))
+            used_for_cap = lifetime_cost if account["provider_id"] in ("e2b", "e2b_compatible") else month_cost
+            remaining = max(0.0, free_base - used_for_cap)
             return {
                 "quota_source": "local_estimate",
                 "quota_confidence": "low",
@@ -841,11 +872,11 @@ class ResourcePool:
         prio_val = _safe_int(priority, 100, minimum=1, maximum=9999)
         clean_opts = _normalize_options(options)
 
-        # 保护遗留 E2B 主池的选项校准字段
+        # 保护遗留/校准选项字段
         existing = self.usage.list_provider_accounts()
         prev = next((row for row in existing if row["account_id"] == acc_id), None)
         if prev:
-            for protected_key in ("calibrated_month", "calibrated_spent"):
+            for protected_key in ("calibrated_month", "calibrated_spent", "calibrated_total_usd"):
                 if protected_key in prev["options"] and protected_key not in clean_opts:
                     clean_opts[protected_key] = prev["options"][protected_key]
 
@@ -887,7 +918,11 @@ class ResourcePool:
         if not clean_secret:
             raise ValueError("凭据密钥不能为空。")
         fp = self.fingerprint(clean_secret)
-        cred_id = f"cred_{uuid.uuid4().hex[:12]}"
+        existing = next(
+            (row for row in self.usage.list_account_credentials(acc_id) if row["fingerprint"] == fp),
+            None,
+        )
+        cred_id = existing["cred_id"] if existing else f"cred_{uuid.uuid4().hex[:12]}"
         self.usage.add_account_credential(
             cred_id=cred_id,
             account_id=acc_id,
@@ -913,6 +948,7 @@ class ResourcePool:
         if remaining_usd is None or remaining_usd == "":
             opts.pop("calibrated_month", None)
             opts.pop("calibrated_spent", None)
+            opts.pop("calibrated_total_usd", None)
             val = None
         else:
             val = _safe_float(remaining_usd)
@@ -921,6 +957,9 @@ class ResourcePool:
             month_usage = self.usage.get_account_monthly_usage(account_id).get(account_id, {})
             opts["calibrated_month"] = self.usage.month_key()
             opts["calibrated_spent"] = float(month_usage.get("estimated_cost_usd") or 0.0)
+            opts["calibrated_total_usd"] = float(
+                self.usage.get_account_lifetime_cost(account_id).get(account_id, opts["calibrated_spent"])
+            )
         if account_id not in existing_rows:
             self.usage.upsert_provider_account(
                 account_id=account_id,

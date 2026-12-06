@@ -115,7 +115,7 @@ class SandboxRouter:
                 reason = "账号停新(Draining)"
             elif acc["state"] == "exhausted" or acc["quota"].get("exhausted"):
                 reason = "额度已耗尽"
-            elif acc["lane"] == "paid" and not allow_paid and policy_kind == "auto":
+            elif acc["lane"] == "paid" and not allow_paid and policy_kind != "account":
                 reason = "付费保护锁已开启"
             elif acc["credential_count"] == 0:
                 reason = "未配置凭据"

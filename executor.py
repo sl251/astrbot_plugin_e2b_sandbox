@@ -22,6 +22,7 @@ from .constants import (
 )
 from .providers import PauseMode, ProviderErrorKind, ensure_sandbox_handle
 from .python_worker import ManagedPythonWorker
+from .resource_pool import LEGACY_E2B_ACCOUNT_ID
 from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
@@ -326,7 +327,13 @@ class ExecutorMixin:
                     return f"Error: Execution timed out (>{exec_timeout}s)."
                 return f"E2B {stage} timed out. Sandbox state will be reconciled before retry."
             except Exception as exc:
-                if provider.classify_error(exc) == ProviderErrorKind.TIMEOUT:
+                latest_meta = self.sandbox_sessions.get(session_id, {})
+                err_provider = (
+                    self._get_provider(self._session_provider_id(latest_meta))
+                    if latest_meta
+                    else provider
+                )
+                if err_provider.classify_error(exc) == ProviderErrorKind.TIMEOUT:
                     outcome = "timeout"
                     if stage == "code execution":
                         return f"Error: Execution timed out (>{exec_timeout}s)."
@@ -339,6 +346,8 @@ class ExecutorMixin:
                         key_id = latest_meta.get("key_id", key_id)
                         rec_pid = latest_meta.get("provider_id", provider_id) if latest_meta else provider_id
                         rec_acc = latest_meta.get("account_id", "") if latest_meta else ""
+                        if not rec_acc and rec_pid == "e2b":
+                            rec_acc = LEGACY_E2B_ACCOUNT_ID
                         self._usage.record(
                             history_started, session_id, key_id, outcome,
                             (finished or time.monotonic()) - elapsed_from, reused,
@@ -408,7 +417,9 @@ class ExecutorMixin:
             "sys.exit(0 if not missing else subprocess.call("
             "[sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', *missing]))"
         )
-        install_cmd = f"python -c {shlex_quote(probe_py)}"
+        install_cmd = (
+            f"sh -c {shlex_quote('py=$(command -v python3 || command -v python || echo python3); \"$py\" -c ' + shlex_quote(probe_py))}"
+        )
         logger.info(f"[E2B] Checking/installing dependencies: {pending_packages}")
         install_result = await handle.run_command(install_cmd, timeout=180)
 

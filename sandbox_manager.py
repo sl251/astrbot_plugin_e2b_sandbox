@@ -57,14 +57,30 @@ class SandboxManagerMixin:
                 meta = self.sandbox_sessions.get(session_id)
                 if not meta:
                     continue
-                provider = self._get_provider(self._session_provider_id(meta))
-                if provider.capabilities.pause_mode == PauseMode.NONE:
+                if self._session_pause_mode(meta) == PauseMode.NONE:
                     try:
                         await self._kill_sandbox_by_id(session_id)
                     except Exception as exc:
                         logger.warning(f"[E2B] Shutdown cleanup failed for {session_id}: {self._key_pool.redact(exc)}")
                 else:
                     await self._pause_session_safely(session_id)
+
+    def _session_pause_mode(self, meta: dict, provider=None) -> PauseMode:
+        """按会话元数据、账号级 options 覆盖或供应商默认能力读取休眠模式。"""
+        raw_mode = str((meta or {}).get("pause_mode") or "").strip()
+        if raw_mode:
+            try:
+                return PauseMode(raw_mode)
+            except ValueError:
+                pass
+        prov = provider or self._get_provider(self._session_provider_id(meta))
+        pool = getattr(self, "_resource_pool", None)
+        acc_id = str((meta or {}).get("account_id") or "")
+        if pool is not None and acc_id and hasattr(prov, "capabilities_for"):
+            acc = pool.get_internal_account(acc_id)
+            if acc:
+                return prov.capabilities_for(acc.get("options")).pause_mode
+        return prov.capabilities.pause_mode
 
     def _start_maintenance(self):
         if not self._stopping and (
@@ -156,8 +172,7 @@ class SandboxManagerMixin:
                 continue
             async with lock:
                 if self.sandbox_sessions.get(session_id) is meta:
-                    provider = self._get_provider(self._session_provider_id(meta))
-                    if provider.capabilities.pause_mode == PauseMode.NONE:
+                    if self._session_pause_mode(meta) == PauseMode.NONE:
                         try:
                             await self._kill_sandbox_by_id(session_id)
                         except Exception as exc:
@@ -220,7 +235,7 @@ class SandboxManagerMixin:
             await self._capacity.release(session_id)
             return True
         provider = self._get_provider(self._session_provider_id(meta))
-        if provider.capabilities.pause_mode == PauseMode.NONE:
+        if self._session_pause_mode(meta, provider=provider) == PauseMode.NONE:
             logger.warning(f"[E2B] Provider {provider.provider_id} does not support pause for {session_id}.")
             return False
         try:
@@ -249,7 +264,7 @@ class SandboxManagerMixin:
                 await self._evict_saved_vms_if_needed(
                     provider.provider_id,
                     meta.get("account_id") or "",
-                    max_saved=limit,
+                    max_saved=max(0, limit - 1),
                     exclude_session_id=session_id,
                 )
             return True
@@ -327,7 +342,7 @@ class SandboxManagerMixin:
                 continue
             if self._session_provider_id(meta) != provider_id:
                 continue
-            if account_id and str(meta.get("account_id") or "") not in ("", account_id):
+            if str(meta.get("account_id") or "") != str(account_id or ""):
                 continue
             if meta.get("status") == "paused":
                 ts = float(meta.get("paused_at") or meta.get("last_active") or meta.get("created_at") or 0.0)
@@ -488,6 +503,11 @@ class SandboxManagerMixin:
             provider = self._get_provider(provider_id)
             if pool is not None and pool.provider_state(provider_id) == "disabled":
                 raise RuntimeError(f"{provider.display_name} 已被管理员停用，请先清理或迁移会话。")
+            bound_acc_id = str(sandbox_meta.get("account_id") or "")
+            if pool is not None and bound_acc_id:
+                bound_acc = pool.get_internal_account(bound_acc_id)
+                if bound_acc and bound_acc.get("state") == "disabled":
+                    raise RuntimeError(f"绑定账号 {bound_acc.get('alias') or bound_acc_id} 已被停用，请先清理或迁移会话。")
             if not provider.is_available():
                 if provider_id == "e2b":
                     raise RuntimeError("E2B API Key or AsyncSandbox SDK is missing.")
@@ -507,11 +527,16 @@ class SandboxManagerMixin:
             opts = self._sdk_options(session_id=session_id)
             owner = opts["key_id"] or sandbox_meta.get("key_id") or self._key_pool.legacy_id
             owner_account = sandbox_meta.get("account_id") or (
-                "" if opts["provider_id"] == "e2b" and opts["account_id"] == LEGACY_E2B_ACCOUNT_ID else opts["account_id"]
+                opts["account_id"] if opts["account_id"] and opts["account_id"] != LEGACY_E2B_ACCOUNT_ID else ""
             )
             provider_id = opts["provider_id"]
             provider = self._get_provider(provider_id)
-            if not provider.capabilities.reconnect:
+            caps = (
+                provider.capabilities_for(opts.get("options"))
+                if hasattr(provider, "capabilities_for")
+                else provider.capabilities
+            )
+            if not caps.reconnect:
                 if provider_id == "e2b":
                     raise RuntimeError("Current E2B SDK does not support reconnecting sandboxes.")
                 raise RuntimeError(f"{provider.display_name} does not support reconnecting sandboxes.")
@@ -522,7 +547,7 @@ class SandboxManagerMixin:
                     {
                         "work_dir": provider.work_dir,
                         "upload_dir": provider.upload_dir,
-                        "pause_mode": provider.capabilities.pause_mode.value,
+                        "pause_mode": caps.pause_mode.value,
                     }
                     if provider_id != "e2b"
                     else {}
@@ -680,11 +705,16 @@ class SandboxManagerMixin:
                 request_started = None
                 granted = timeout
 
+                cand_caps = (
+                    provider.capabilities_for(cand_options)
+                    if hasattr(provider, "capabilities_for")
+                    else provider.capabilities
+                )
                 extra_session_meta = (
                     {
                         "work_dir": provider.work_dir,
                         "upload_dir": provider.upload_dir,
-                        "pause_mode": provider.capabilities.pause_mode.value,
+                        "pause_mode": cand_caps.pause_mode.value,
                     }
                     if cand_pid != "e2b"
                     else {}
@@ -845,11 +875,11 @@ class SandboxManagerMixin:
         )
 
     async def _call_sandbox_entrypoint(
-        self, method, kwargs, call_timeout: int, action_name: str, on_start=None,
+        self, method, kwargs, call_timeout: int, action_name: str,
+        on_start=None, check_available=None,
     ):
         provider = self._get_provider("e2b")
-        check_available = None
-        if on_start and action_name in ("create", "beta_create") and kwargs.get("api_key"):
+        if check_available is None and on_start and action_name in ("create", "beta_create") and kwargs.get("api_key"):
             key_id = self._key_pool.identifier(kwargs["api_key"])
             check_available = lambda: self._key_pool.ensure_available(key_id)
         return await provider.call_entrypoint(
@@ -876,7 +906,16 @@ class SandboxManagerMixin:
         if not provider.is_available():
             raise RuntimeError("self._sandbox_sdk class not found.")
 
-        template = str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
+        opts = options or {}
+        if template:
+            effective_template = str(template).strip()
+        elif opts.get("template"):
+            effective_template = str(opts.get("template")).strip()
+        elif provider.provider_id == "e2b":
+            effective_template = str(config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
+        else:
+            effective_template = ""
+        template = effective_template
 
         # 双层锁并发模型（严格固定加锁顺序：先按 Key 锁 -> 后全局速率准入锁）：
         # 1. 同一把 Key 的并发新建串行等待，首个 401/402/429 发布冷却后，同 Key 等待者零 RPC 跳过；

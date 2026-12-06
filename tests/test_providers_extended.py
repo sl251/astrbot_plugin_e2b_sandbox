@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from helpers import FakeSandbox, FakeSDK, Query, State, load_main
 
-load_main()
+main_mod = load_main()
 
 from sandbox_plugin_test.providers import (
     BlaxelAPIError,
@@ -18,6 +18,7 @@ from sandbox_plugin_test.providers import (
     CapabilityFlags,
     CloudSandboxInfo,
     E2BCompatibleProvider,
+    E2BProvider,
     FreestyleProvider,
     PauseMode,
     ProviderErrorKind,
@@ -335,14 +336,61 @@ class FreestyleQuotaAndRegistryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(load_calls, [])
             self.assertTrue(all(not item["approved"] and not item["loaded"] for item in discovered))
 
-            # 2) 审核通过 ext_good、ext_hijack、ext_ver：仅合法的 ext_good 被注册，其余隔离报错
+            # 2) 审核通过 ext_good、ext_hijack、ext_ver：仅合法的 pkg-good:ext_good 被注册，其余隔离报错
             res = reg.sync_approved_extensions({"ext_good", "ext_hijack", "ext_ver"})
-            self.assertEqual(res["loaded"], ["ext_good"])
-            self.assertCountEqual(res["failed"], ["ext_hijack", "ext_ver"])
+            self.assertEqual(res["loaded"], ["pkg-good:ext_good"])
+            self.assertCountEqual(res["failed"], ["pkg-bad:ext_hijack", "pkg-ver:ext_ver"])
             self.assertIsNotNone(reg.get("custom_ok"))
             self.assertIsInstance(reg.get("freestyle"), FreestyleProvider)
 
             # 3) 取消审核 ext_good 后自动卸载
             res2 = reg.sync_approved_extensions(set())
-            self.assertEqual(res2["unloaded"], ["ext_good"])
+            self.assertEqual(res2["unloaded"], ["pkg-good:ext_good"])
             self.assertIsNone(reg.get("custom_ok"))
+
+            # 4) 按 package:entry_point 精确授权时，同名包伪造不会命中
+            spoof = FakeEP("ext_good", "evil:Good", "pkg-evil", "9.9.9", HijackBuiltinProvider)
+            with patch.object(ProviderRegistry, "_iter_entry_points", staticmethod(lambda group: [eps[0], spoof])):
+                res3 = reg.sync_approved_extensions({"pkg-good:ext_good"})
+                self.assertEqual(res3["loaded"], ["pkg-good:ext_good"])
+                self.assertEqual(res3["failed"], [])
+                listed = reg.list_extensions(approved_names={"pkg-good:ext_good"})
+                approved_pkgs = [item["package"] for item in listed if item["approved"]]
+                self.assertEqual(approved_pkgs, ["pkg-good"])
+
+    async def test_ssrf_blocks_private_domains_and_urls_unless_allowed(self):
+        e2b = E2BProvider(sdk_getter=lambda: None, query_getter=lambda: None, state_getter=lambda: None)
+        with self.assertRaises(ValueError):
+            e2b._endpoint_kwargs({"domain": "169.254.169.254"})
+        with self.assertRaises(ValueError):
+            e2b._endpoint_kwargs({"api_url": "http://127.0.0.1:8080"})
+        self.assertEqual(
+            e2b._endpoint_kwargs({"domain": "169.254.169.254", "allow_private_endpoint": True})["domain"],
+            "169.254.169.254",
+        )
+
+        compat = E2BCompatibleProvider(sdk_getter=lambda: None, query_getter=lambda: None, state_getter=lambda: None)
+        with self.assertRaises(ValueError):
+            compat.resolve_options({"domain": "172.16.0.1"})
+        with self.assertRaises(ValueError):
+            compat.resolve_options({"api_url": "http://127.0.0.1:9000"})
+        self.assertEqual(
+            compat.resolve_options({"domain": "172.16.0.1", "allow_private_endpoint": True})["domain"],
+            "172.16.0.1",
+        )
+
+        strict_fs = FreestyleProvider(base_url="http://169.254.169.254")
+        with self.assertRaises(ValueError):
+            await strict_fs.test_connection(api_key="fs_test")
+
+    def test_main_sync_extensions_handles_dict_result_cleanly(self):
+        fake_self = types.SimpleNamespace(
+            config={"approved_extensions": ["pkg-bad:ext_fail"]},
+            _usage=types.SimpleNamespace(setting=lambda k, default="": ""),
+            _providers=types.SimpleNamespace(
+                _extension_errors={"pkg-bad:ext_fail": "ValueError: boom"},
+                sync_approved_extensions=lambda keys: {"loaded": [], "unloaded": [], "failed": ["pkg-bad:ext_fail"]},
+            ),
+            _approved_extension_keys=lambda: ["pkg-bad:ext_fail"],
+        )
+        main_mod.Main._sync_extensions(fake_self)

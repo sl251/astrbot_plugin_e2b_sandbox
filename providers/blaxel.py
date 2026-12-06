@@ -10,7 +10,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from ..file_transfer import validate_http_url
+from ..file_transfer import HTTPOnlyRedirectHandler, SafeHTTPHandler, SafeHTTPSHandler, validate_http_url
 from .base import (
     CapabilityFlags,
     CloudSandboxInfo,
@@ -288,8 +288,27 @@ class BlaxelProvider(SandboxProvider):
                 return ProviderErrorKind.NETWORK
         return ProviderErrorKind.UNKNOWN
 
-    def _build_opener(self, proxy: str, url: str = ""):
+    def _is_private_allowed(self, options: dict | None = None) -> bool:
+        return self._allow_private_endpoint or (
+            isinstance(options, dict) and options.get("allow_private_endpoint") is True
+        )
+
+    def _build_opener(self, proxy: str, url: str = "", allow_private: bool | None = None):
+        if allow_private is None:
+            allow_private = self._allow_private_endpoint
         clean_proxy = str(proxy or "").strip()
+        if not allow_private:
+            validate_http_url(url)
+            if clean_proxy:
+                return urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": clean_proxy, "https": clean_proxy}),
+                    HTTPOnlyRedirectHandler(verify_dns=False),
+                )
+            return urllib.request.build_opener(
+                SafeHTTPHandler(),
+                SafeHTTPSHandler(),
+                HTTPOnlyRedirectHandler(verify_dns=True),
+            )
         if clean_proxy:
             return urllib.request.build_opener(
                 urllib.request.ProxyHandler({"http": clean_proxy, "https": clean_proxy})
@@ -334,7 +353,7 @@ class BlaxelProvider(SandboxProvider):
             headers.update(extra_headers)
 
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-        opener = self._build_opener(proxy, url)
+        opener = self._build_opener(proxy, url, allow_private=self._allow_private_endpoint)
         deadline = time.monotonic() + max(5.0, float(timeout))
         try:
             with opener.open(req, timeout=timeout) as resp:

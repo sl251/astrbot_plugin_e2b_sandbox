@@ -194,9 +194,10 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
 
     def _sync_extensions(self):
         try:
-            _, errors = self._providers.sync_approved_extensions(self._approved_extension_keys())
-            for ext_key, err in errors.items():
-                logger.warning(f"[E2B] 外部 Provider 扩展 {ext_key} 加载失败（已隔离）: {err}")
+            result = self._providers.sync_approved_extensions(self._approved_extension_keys())
+            errors = getattr(self._providers, "_extension_errors", {})
+            for ext_key in result.get("failed", ()):
+                logger.warning(f"[E2B] 外部 Provider 扩展 {ext_key} 加载失败（已隔离）: {errors.get(ext_key, '')}")
         except Exception as exc:
             logger.warning(f"[E2B] 同步外部 Provider 扩展失败: {exc}")
 
@@ -392,7 +393,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             if sandbox_meta.get("status") == "paused":
                 return f"Sandbox is already paused.\nSandbox ID: {sandbox_meta['sandbox_id']}"
             provider = self._get_provider(self._session_provider_id(sandbox_meta))
-            if provider.capabilities.pause_mode == PauseMode.NONE:
+            if self._session_pause_mode(sandbox_meta, provider=provider) == PauseMode.NONE:
                 return (
                     "This sandbox provider does not support pausing. "
                     "Kill the sandbox or wait for idle cleanup."

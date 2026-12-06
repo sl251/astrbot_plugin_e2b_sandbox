@@ -122,6 +122,17 @@ class ProviderRegistry:
             return ()
 
     @classmethod
+    def _is_approved_entry_point(cls, pkg_name: str, ep_name: str, approved: set[str]) -> bool:
+        """兼容按 'package:entry_point'（推荐，防重名越权）及旧版纯 'entry_point' 匹配审批。"""
+        if not ep_name:
+            return False
+        return (bool(pkg_name) and f"{pkg_name}:{ep_name}" in approved) or (ep_name in approved)
+
+    @classmethod
+    def _entry_point_key(cls, pkg_name: str, ep_name: str) -> str:
+        return f"{pkg_name}:{ep_name}" if pkg_name else ep_name
+
+    @classmethod
     def discover_entry_points(
         cls,
         group: str = "astrbot_sandbox.providers",
@@ -131,22 +142,27 @@ class ProviderRegistry:
         errors_map: dict[str, str] | None = None,
     ) -> list[dict]:
         """仅读取已安装包的 Entry Points 元数据，绝不自动加载或执行第三方模块代码。"""
-        approved = set(approved_names or ())
+        approved = {str(item or "").strip() for item in (approved_names or ()) if str(item or "").strip()}
         loaded = loaded_map or {}
         errors = errors_map or {}
         discovered = []
         for ep in cls._iter_entry_points(group):
             ep_name = str(getattr(ep, "name", "") or "")
             dist = getattr(ep, "dist", None)
+            pkg_name = str(getattr(dist, "name", "") or "")
+            full_key = cls._entry_point_key(pkg_name, ep_name)
+            pid = loaded.get(full_key) or loaded.get(ep_name, "")
+            err = errors.get(full_key) or errors.get(ep_name, "")
             discovered.append({
                 "name": ep_name,
+                "entry_point": ep_name,
                 "value": str(getattr(ep, "value", "") or ""),
-                "package": str(getattr(dist, "name", "") or ""),
+                "package": pkg_name,
                 "version": str(getattr(dist, "version", "") or ""),
-                "approved": ep_name in approved,
-                "loaded": ep_name in loaded,
-                "provider_id": loaded.get(ep_name, ""),
-                "error": errors.get(ep_name, ""),
+                "approved": cls._is_approved_entry_point(pkg_name, ep_name, approved),
+                "loaded": bool(pid),
+                "provider_id": pid,
+                "error": err,
             })
         return discovered
 
@@ -175,15 +191,21 @@ class ProviderRegistry:
         failed_now: list[str] = []
 
         # 先卸载不再处于审核列表中的已加载扩展
-        for ep_name, pid in list(self._loaded_extensions.items()):
-            if ep_name not in approved:
+        for ext_key, pid in list(self._loaded_extensions.items()):
+            pkg_part, _, name_part = ext_key.partition(":")
+            still_approved = ext_key in approved or (not name_part and ext_key in approved) or (
+                bool(name_part) and self._is_approved_entry_point(pkg_part, name_part, approved)
+            )
+            if not still_approved:
                 if pid not in BUILTIN_PROVIDER_IDS:
                     self._providers.pop(pid, None)
-                self._loaded_extensions.pop(ep_name, None)
-                unloaded_now.append(ep_name)
+                self._loaded_extensions.pop(ext_key, None)
+                unloaded_now.append(ext_key)
 
         self._extension_errors = {
-            k: v for k, v in self._extension_errors.items() if k in approved
+            k: v
+            for k, v in self._extension_errors.items()
+            if k in approved or (":" in k and self._is_approved_entry_point(*k.split(":", 1), approved))
         }
 
         if not approved:
@@ -191,7 +213,12 @@ class ProviderRegistry:
 
         for ep in self._iter_entry_points(group):
             ep_name = str(getattr(ep, "name", "") or "")
-            if ep_name not in approved or ep_name in self._loaded_extensions:
+            dist = getattr(ep, "dist", None)
+            pkg_name = str(getattr(dist, "name", "") or "")
+            ext_key = self._entry_point_key(pkg_name, ep_name)
+            if not self._is_approved_entry_point(pkg_name, ep_name, approved):
+                continue
+            if ext_key in self._loaded_extensions or ep_name in self._loaded_extensions:
                 continue
             try:
                 target = ep.load()
@@ -211,11 +238,12 @@ class ProviderRegistry:
                 if pid in self._providers:
                     raise ValueError(f"Duplicate provider_id '{pid}'.")
                 self.register(instance)
-                self._loaded_extensions[ep_name] = pid
+                self._loaded_extensions[ext_key] = pid
+                self._extension_errors.pop(ext_key, None)
                 self._extension_errors.pop(ep_name, None)
-                loaded_now.append(ep_name)
+                loaded_now.append(ext_key)
             except Exception as exc:
-                self._extension_errors[ep_name] = f"{type(exc).__name__}: {exc}"
-                failed_now.append(ep_name)
+                self._extension_errors[ext_key] = f"{type(exc).__name__}: {exc}"
+                failed_now.append(ext_key)
 
         return {"loaded": loaded_now, "unloaded": unloaded_now, "failed": failed_now}

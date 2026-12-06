@@ -7,6 +7,8 @@ import time
 
 from ..constants import DEFAULT_UPLOAD_DIR, DEFAULT_WORK_DIR, PLUGIN_NAME, SANDBOX_API_TIMEOUT
 from ..file_transfer import validate_http_url
+
+_E2B_DOMAIN_RE = re.compile(r"^[a-zA-Z0-9.\[\]-]+(?::\d{1,5})?\Z")
 from .base import (
     CapabilityFlags,
     CloudSandboxInfo,
@@ -173,10 +175,15 @@ class E2BProvider(SandboxProvider):
         extra: dict = {}
         domain = str(opts.get("domain") or "").strip()
         api_url = str(opts.get("api_url") or opts.get("base_url") or "").strip()
+        allow_private = opts.get("allow_private_endpoint") is True
         if domain:
+            if not _E2B_DOMAIN_RE.fullmatch(domain):
+                raise ValueError(f"Invalid E2B domain: {domain!r}")
+            if not allow_private:
+                validate_http_url(f"https://{domain}")
             extra["domain"] = domain
         if api_url:
-            if not opts.get("allow_private_endpoint"):
+            if not allow_private:
                 validate_http_url(api_url)
             extra["api_url"] = api_url
         return extra
@@ -192,6 +199,7 @@ class E2BProvider(SandboxProvider):
                 call_timeout=call_timeout,
                 action_name=action_name,
                 on_start=on_start,
+                check_available=check_available,
             )
         return self.call_entrypoint(
             method,

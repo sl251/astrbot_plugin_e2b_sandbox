@@ -47,10 +47,12 @@ class CloudCheck:
         tags = getattr(info, "metadata", None) or {}
         prov = self.plugin._get_provider(provider_id or getattr(info, "provider_id", None) or "e2b")
         tags = prov.normalize_metadata(tags)
+        expected_install = prov.normalize_metadata({"installation": self.installation}).get("installation", self.installation)
         request_id = tags.get("request_id", "")
         return (tags.get("plugin") == PLUGIN_NAME
-                and tags.get("installation") == self.installation
-                and isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id) is not None)
+                and tags.get("installation") == expected_install
+                and isinstance(request_id, str) and len(request_id) >= 32
+                and _REQUEST_ID.fullmatch(request_id) is not None)
 
     @staticmethod
     def _state(info):
@@ -60,10 +62,16 @@ class CloudCheck:
     def _matches(self, info, meta, provider_id=None):
         tags = getattr(info, "metadata", None) or {}
         pid = provider_id or self.plugin._session_provider_id(meta)
-        tags = self.plugin._get_provider(pid).normalize_metadata(tags)
-        return bool(meta.get("request_id") and tags.get("plugin") == PLUGIN_NAME
-                    and tags.get("request_id") == meta["request_id"]
-                    and tags.get("installation", self.installation) == self.installation)
+        prov = self.plugin._get_provider(pid)
+        tags = prov.normalize_metadata(tags)
+        expected = prov.normalize_metadata({
+            "plugin": PLUGIN_NAME,
+            "request_id": meta.get("request_id", ""),
+            "installation": self.installation,
+        })
+        return bool(meta.get("request_id") and tags.get("plugin") == expected.get("plugin", PLUGIN_NAME)
+                    and tags.get("request_id") == expected.get("request_id")
+                    and tags.get("installation", expected.get("installation")) == expected.get("installation"))
 
     async def _info(self, key, sandbox_id, provider_id=None, account_id=""):
         provider = self.plugin._get_provider(provider_id)
@@ -236,7 +244,8 @@ class CloudCheck:
             provider = self.plugin._get_provider(orphan_provider_id)
             info = await self._info(key, sandbox_id, provider_id=provider.provider_id, account_id=orphan_account_id)
             norm_meta = provider.normalize_metadata(getattr(info, "metadata", None)) if info is not None else {}
-            if (info is None or not self._owned(info, provider_id=provider.provider_id) or norm_meta.get("request_id") != target
+            if (info is None or not self._owned(info, provider_id=provider.provider_id)
+                    or norm_meta.get("request_id") != provider.normalize_metadata({"request_id": target}).get("request_id")
                     or self._state(info) != expected_state or self._is_bound(sandbox_id, target)):
                 raise CloudTargetChanged
             opts = self.plugin._sdk_options(key_id=key, account_id=orphan_account_id, provider_id=provider.provider_id)

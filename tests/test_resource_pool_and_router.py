@@ -429,6 +429,111 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
         await cloud_check.repair(orphans[0])
         self.assertNotIn("bx-orphan-1", bx_prov.instances)
 
+    async def test_review_hardening_paid_lock_config_readonly_and_freestyle_caps(self):
+        pool = self.plugin._resource_pool
+        router = self.plugin._router
+
+        # 1) provider:<paid_provider> 在关闭付费兜底时也必须受保护锁拦截
+        paid_cloud = FakeCloudProvider("mock_paid", "MockPaid", default_lane="paid")
+        self.plugin._providers.register(paid_cloud)
+        acc_paid = pool.save_account(
+            provider_id="mock_paid", alias="付费账号", lane="paid", priority=1, api_key="paid_lock_key",
+        )
+        router.set_routing_config(strategy="free_first", allow_paid_fallback=False)
+        sim_locked = router.simulate(group_id="g_paid_test", group_policy="provider:mock_paid")
+        self.assertIsNone(sim_locked["selected"])
+        self.assertTrue(any(r["account_id"] == acc_paid["account_id"] and "付费保护锁" in r["reason"] for r in sim_locked["rejected"]))
+
+        # 2) config 来源账号校准额度/健康度后仍保留 readonly_keys=True 和 source='config'
+        cfg_plugin = main.Main(
+            types.SimpleNamespace(add_llm_tools=lambda *a: None),
+            config={
+                "e2b_api_keys": [],
+                "provider_accounts": [
+                    {
+                        "account_id": "cfg_bx",
+                        "provider_id": "blaxel",
+                        "alias": "YAML账号",
+                        "lane": "free",
+                        "priority": 15,
+                        "options": {"workspace": "yaml-ws"},
+                        "api_keys": ["yaml-ws:split_secret_value_1234"],
+                    }
+                ],
+            },
+        )
+        try:
+            cfg_pool = cfg_plugin._resource_pool
+            cfg_pool.calibrate_quota("cfg_bx", 100.0)
+            cfg_pool.record_health("cfg_bx", ok=True)
+            cfg_snap = next(a for a in cfg_pool.list_accounts() if a["account_id"] == "cfg_bx")
+            self.assertEqual(cfg_snap["source"], "config")
+            self.assertTrue(cfg_snap["readonly_keys"])
+            # Blaxel 冒号拆分口令脱敏后不能泄漏裸 secret
+            self.assertNotIn("split_secret_value_1234", cfg_pool.redact("Bearer split_secret_value_1234"))
+
+            # 3) add_credential 对同一凭证幂等去重
+            c1 = pool.add_credential(account_id=acc_paid["account_id"], secret="dup_secret_xyz", alias="主1")
+            c2 = pool.add_credential(account_id=acc_paid["account_id"], secret="dup_secret_xyz", alias="主2")
+            self.assertEqual(c1, c2)
+            acc_paid_obj = pool.get_internal_account(acc_paid["account_id"])
+            self.assertEqual(len([c for c in acc_paid_obj["credentials"] if c["cred_id"] == c1]), 1)
+
+            # 4) 跨月累计校准消耗不重置；随后写入 Freestyle 扁平 saved_count 校验 fleet_counts
+            with patch.object(cfg_plugin._usage, "get_account_monthly_usage", return_value={"cfg_bx": {"calls": 0, "runtime_seconds": 0.0, "estimated_cost_usd": 0.0}}), \
+                 patch.object(cfg_plugin._usage, "get_account_lifetime_cost", return_value={"cfg_bx": 25.0}):
+                quota_rollover = cfg_pool.compute_quota(cfg_pool.get_internal_account("cfg_bx"))
+                self.assertEqual(quota_rollover["quota_source"], "calibrated_ledger")
+                self.assertEqual(quota_rollover["remaining_usd"], 75.0)
+            cfg_pool.record_health("cfg_bx", ok=True, quota_payload={"saved_count": 7, "running_count": 2, "paused_count": 5})
+            quota_after = next(a["quota"] for a in cfg_pool.list_accounts() if a["account_id"] == "cfg_bx")
+            self.assertEqual(quota_after["quota_source"], "fleet_counts")
+            self.assertEqual(quota_after["saved_vm_count"], 7)
+        finally:
+            await cfg_plugin.terminate()
+
+        # 5) Freestyle 63 字符截断元数据（SHA-256 为 64 字符）仍可通过 CloudCheck 归属判定
+        fs_prov = FakeCloudProvider("freestyle", "Freestyle")
+        fs_prov.normalize_metadata = lambda tags: {k: str(v)[:63] for k, v in (tags or {}).items()}
+        long_inst = self.plugin._usage.installation_id
+        self.assertGreater(len(long_inst), 63)
+        valid_req_id = "b" * 32
+        normalized = fs_prov.normalize_metadata({
+            "plugin": main.PLUGIN_NAME,
+            "installation": long_inst,
+            "request_id": valid_req_id,
+        })
+        self.assertEqual(len(normalized["installation"]), 63)
+        fs_prov.handles["fs-trunc-1"] = FakeMultiHandle("fs-trunc-1", "freestyle")
+        fs_prov.instances["fs-trunc-1"] = CloudSandboxInfo(
+            sandbox_id="fs-trunc-1", provider_id="freestyle", state="paused", metadata=normalized,
+        )
+        self.plugin._providers.register(fs_prov)
+        acc_fs = pool.save_account(provider_id="freestyle", alias="FS核验", api_key="fs_chk_key")
+        findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
+        self.assertTrue(any(f[0] == "orphan" and f[3] == "fs-trunc-1" for f in findings))
+
+        # 6) Freestyle pause_session_safely 也会把已休眠配额压在 saved_vm_limit (<=10) 以内
+        now = time.time()
+        for idx in range(10):
+            sid = f"fs_p_{idx}"
+            bid = f"fs-box-p-{idx}"
+            fs_prov.handles[bid] = FakeMultiHandle(bid, "freestyle")
+            fs_prov.instances[bid] = CloudSandboxInfo(sandbox_id=bid, provider_id="freestyle", state="paused", metadata={})
+            self.plugin.sandbox_sessions[sid] = {
+                "sandbox_id": bid, "status": "paused", "provider_id": "freestyle",
+                "account_id": acc_fs["account_id"], "paused_at": now - 100 + idx, "last_active": now - 100 + idx,
+            }
+        self.plugin.sandbox_sessions["fs_p_running"] = {
+            "sandbox_id": "fs-box-running", "status": "running", "provider_id": "freestyle",
+            "account_id": acc_fs["account_id"], "last_active": now,
+        }
+        fs_prov.handles["fs-box-running"] = FakeMultiHandle("fs-box-running", "freestyle")
+        await self.plugin._pause_session_safely("fs_p_running")
+        paused_fs = [m for m in self.plugin.sandbox_sessions.values() if m.get("provider_id") == "freestyle" and m.get("status") == "paused"]
+        self.assertLessEqual(len(paused_fs), 10)
+        self.assertNotIn("fs_p_0", self.plugin.sandbox_sessions)
+
 
 if __name__ == "__main__":
     unittest.main()

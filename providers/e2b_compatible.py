@@ -87,16 +87,17 @@ class E2BCompatibleProvider(E2BProvider):
         preset = COMPATIBLE_PRESETS.get(preset_id, {})
         resolved = {**preset, **raw}
 
+        allow_private = resolved.get("allow_private_endpoint") is True
         domain = str(resolved.get("domain") or "").strip()
-        if domain and not _DOMAIN_RE.fullmatch(domain):
-            raise ValueError(f"Invalid E2B compatible domain: {domain!r}")
-        if domain in ("127.0.0.1", "localhost") or domain.startswith(("127.0.0.1:", "localhost:", "10.", "192.168.")):
-            if not resolved.get("allow_private_endpoint"):
+        if domain:
+            if not _DOMAIN_RE.fullmatch(domain):
+                raise ValueError(f"Invalid E2B compatible domain: {domain!r}")
+            if not allow_private:
                 validate_http_url(f"https://{domain}")
 
         api_url = str(resolved.get("api_url") or resolved.get("base_url") or "").strip()
         if api_url:
-            if not resolved.get("allow_private_endpoint"):
+            if not allow_private:
                 validate_http_url(api_url)
             resolved["api_url"] = api_url
         return resolved

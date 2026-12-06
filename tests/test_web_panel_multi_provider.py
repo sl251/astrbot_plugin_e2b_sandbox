@@ -205,6 +205,50 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(deleted.status_code, 200)
         self.assertFalse(any(a["account_id"] == acc_id for a in self.panel.snapshot()["accounts"]))
 
+    async def test_multicloud_incomplete_cloud_check_and_boolean_options_validation(self):
+        # 1) 验证 e2b_compatible 布尔 option 拒绝字符串 "false" 并接受布尔 False
+        bad_opt = await self.act(
+            "save_account",
+            provider_id="e2b_compatible",
+            alias="类型校验",
+            lane="free",
+            priority=50,
+            options={"preset": "novita", "inventory_list": "false"},
+            api_key="novita_key_1234",
+        )
+        self.assertEqual(bad_opt.status_code, 422)
+        self.assertEqual(bad_opt.content["data"].get("code"), "invalid_body")
+
+        good_opt = await self.act(
+            "save_account",
+            provider_id="e2b_compatible",
+            alias="布尔合法",
+            lane="free",
+            priority=50,
+            options={"preset": "novita", "inventory_list": False},
+            api_key="novita_key_1234",
+        )
+        self.assertEqual(good_opt.status_code, 200)
+
+        # 2) 多云扫描发生部分 incomplete 时不应引发 KeyError
+        self.plugin._resource_pool.save_account(
+            provider_id="blaxel", alias="未完扫描", options={"workspace": "ws"}, api_key="ws:sec",
+        )
+        self.plugin._web_panel._cloud = types.SimpleNamespace(
+            inventory_targets=lambda: [
+                {"target_id": "blaxel:acc1", "provider_id": "blaxel", "label": "Blaxel (未完扫描)"}
+            ],
+            scan=self._incomplete_scan,
+        )
+        chk = await self.act("cloud_check")
+        self.assertEqual(chk.status_code, 200)
+        self.assertTrue(chk.content["data"].get("incomplete_keys"))
+        self.assertEqual(len(chk.content["data"].get("incomplete_details", [])), 1)
+
+    @staticmethod
+    async def _incomplete_scan():
+        return [], ["blaxel:acc1"], {"blaxel:acc1": "timeout"}, set()
+
     def test_frontend_dashboard_assets_zero_innerhtml_and_csp_clean(self):
         html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
         self.assertIn('<script src="./panel-providers.js" defer></script>', html)
@@ -319,7 +363,10 @@ const snap = {
       account_count: 1, enabled_account_count: 1, active_sandboxes: 0, paused_sandboxes: 0,
       free_tier_hint: '无限期休眠免账单',
       capabilities: {pause_mode: 'memory_and_disk', inventory_list: true, quota_query: false},
-      config_schema: [{key: 'workspace', label: 'Workspace', type: 'text', default: ''}],
+      config_schema: [
+        {name: 'workspace', label: 'Workspace', type: 'text', default: ''},
+        {name: 'allow_private_endpoint', label: '允许私网端点', type: 'bool', default: false},
+      ],
     },
   ],
   accounts: [
@@ -415,13 +462,51 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   blaxelSelect.dispatch('change');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls.some((c) => c.action === 'set_provider_enabled' && c.provider_id === 'blaxel' && c.state === 'draining'), true);
+
+  // 打开新增 Blaxel 账号弹窗：验证 schema.name 文本框与 type:'bool' 复选框可渲染并被保存收集
+  els.get('account-add-btn').dispatch('click');
+  const extraRows = els.get('account-extra-options').children;
+  const wsInput = extraRows[0].children[1];
+  const privCheckbox = extraRows[1].children[0].children[0];
+  assert.equal(wsInput.attributes['data-opt-key'], 'workspace');
+  assert.equal(privCheckbox.type, 'checkbox');
+  wsInput.value = 'custom-ws';
+  privCheckbox.checked = true;
+  els.get('account-alias').value = 'NewBlaxel';
+  els.get('account-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 20));
+  const saveCall = calls.find((c) => c.action === 'save_account');
+  assert.ok(saveCall);
+  assert.equal(saveCall.options.workspace, 'custom-ws');
+  assert.equal(saveCall.options.allow_private_endpoint, true);
+
+  // 验证 panel-insights 在仅有多云账号时不会误报 no_keys
+  const insightsCtx = vm.createContext({
+    window: {E2BPanelInsights: null}, Date, Math, Number, String, Array, Object, Set, Map,
+  });
+  insightsCtx.window = insightsCtx;
+  vm.runInContext(fs.readFileSync(process.argv[3], 'utf8'), insightsCtx);
+  const insights = insightsCtx.E2BPanelInsights.computeHealthIssues({
+    counts: {total: 0, running: 0, paused: 0, unknown: 0, busy: 0},
+    capacity: {limit: 3, occupied: 0, available: 3, waiting: 0, max_queue: 10},
+    keys: [],
+    accounts: [{account_id: 'acc_bx_1', state: 'enabled', active_credential_count: 1, credential_count: 1}],
+    sessions: [], group_rules: [], usage: {recent: []},
+  }, {});
+  assert.equal(insights.some((it) => it.id === 'no_keys'), false);
+
   console.log('master-detail provider workbench VM assertions passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 """
         node = shutil.which("node")
         assert node is not None
         res = subprocess.run(
-            [node, "-e", script, str(DASHBOARD / "panel-providers.js"), str(DASHBOARD / "panel.js")],
+            [
+                node, "-e", script,
+                str(DASHBOARD / "panel-providers.js"),
+                str(DASHBOARD / "panel.js"),
+                str(DASHBOARD / "panel-insights.js"),
+            ],
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
