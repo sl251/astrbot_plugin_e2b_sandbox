@@ -1,6 +1,7 @@
 """AstrBot E2B 云沙箱插件主入口：工具注册、消息附件记忆、系统提示词注入与生命周期路由。"""
 
 import asyncio
+import json
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -29,6 +30,8 @@ from .providers import (
     ProviderRegistry,
 )
 from .python_worker import ManagedPythonWorker
+from .resource_pool import ResourcePool
+from .router import SandboxRouter
 from .runtime_capacity import RuntimeCapacity
 # 保留现有集成辅助与单测依赖的公开符号导出
 from .sandbox_bootstrap import FONT_SETUP_CODE as FONT_SETUP_CODE
@@ -96,9 +99,11 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._usage.prune()
             self._key_pool.retired = self._usage.retired_keys()
             self._group_rules, self._default_scope_epoch = self._usage.load_groups(self._default_scope())
+            self._group_policies = self._usage.load_group_policies()
             self._known_groups = dict.fromkeys(self._usage.load_known_groups())
             self._active_groups = defaultdict(int)
             self._pending_runtime = {}
+            self._active_account_runs = {}
             self._capacity = RuntimeCapacity(
                 occupied=(
                     session_id for session_id, meta in self.sandbox_sessions.items()
@@ -118,6 +123,9 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._python_worker = ManagedPythonWorker()
             self._worker_pids = {}
             self._providers = self._build_provider_registry()
+            self._sync_extensions()
+            self._resource_pool = ResourcePool(self.config, self._usage, self._key_pool, self._providers)
+            self._router = SandboxRouter(self.config, self._usage, self._providers, self._resource_pool)
             self._register_llm_tools()
             # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
             self._web_panel = WebPanel(self)
@@ -167,6 +175,30 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             if registry is not None and registry.get(configured) is not None:
                 return configured
         return "e2b"
+
+    def _approved_extension_keys(self) -> list[str]:
+        """合并插件配置与控制台 SQLite 中批准的外部 Provider 扩展名。"""
+        approved: list[str] = []
+        raw_cfg = config_get(self.config, "approved_extensions", [])
+        if isinstance(raw_cfg, (list, tuple)):
+            approved.extend(str(x).strip() for x in raw_cfg if str(x).strip())
+        try:
+            raw_db = self._usage.setting("approved_extensions", "")
+            if raw_db:
+                parsed = json.loads(raw_db)
+                if isinstance(parsed, list):
+                    approved.extend(str(x).strip() for x in parsed if str(x).strip())
+        except Exception:
+            pass
+        return list(dict.fromkeys(approved))
+
+    def _sync_extensions(self):
+        try:
+            _, errors = self._providers.sync_approved_extensions(self._approved_extension_keys())
+            for ext_key, err in errors.items():
+                logger.warning(f"[E2B] 外部 Provider 扩展 {ext_key} 加载失败（已隔离）: {err}")
+        except Exception as exc:
+            logger.warning(f"[E2B] 同步外部 Provider 扩展失败: {exc}")
 
     def _build_provider_registry(self) -> ProviderRegistry:
         """构建内置多云 Provider 注册表，保证默认适配器及测试补丁延迟绑定一致。"""

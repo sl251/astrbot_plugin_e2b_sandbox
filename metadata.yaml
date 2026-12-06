@@ -155,6 +155,30 @@ configs:
         type: string
         default: ""
         description: "旧版单 Key（迁移用，新安装留空）"
+  provider_settings:
+    type: object
+    description: "多云供应商与路由策略（默认折叠，按需展开）"
+    items:
+      routing_strategy:
+        type: string
+        default: "free_first"
+        description: "默认调度策略（free_first / priority / round_robin / least_loaded）"
+      allow_paid_fallback:
+        type: bool
+        default: false
+        description: "允许自动回退到付费账号"
+      default_provider:
+        type: string
+        default: ""
+        description: "默认供应商 ID（留空则由多云路由器决定）"
+      provider_accounts:
+        type: list
+        default: []
+        description: "声明式多云账号列表"
+      approved_extensions:
+        type: list
+        default: []
+        description: "已批准的第三方 Provider 扩展列表"
   monthly_budget_usd:
     type: float
     default: 0.0

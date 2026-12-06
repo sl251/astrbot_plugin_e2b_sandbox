@@ -70,16 +70,23 @@ class ExecutorMixin:
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        if not self._key_pool.has_keys:
+        pool = getattr(self, "_resource_pool", None)
+        has_creds = pool.has_any_configured_credentials() if pool is not None else self._key_pool.has_keys
+        if not has_creds:
             return "Error: E2B API Key is missing."
         previous_meta = self.sandbox_sessions.get(session_id, {})
         default_provider_id = self._default_provider_id() if hasattr(self, "_default_provider_id") else "e2b"
         provider_id = self._session_provider_id(previous_meta) if previous_meta else default_provider_id
         provider = self._get_provider(provider_id)
-        if not provider.is_available():
-            if provider_id == "e2b":
-                return "Error: self._sandbox_sdk class not found."
-            return f"Error: {provider.display_name} SDK is missing."
+        has_non_e2b = pool is not None and any(
+            a["provider_id"] != "e2b" and a["credential_count"] > 0
+            for a in pool.list_accounts(sandbox_sessions=self.sandbox_sessions)
+        )
+        if previous_meta or not has_non_e2b:
+            if not provider.is_available():
+                if provider_id == "e2b":
+                    return "Error: self._sandbox_sdk class not found."
+                return f"Error: {provider.display_name} SDK is missing."
 
         exec_timeout = self._safe_int(config_get(self.config, "timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
         output_limit = self._safe_int(
@@ -328,10 +335,18 @@ class ExecutorMixin:
             finally:
                 if history_started is not None:
                     try:
-                        key_id = self.sandbox_sessions.get(session_id, {}).get("key_id", key_id)
-                        self._usage.record(history_started, session_id, key_id, outcome,
-                                           (finished or time.monotonic()) - elapsed_from, reused,
-                                           code_started=code_started, code_duration=code_duration)
+                        latest_meta = self.sandbox_sessions.get(session_id, {})
+                        key_id = latest_meta.get("key_id", key_id)
+                        rec_pid = latest_meta.get("provider_id", provider_id) if latest_meta else provider_id
+                        rec_acc = latest_meta.get("account_id", "") if latest_meta else ""
+                        self._usage.record(
+                            history_started, session_id, key_id, outcome,
+                            (finished or time.monotonic()) - elapsed_from, reused,
+                            code_started=code_started, code_duration=code_duration,
+                            provider_id=rec_pid, account_id=rec_acc,
+                        )
+                        if pool is not None and rec_acc:
+                            pool.record_call_usage(rec_acc)
                     except Exception:
                         logger.warning("[E2B] Could not record execution history.")
                 if sandbox is not None and not completed:

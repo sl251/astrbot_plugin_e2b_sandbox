@@ -67,6 +67,7 @@ class ApiKeyPool:
         self._keys = {}
         self._aliases = {}
         self._order = []
+        self._extra_secrets_getter = None
         for value, alias in parsed_items:
             identifier = self.identifier(value)
             if identifier not in self._keys:
@@ -170,8 +171,14 @@ class ApiKeyPool:
 
     def redact(self, value):
         text = str(value)
+        secrets = list(self._keys.values())
+        if callable(self._extra_secrets_getter):
+            try:
+                secrets.extend(self._extra_secrets_getter() or ())
+            except Exception:
+                pass
         # 按密钥长度从长到短依次替换，避免短密钥先替换后暴露长密钥的后缀
-        for secret in sorted(self._keys.values(), key=len, reverse=True):
+        for secret in sorted(set(secrets), key=len, reverse=True):
             if secret:
                 text = text.replace(secret, "[REDACTED]")
         return text

@@ -322,6 +322,31 @@ class SessionStoreMixin:
         epoch = self._usage.set_group(group, scope, admission, epoch, changed_scope)
         self._group_rules[group] = (scope, admission, epoch)
 
+    def set_group_policy(self, group, provider_policy):
+        policy = self._usage.set_group_policy(group, provider_policy)
+        policies = getattr(self, "_group_policies", None)
+        if not isinstance(policies, dict):
+            policies = {}
+            self._group_policies = policies
+        if policy:
+            policies[group] = policy
+        else:
+            policies.pop(group, None)
+        return policy
+
+    def _group_provider_policy(self, event=None, group: str = "") -> str:
+        target_group = group or (self._group_identity(event) if event is not None else "")
+        policies = getattr(self, "_group_policies", None) or {}
+        policy = str(policies.get(target_group) or "").strip() if target_group else ""
+        if policy and policy not in ("inherit", "auto"):
+            return policy
+        configured = str(config_get(self.config, "default_provider", "") or "").strip()
+        if configured:
+            registry = getattr(self, "_providers", None)
+            if registry is None or registry.get(configured) is not None:
+                return f"provider:{configured}"
+        return ""
+
     def _effective_group_scope(self, group):
         """计算群聊当前生效的隔离策略与作用域代次。"""
         scope, _, epoch = getattr(self, "_group_rules", {}).get(group, ("inherit", "inherit", 0))

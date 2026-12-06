@@ -1,0 +1,434 @@
+"""Phase 2B 多云凭据池、四态额度账本、路由调度、Saved VM LRU 与多云对账测试。"""
+
+import importlib
+import json
+import sqlite3
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from helpers import Event, FakeSDK, Query, State, TestDirectory, load_main
+
+main = load_main()
+providers_pkg = importlib.import_module(f"{main.__package__}.providers")
+pool_mod = importlib.import_module(f"{main.__package__}.resource_pool")
+
+CapabilityFlags = providers_pkg.CapabilityFlags
+CloudSandboxInfo = providers_pkg.CloudSandboxInfo
+ExecutionResult = providers_pkg.ExecutionResult
+PauseMode = providers_pkg.PauseMode
+ProviderErrorKind = providers_pkg.ProviderErrorKind
+SandboxHandle = providers_pkg.SandboxHandle
+SandboxProvider = providers_pkg.SandboxProvider
+
+
+class FakeMultiHandle(SandboxHandle):
+    """可配置工作目录、休眠模式及返回值的小型多云模拟沙箱句柄。"""
+
+    def __init__(self, sandbox_id: str, provider_id: str, *, pause_mode=PauseMode.MEMORY_AND_DISK):
+        self.sandbox_id = sandbox_id
+        self.provider_id = provider_id
+        self.work_dir = "/workspace"
+        self.upload_dir = "/workspace/uploads"
+        self.capabilities = CapabilityFlags(
+            native_code_interpreter=True,
+            pause_mode=pause_mode,
+            reconnect=True,
+            extend_timeout=True,
+            inventory_list=True,
+            metadata_filter=True,
+            quota_query=True,
+            custom_template=True,
+        )
+        self.paused = False
+        self.killed = False
+        self.files = {}
+
+    async def run_command(self, command: str, timeout: int = 60):
+        return types.SimpleNamespace(exit_code=0, stdout="", stderr="")
+
+    async def run_python_native(self, code: str, *, timeout=60, on_stdout=None, on_stderr=None, on_result=None):
+        if on_stdout:
+            on_stdout(f"ran@{self.provider_id}:{self.sandbox_id}")
+        return ExecutionResult(text=f"ok:{self.provider_id}")
+
+    async def read_bytes(self, path: str) -> bytes:
+        return self.files.get(path, b"")
+
+    async def write_bytes(self, path: str, data: bytes) -> None:
+        self.files[path] = bytes(data)
+
+    async def pause(self):
+        self.paused = True
+
+    async def kill(self):
+        self.killed = True
+
+    async def set_timeout(self, timeout: int) -> bool:
+        return True
+
+
+class FakeCloudProvider(SandboxProvider):
+    """带选项记录、拒签模拟与云端列表控制的模拟多云 Provider。"""
+
+    def __init__(self, provider_id: str, display_name: str, *, default_lane: str = "free"):
+        self._pid = provider_id
+        self._dname = display_name
+        self._dlane = default_lane
+        self.instances: dict[str, CloudSandboxInfo] = {}
+        self.handles: dict[str, FakeMultiHandle] = {}
+        self.create_calls: list[dict] = []
+        self.reject_next_create = False
+        self.reject_status = 402
+        self.counter = 0
+
+    @property
+    def provider_id(self) -> str:
+        return self._pid
+
+    @property
+    def display_name(self) -> str:
+        return self._dname
+
+    @property
+    def default_lane(self) -> str:
+        return self._dlane
+
+    @property
+    def capabilities(self) -> CapabilityFlags:
+        return CapabilityFlags(
+            native_code_interpreter=True,
+            pause_mode=PauseMode.MEMORY_AND_DISK,
+            reconnect=True,
+            extend_timeout=True,
+            inventory_list=True,
+            metadata_filter=True,
+            quota_query=True,
+            custom_template=True,
+        )
+
+    def is_available(self) -> bool:
+        return True
+
+    async def create(self, *, api_key, timeout, proxy="", template="", metadata=None, on_start=None, check_available=None, options=None):
+        self.create_calls.append({"api_key": api_key, "options": dict(options or {})})
+        if callable(on_start):
+            on_start()
+        if self.reject_next_create:
+            self.reject_next_create = False
+            exc = RuntimeError(f"{self.reject_status}: Quota exhausted")
+            exc.status_code = self.reject_status
+            raise exc
+        self.counter += 1
+        sid = f"{self._pid}-{self.counter}"
+        handle = FakeMultiHandle(sid, self._pid)
+        self.handles[sid] = handle
+        self.instances[sid] = CloudSandboxInfo(
+            sandbox_id=sid,
+            provider_id=self._pid,
+            state="running",
+            metadata=dict(metadata or {}),
+        )
+        return handle
+
+    async def connect(self, *, api_key, sandbox_id, timeout, proxy="", options=None):
+        self.create_calls.append({"connect": sandbox_id, "api_key": api_key, "options": dict(options or {})})
+        handle = self.handles.get(sandbox_id)
+        if handle is None:
+            raise RuntimeError("404: Sandbox not found")
+        handle.paused = False
+        if sandbox_id in self.instances:
+            self.instances[sandbox_id].state = "running"
+        return handle
+
+    async def get_info(self, *, api_key, sandbox_id, proxy="", timeout=20, options=None):
+        return self.instances.get(sandbox_id)
+
+    async def list_instances(self, *, api_key, proxy="", metadata=None, limit=100, options=None):
+        boxes = list(self.instances.values())
+        if metadata:
+            boxes = [b for b in boxes if all((b.metadata or {}).get(k) == v for k, v in metadata.items())]
+        return boxes, True
+
+    async def pause_by_id(self, *, api_key, sandbox_id, proxy="", options=None):
+        if sandbox_id in self.handles:
+            self.handles[sandbox_id].paused = True
+        if sandbox_id in self.instances:
+            self.instances[sandbox_id].state = "paused"
+
+    async def kill_by_id(self, *, api_key, sandbox_id, proxy="", options=None):
+        if sandbox_id in self.handles:
+            self.handles[sandbox_id].killed = True
+        self.handles.pop(sandbox_id, None)
+        self.instances.pop(sandbox_id, None)
+
+    def classify_error(self, exc) -> ProviderErrorKind:
+        code = getattr(exc, "status_code", None)
+        if code == 402:
+            return ProviderErrorKind.QUOTA_EXHAUSTED
+        if code == 429:
+            return ProviderErrorKind.RATE_LIMITED
+        if code == 404:
+            return ProviderErrorKind.NOT_FOUND
+        return ProviderErrorKind.UNKNOWN
+
+    def api_error_status(self, exc):
+        return getattr(exc, "status_code", None)
+
+    def is_account_rejection(self, exc) -> bool:
+        return getattr(exc, "status_code", None) in (401, 402, 403, 429)
+
+
+class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tempdir = TestDirectory()
+        self.data_root = Path(self.tempdir.name)
+        FakeSDK.reset()
+        self.data_patch = patch.object(main, "get_astrbot_data_path", return_value=self.data_root)
+        self.sdk_patch = patch.object(main, "AsyncSandbox", FakeSDK)
+        self.query_patch = patch.object(main, "SandboxQuery", Query)
+        self.state_patch = patch.object(main, "SandboxState", State)
+        self.data_patch.start()
+        self.sdk_patch.start()
+        self.query_patch.start()
+        self.state_patch.start()
+        self.plugin = main.Main(
+            types.SimpleNamespace(add_llm_tools=lambda *tools: None),
+            {
+                "e2b_api_keys": ["e2b_legacy_secret_alpha # 主力E2B"],
+                "enable_user_whitelist": False,
+            },
+        )
+        self.addAsyncCleanup(self._cleanup_plugin)
+
+    async def _cleanup_plugin(self):
+        try:
+            await self.plugin.terminate()
+        finally:
+            self.state_patch.stop()
+            self.query_patch.stop()
+            self.sdk_patch.stop()
+            self.data_patch.stop()
+            self.tempdir.cleanup()
+
+    def test_encrypted_credential_storage_and_global_redaction(self):
+        pool = self.plugin._resource_pool
+        secret = "bl_super_secret_token_987654321"
+        saved = pool.save_account(
+            provider_id="blaxel",
+            alias="Blaxel 测试账号",
+            lane="free",
+            priority=5,
+            options={"workspace": "ws-alpha"},
+            api_key=secret,
+            key_alias="主 Token",
+        )
+        acc_id = saved["account_id"]
+
+        # 确认 SQLite 磁盘文件中不出现明文 secret
+        db_path = self.plugin._plugin_data_dir / "management.sqlite3"
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute("SELECT secret_enc FROM account_credentials WHERE account_id = ?", (acc_id,)).fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0][0].startswith("v1:"))
+        self.assertNotIn(secret, rows[0][0])
+
+        # 解密还原与跨供应商脱敏一致
+        owner_key, owner_opts, resolved_acc, _ = pool.resolve_owner(provider_id="blaxel", account_id=acc_id)
+        self.assertEqual(owner_key, secret)
+        self.assertEqual(owner_opts, {"workspace": "ws-alpha"})
+        self.assertEqual(resolved_acc, acc_id)
+        self.assertNotIn(secret, self.plugin._key_pool.redact(f"auth fail token={secret}"))
+        self.assertIn("[REDACTED]", self.plugin._key_pool.redact(f"auth fail token={secret}"))
+
+        # 导出账号视图中绝不包含明文 secret
+        serialized = json.dumps(pool.list_accounts(), ensure_ascii=False)
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn("e2b_legacy_secret_alpha", serialized)
+
+    def test_four_state_quota_and_calibration(self):
+        pool = self.plugin._resource_pool
+
+        # 1. 本地免费估算（e2b_legacy 默认 $100）
+        legacy_acc = next(a for a in pool.list_accounts() if a["account_id"] == pool_mod.LEGACY_E2B_ACCOUNT_ID)
+        self.assertEqual(legacy_acc["quota"]["quota_source"], "local_estimate")
+        self.assertEqual(legacy_acc["quota"]["remaining_usd"], 100.0)
+
+        # 2. 手动校准账本并扣减校准后新产生的时长花费
+        pool.record_runtime_usage(pool_mod.LEGACY_E2B_ACCOUNT_ID, "e2b", 3600.0)
+        pool.calibrate_quota(pool_mod.LEGACY_E2B_ACCOUNT_ID, 42.5)
+        calibrated = next(a for a in pool.list_accounts() if a["account_id"] == pool_mod.LEGACY_E2B_ACCOUNT_ID)
+        self.assertEqual(calibrated["quota"]["quota_source"], "calibrated_ledger")
+        self.assertEqual(calibrated["quota"]["remaining_usd"], 42.5)
+
+        pool.record_runtime_usage(pool_mod.LEGACY_E2B_ACCOUNT_ID, "e2b", 3600.0)  # 再扣约 $0.117
+        after_run = next(a for a in pool.list_accounts() if a["account_id"] == pool_mod.LEGACY_E2B_ACCOUNT_ID)
+        self.assertLess(after_run["quota"]["remaining_usd"], 42.5)
+        self.assertAlmostEqual(after_run["quota"]["remaining_usd"], 42.5 - 0.117, places=2)
+
+        # 清除校准回到 local_estimate
+        pool.calibrate_quota(pool_mod.LEGACY_E2B_ACCOUNT_ID, None)
+        reset_acc = next(a for a in pool.list_accounts() if a["account_id"] == pool_mod.LEGACY_E2B_ACCOUNT_ID)
+        self.assertEqual(reset_acc["quota"]["quota_source"], "local_estimate")
+
+        # 3. 官方 fleet_counts 实测（Freestyle）
+        fs_acc = pool.save_account(provider_id="freestyle", alias="Freestyle主号", api_key="fs_k1")
+        pool.record_health(
+            fs_acc["account_id"],
+            ok=True,
+            quota_payload={"fleet_counts": {"total": 4, "running": 1, "suspended": 3}, "saved_vm_limit": 10},
+        )
+        fs_view = next(a for a in pool.list_accounts(provider_id="freestyle"))
+        self.assertEqual(fs_view["quota"]["quota_source"], "fleet_counts")
+        self.assertEqual(fs_view["quota"]["saved_vm_count"], 4)
+        self.assertEqual(fs_view["quota"]["saved_vm_limit"], 10)
+
+        # 4. 未知状态（Blaxel 无预算基线）
+        bx_acc = pool.save_account(provider_id="blaxel", alias="Blaxel未知", api_key="bx_k1")
+        bx_view = next(a for a in pool.list_accounts(provider_id="blaxel"))
+        self.assertEqual(bx_view["quota"]["quota_source"], "unknown")
+        self.assertIsNone(bx_view["quota"]["remaining_usd"])
+
+    async def test_router_strategies_paid_lock_draining_and_failover(self):
+        free_cloud = FakeCloudProvider("mock_free", "Mock Free")
+        paid_cloud = FakeCloudProvider("mock_paid", "Mock Paid", default_lane="paid")
+        self.plugin._providers.register(free_cloud)
+        self.plugin._providers.register(paid_cloud)
+
+        pool = self.plugin._resource_pool
+        router = self.plugin._router
+
+        # 停用内置 e2b，专注测试自定义云的路由顺序
+        pool.set_provider_state("e2b", "disabled")
+        acc_free = pool.save_account(
+            provider_id="mock_free", alias="免费高优", lane="free", priority=20,
+            options={"region": "us-east"}, api_key="secret_free_1",
+        )
+        acc_paid = pool.save_account(
+            provider_id="mock_paid", alias="付费高优", lane="paid", priority=1,
+            options={"tier": "pro"}, api_key="secret_paid_1",
+        )
+
+        # 默认 allow_paid_fallback=False 时，即使付费账号 priority=1 也绝不选中
+        sim = router.simulate()
+        self.assertEqual(sim["selected"]["account_id"], acc_free["account_id"])
+        self.assertTrue(any(r["account_id"] == acc_paid["account_id"] and "付费保护锁" in r["reason"] for r in sim["rejected"]))
+
+        # 开启 allow_paid_fallback 并切到 priority 策略后，付费 priority=1 排第一
+        router.set_routing_config(strategy="priority", allow_paid_fallback=True)
+        sim2 = router.simulate()
+        self.assertEqual(sim2["selected"]["account_id"], acc_paid["account_id"])
+
+        # free_first 且 allow_paid_fallback=True 时，mock_free 拒签（402）会自动故障切换到 mock_paid 并带回严格 options
+        router.set_routing_config(strategy="free_first", allow_paid_fallback=True)
+        free_cloud.reject_next_create = True
+        ev1 = Event("user_failover")
+        out = await self.plugin.run_python_code(ev1, "print(1)")
+        self.assertIn("ran@mock_paid", out)
+        sid1 = self.plugin._get_session_id(ev1)
+        meta1 = self.plugin.sandbox_sessions[sid1]
+        self.assertEqual(meta1["provider_id"], "mock_paid")
+        self.assertEqual(meta1["account_id"], acc_paid["account_id"])
+        self.assertEqual(paid_cloud.create_calls[0]["options"], {"tier": "pro"})
+
+        # 供应商切为 draining（停新）后：已有会话继续可用，新会话跳过 mock_paid
+        pool.set_provider_state("mock_paid", "draining")
+        out_reconnect = await self.plugin.run_python_code(ev1, "print(2)")
+        self.assertIn("ran@mock_paid", out_reconnect)
+
+        # 清空 free_cloud 冷却并切回 free_first，确认群聊 provider_policy 可强制绑定账号
+        pool._cooldown_until.clear()
+        ev_group = Event("u_g1")
+        ev_group.unified_msg_origin = "test:GroupMessage:998877"
+        ev_group.message_obj.group_id = "998877"
+        grp_id = self.plugin._group_identity(ev_group)
+        self.plugin.set_group_policy(grp_id, f"account:{acc_free['account_id']}")
+        sim_grp = router.simulate(group_id=grp_id, group_policy=self.plugin._group_provider_policy(ev_group))
+        self.assertEqual(sim_grp["selected"]["account_id"], acc_free["account_id"])
+
+        # 供应商设为 disabled 后，已有会话拒绝执行（但可正常 kill）
+        pool.set_provider_state("mock_paid", "disabled")
+        res_disabled = await self.plugin.run_python_code(ev1, "print(3)")
+        self.assertIn("停用", res_disabled)
+        kill_msg = await self.plugin.kill_session_sandbox(ev1)
+        self.assertNotIn(sid1, self.plugin.sandbox_sessions)
+        self.assertIn("Sandbox killed.", kill_msg)
+
+    async def test_freestyle_saved_vm_lru_eviction(self):
+        fs_prov = FakeCloudProvider("freestyle", "Freestyle")
+        self.plugin._providers.register(fs_prov)
+        pool = self.plugin._resource_pool
+        pool.set_provider_state("e2b", "disabled")
+        acc_fs = pool.save_account(provider_id="freestyle", alias="FS主", api_key="fs_lru_key")
+
+        # 构造 10 个已暂停 Freestyle 沙箱（saved_vm_limit = 10），按时间从旧到新排列
+        now = time.time()
+        for idx in range(10):
+            sid = f"fs_sess_{idx}"
+            box_id = f"freestyle-old-{idx}"
+            fs_prov.handles[box_id] = FakeMultiHandle(box_id, "freestyle")
+            fs_prov.instances[box_id] = CloudSandboxInfo(
+                sandbox_id=box_id, provider_id="freestyle", state="paused", metadata={}
+            )
+            ts = now - 120 + idx
+            self.plugin.sandbox_sessions[sid] = {
+                "sandbox_id": box_id,
+                "status": "paused",
+                "provider_id": "freestyle",
+                "account_id": acc_fs["account_id"],
+                "key_id": pool.fingerprint("fs_lru_key"),
+                "paused_at": ts,
+                "last_active": ts,
+                "created_at": ts - 60,
+                "work_dir": "/workspace",
+                "upload_dir": "/workspace/uploads",
+            }
+
+        # 再建一台新 Freestyle 沙箱时，由于 saved_vm_limit - 1 = 9，最早的 fs_sess_0 应被 LRU 淘汰
+        ev_new = Event("fs_new_user")
+        out = await self.plugin.run_python_code(ev_new, "print('lru check')")
+        self.assertIn("ran@freestyle", out)
+        self.assertNotIn("fs_sess_0", self.plugin.sandbox_sessions)
+        self.assertNotIn("freestyle-old-0", fs_prov.instances)
+        self.assertIn("fs_sess_9", self.plugin.sandbox_sessions)
+
+    async def test_multi_cloud_check_and_orphan_repair_with_account_options(self):
+        bx_prov = FakeCloudProvider("blaxel", "Blaxel")
+        self.plugin._providers.register(bx_prov)
+        pool = self.plugin._resource_pool
+        bx_acc = pool.save_account(
+            provider_id="blaxel",
+            alias="Blaxel对账号",
+            options={"workspace": "ws-prod"},
+            api_key="bx_scan_secret",
+        )
+        # 在 Blaxel 云端构造一台本插件名下但本地未登记的孤儿沙箱
+        bx_prov.handles["bx-orphan-1"] = FakeMultiHandle("bx-orphan-1", "blaxel")
+        bx_prov.instances["bx-orphan-1"] = CloudSandboxInfo(
+            sandbox_id="bx-orphan-1",
+            provider_id="blaxel",
+            state="paused",
+            metadata={
+                "plugin": main.PLUGIN_NAME,
+                "installation": self.plugin._usage.installation_id,
+                "request_id": "a" * 32,
+            },
+        )
+        cloud_check = self.plugin._web_panel._cloud
+        findings, incomplete, reasons, _ = await cloud_check.scan()
+        self.assertEqual(incomplete, [])
+        self.assertEqual(reasons, {})
+        orphans = [f for f in findings if f[0] == "orphan" and f[3] == "bx-orphan-1"]
+        self.assertEqual(len(orphans), 1)
+        await cloud_check.repair(orphans[0])
+        self.assertNotIn("bx-orphan-1", bx_prov.instances)
+
+
+if __name__ == "__main__":
+    unittest.main()
