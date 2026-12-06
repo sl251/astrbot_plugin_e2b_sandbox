@@ -36,9 +36,9 @@ from .constants import (
     PENDING_UPLOAD_TTL_SECONDS,
     SANDBOX_PATH_PATTERN,
 )
-from .utils import config_get
 from .file_transfer import download_http, read_limited
-from .utils import shlex_quote
+from .providers import ensure_sandbox_handle
+from .utils import config_get, shlex_quote
 
 _PLUGIN_SOURCE_ROOT = Path(__file__).resolve().parent
 _TEST_TMP_ROOT = (_PLUGIN_SOURCE_ROOT / ".test-tmp").resolve()
@@ -74,20 +74,21 @@ def _is_within(path: Path, root: Path) -> bool:
 
 class MediaMixin:
     async def _stage_pending_files(self, event: AstrMessageEvent, sandbox, pending_files):
-        """将当前会话待上传附件写入沙箱 /home/user/uploads/，无附件时零 RPC 直接返回。"""
+        """将当前会话待上传附件写入沙箱上传目录，无附件时零 RPC 直接返回。"""
         if not pending_files:
             return []
 
+        handle = ensure_sandbox_handle(sandbox)
         uploaded_paths = []
         session_id = self._get_session_id(event)
-        await sandbox.commands.run(f"mkdir -p {shlex_quote(DEFAULT_UPLOAD_DIR)}", timeout=30)
+        await handle.run_command(f"mkdir -p {shlex_quote(handle.upload_dir)}", timeout=30)
         for file_meta in pending_files:
             file_payload = await self._resolve_file_payload(event, file_meta)
             if not file_payload:
                 continue
 
-            remote_path = self._resolve_remote_path(file_payload["name"])
-            await sandbox.files.write(remote_path, file_payload["content"])
+            remote_path = self._resolve_remote_path(file_payload["name"], upload_dir=handle.upload_dir)
+            await handle.write_bytes(remote_path, file_payload["content"])
             uploaded_paths.append(remote_path)
             self._mark_file_uploaded(session_id, file_meta, remote_path)
 
@@ -614,12 +615,13 @@ class MediaMixin:
             normalized["_trusted_hydrated"] = True
         return normalized
 
-    def _resolve_remote_path(self, name: str):
+    def _resolve_remote_path(self, name: str, upload_dir: str | None = None):
         raw_path = str(name).strip().replace("\\", "/")
         filename = posixpath.basename(raw_path)
         if filename in ("", ".", "..") or "\x00" in filename:
             raise ValueError("Invalid attachment filename")
-        return posixpath.join(DEFAULT_UPLOAD_DIR, filename)
+        target_dir = (upload_dir or DEFAULT_UPLOAD_DIR).rstrip("/") or DEFAULT_UPLOAD_DIR
+        return posixpath.join(target_dir, filename)
 
     async def _collect_generated_files(
         self,
@@ -629,8 +631,11 @@ class MediaMixin:
         session_id,
         before_snapshot,
     ):
+        handle = ensure_sandbox_handle(sandbox)
+        work_dir = handle.work_dir.rstrip("/") or DEFAULT_WORK_DIR
+        upload_dir = handle.upload_dir.rstrip("/") or DEFAULT_UPLOAD_DIR
         input_names = {self._basename(meta.get("name", "")) for meta in pending_files}
-        after_snapshot = await self._snapshot_sandbox_files(sandbox)
+        after_snapshot = await self._snapshot_sandbox_files(handle)
         generated_paths = []
         seen_paths = set()
 
@@ -646,11 +651,11 @@ class MediaMixin:
                 generated_paths.append(remote_path)
                 seen_paths.add(remote_path)
 
-        # 补充文本输出中显式打印的 /home/user/... 路径（包括超出快照扫描层级的深层子目录产物）
+        # 补充文本输出中显式打印的工作目录路径（包括超出快照扫描层级的深层子目录产物）
         snapshot_had_changes = bool(generated_paths)
-        for raw_hint_path in self._extract_paths_from_texts(hint_texts):
+        for raw_hint_path in self._extract_paths_from_texts(hint_texts, work_dir=work_dir):
             remote_path = posixpath.normpath(raw_hint_path)
-            if not remote_path.startswith(f"{DEFAULT_WORK_DIR}/"):
+            if not remote_path.startswith(f"{work_dir}/"):
                 continue
             if remote_path in seen_paths or self._basename(remote_path) in input_names:
                 continue
@@ -677,7 +682,7 @@ class MediaMixin:
             if snap_meta is not None:
                 file_size = snap_meta.get("size")
             else:
-                stat_result = await sandbox.commands.run(
+                stat_result = await handle.run_command(
                     f"stat -c %s {shlex_quote(remote_path)}",
                     timeout=15,
                 )
@@ -702,6 +707,8 @@ class MediaMixin:
                 hint_texts,
                 before_snapshot,
                 after_snapshot,
+                work_dir=work_dir,
+                upload_dir=upload_dir,
             )
             scored_paths.append((score, remote_path, file_name, file_size))
 
@@ -715,7 +722,7 @@ class MediaMixin:
             if len(selected_candidates) >= MAX_GENERATED_FILE_CANDIDATES:
                 break
             try:
-                content = await self._read_sandbox_file_bytes(sandbox, remote_path)
+                content = await self._read_sandbox_file_bytes(handle, remote_path)
             except Exception as exc:
                 logger.warning(f"[E2B] Failed to download generated file {remote_path}: {exc}")
                 continue
@@ -749,16 +756,27 @@ class MediaMixin:
             for _score, file_name, content, remote_path, file_size, signature in selected_candidates
         ]
 
-    def _score_generated_file(self, remote_path, file_name, file_size, hint_texts, before_snapshot, after_snapshot):
+    def _score_generated_file(
+        self,
+        remote_path,
+        file_name,
+        file_size,
+        hint_texts,
+        before_snapshot,
+        after_snapshot,
+        *,
+        work_dir: str = DEFAULT_WORK_DIR,
+        upload_dir: str = DEFAULT_UPLOAD_DIR,
+    ):
         score = 0
         lower_name = file_name.lower()
         lower_path = remote_path.lower()
         before_meta = before_snapshot.get(remote_path)
         after_meta = after_snapshot.get(remote_path, {})
 
-        if lower_path.startswith(f"{DEFAULT_UPLOAD_DIR}/"):
+        if lower_path.startswith(f"{upload_dir.rstrip('/').lower()}/"):
             score += 100
-        elif lower_path.startswith(f"{DEFAULT_WORK_DIR}/"):
+        elif lower_path.startswith(f"{work_dir.rstrip('/').lower()}/"):
             score += 40
 
         if before_meta is None:
@@ -782,13 +800,14 @@ class MediaMixin:
         return score
 
     async def _snapshot_sandbox_files(self, sandbox):
-        """单条远端 find 命令采集 /home/user（3 层非隐藏目录）与 uploads 文件快照，减少往返延迟。"""
+        """单条远端 find 命令采集工作目录（3 层非隐藏目录）与上传目录文件快照，减少往返延迟。"""
+        handle = ensure_sandbox_handle(sandbox)
         snapshot = {}
         cmd = (
-            f"find {shlex_quote(DEFAULT_UPLOAD_DIR)} {shlex_quote(DEFAULT_WORK_DIR)} "
+            f"find {shlex_quote(handle.upload_dir)} {shlex_quote(handle.work_dir)} "
             "-maxdepth 3 -not -path '*/.*' -type f -printf '%p\\t%s\\t%T@\\n' 2>/dev/null || true"
         )
-        listing = await sandbox.commands.run(cmd, timeout=30)
+        listing = await handle.run_command(cmd, timeout=30)
         stdout = getattr(listing, "stdout", "") or ""
         if isinstance(stdout, list):
             stdout = "".join(stdout)
@@ -815,14 +834,21 @@ class MediaMixin:
         digest = hashlib.md5(content).hexdigest()
         return f"{file_name}:{digest}"
 
-    def _extract_paths_from_texts(self, texts):
+    def _extract_paths_from_texts(self, texts, work_dir: str = DEFAULT_WORK_DIR):
+        clean_work_dir = (work_dir or DEFAULT_WORK_DIR).rstrip("/") or DEFAULT_WORK_DIR
+        pattern = (
+            SANDBOX_PATH_PATTERN
+            if clean_work_dir == DEFAULT_WORK_DIR
+            else re.compile(rf"({re.escape(clean_work_dir)}(?:/[\w\-. \u4e00-\u9fff]+)+)")
+        )
+        prefix = f"{clean_work_dir}/"
         paths = []
         for text in texts:
             if not text:
                 continue
-            for match in SANDBOX_PATH_PATTERN.findall(str(text)):
+            for match in pattern.findall(str(text)):
                 normalized = match.strip().rstrip(".,:;)]}\"'")
-                if normalized.startswith("/home/user/"):
+                if normalized.startswith(prefix):
                     paths.append(normalized)
         return paths
 
@@ -916,13 +942,7 @@ class MediaMixin:
         ) * 1024 * 1024
 
     async def _read_sandbox_file_bytes(self, sandbox, remote_path: str):
-        content = await asyncio.wait_for(
-            sandbox.files.read(remote_path, format="bytes", request_timeout=30),
-            timeout=30,
-        )
-        if not isinstance(content, (bytes, bytearray, memoryview)):
-            raise TypeError("E2B files.read(format='bytes') returned non-binary content")
-        return bytes(content)
+        return await ensure_sandbox_handle(sandbox).read_bytes(remote_path, timeout=30)
 
     def _validate_local_attachment_path(self, path: str, *, untrusted_source: bool = False) -> Path:
         """校验本地附件路径合法性与安全边界，阻止读取宿主机配置、密钥文件或任意系统路径。"""

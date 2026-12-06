@@ -26,6 +26,7 @@ from .constants import (
     PLUGIN_NAME,
     SANDBOX_API_TIMEOUT,
 )
+from .providers import ensure_sandbox_handle
 from .runtime_capacity import SandboxBusyError
 from .usage_store import UsageLimitReached
 from .utils import config_get
@@ -156,27 +157,14 @@ class SandboxManagerMixin:
             "proxy": str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip() or None,
         }
 
-    def _is_sandbox_not_found(self, exc):
-        return (
-            self._api_error_status(exc) == 404
-            or type(exc).__name__ in ("NotFoundException", "SandboxNotFoundException", "SandboxNotFoundError")
-        )
+    def _is_sandbox_not_found(self, exc, provider_id=None):
+        return self._get_provider(provider_id).is_not_found(exc)
 
-    def _is_activation_rejected(self, exc):
-        return (
-            getattr(exc, "activation_rejected", False)
-            or self._api_error_status(exc) in (400, 401, 402, 403, 404, 409, 422, 429)
-            or type(exc).__name__ in (
-                "AuthenticationException", "RateLimitException", "InvalidArgumentException",
-            )
-        )
+    def _is_activation_rejected(self, exc, provider_id=None):
+        return self._get_provider(provider_id).is_activation_rejected(exc)
 
-    def _api_error_status(self, exc):
-        status = getattr(exc, "status_code", None)
-        if status is not None:
-            return status
-        match = re.match(r"^(\d{3}):", str(exc))
-        return int(match.group(1)) if match else None
+    def _api_error_status(self, exc, provider_id=None):
+        return self._get_provider(provider_id).api_error_status(exc)
 
     async def _pause_session_safely(self, session_id, sandbox=None):
         meta = self.sandbox_sessions.get(session_id)
@@ -186,20 +174,21 @@ class SandboxManagerMixin:
             self._stop_runtime(session_id, meta.get("paused_at"))
             await self._capacity.release(session_id)
             return True
+        provider = self._get_provider(self._session_provider_id(meta))
         try:
             if not meta.get("sandbox_id"):
                 await self._recover_uncertain_sandbox(session_id)
                 meta = self.sandbox_sessions[session_id]
+                provider = self._get_provider(self._session_provider_id(meta))
             if sandbox is None:
-                pause_method = getattr(self._sandbox_sdk, "pause", None) or getattr(self._sandbox_sdk, "beta_pause", None)
-                if pause_method is None:
-                    raise RuntimeError("The E2B SDK does not support pausing a sandbox by ID.")
-                await self._call_sandbox_entrypoint(
-                    pause_method, {"sandbox_id": meta["sandbox_id"], **self._sdk_options(session_id=session_id)},
-                    SANDBOX_API_TIMEOUT, "pause",
+                opts = self._sdk_options(session_id=session_id)
+                await provider.pause_by_id(
+                    api_key=opts["api_key"],
+                    sandbox_id=meta["sandbox_id"],
+                    proxy=opts.get("proxy") or "",
                 )
             else:
-                await asyncio.wait_for(self._pause_sandbox(sandbox), SANDBOX_API_TIMEOUT)
+                await asyncio.wait_for(self._pause_sandbox(sandbox, provider_id=provider.provider_id), SANDBOX_API_TIMEOUT)
             meta["status"] = "paused"
             meta["paused_at"] = time.time()
             self._stop_runtime(session_id, meta["paused_at"])
@@ -207,7 +196,7 @@ class SandboxManagerMixin:
             await self._capacity.release(session_id)
             return True
         except Exception as exc:
-            if self._is_sandbox_not_found(exc):
+            if self._is_sandbox_not_found(exc, provider_id=provider.provider_id):
                 self._delete_sandbox_session(session_id)
                 await self._capacity.release(session_id)
                 return True
@@ -235,32 +224,26 @@ class SandboxManagerMixin:
         """通过创建前持久化的 request_id 元数据找回响应丢失的沙箱，绝不盲目重复创建。"""
         meta = self.sandbox_sessions[session_id]
         request_id = meta.get("request_id")
-        if not request_id or self._sandbox_sdk is None or self._sandbox_query is None or not hasattr(self._sandbox_sdk, "list"):
+        provider = self._get_provider(self._session_provider_id(meta))
+        if not request_id or not provider.is_available() or not provider.capabilities.inventory_list:
             raise RuntimeError("Sandbox activation is unconfirmed; its slot is retained for cleanup.")
         matches, complete = await asyncio.wait_for(
-            self._cloud_inventory(meta.get("key_id"), {"request_id": request_id}), SANDBOX_API_TIMEOUT,
+            self._cloud_inventory(meta.get("key_id"), {"request_id": request_id}, provider_id=provider.provider_id),
+            SANDBOX_API_TIMEOUT,
         )
         if not complete or len(matches) != 1:
             raise RuntimeError("Sandbox activation is unconfirmed; retry cleanup later.")
         meta["sandbox_id"] = str(matches[0].sandbox_id)
         self._save_sandbox_sessions()
 
-    async def _cloud_inventory(self, key_id, tags):
-        paginator = self._sandbox_sdk.list(
-            query=self._sandbox_query(
-                metadata={"plugin": PLUGIN_NAME, **tags},
-                state=[self._sandbox_state.RUNNING, self._sandbox_state.PAUSED],
-            ),
-            **{k: v for k, v in self._sdk_options(key_id=key_id).items() if v is not None},
+    async def _cloud_inventory(self, key_id, tags, provider_id=None):
+        provider = self._get_provider(provider_id)
+        opts = self._sdk_options(key_id=key_id)
+        return await provider.list_instances(
+            api_key=opts["api_key"],
+            proxy=opts.get("proxy") or "",
+            metadata=tags,
         )
-        if inspect.isawaitable(paginator):
-            paginator = await paginator
-        matches = []
-        for _ in range(10):
-            if not paginator.has_next:
-                break
-            matches.extend(await paginator.next_items())
-        return matches, not paginator.has_next
 
     async def _kill_sandbox_by_id(self, session_id):
         meta = self.sandbox_sessions.get(session_id)
@@ -269,13 +252,17 @@ class SandboxManagerMixin:
             return
         if not meta.get("sandbox_id"):
             await self._recover_uncertain_sandbox(session_id)
+            meta = self.sandbox_sessions.get(session_id)
+        provider = self._get_provider(self._session_provider_id(meta))
         try:
-            await self._call_sandbox_entrypoint(
-                self._sandbox_sdk.kill, {"sandbox_id": meta["sandbox_id"], **self._sdk_options(session_id=session_id)},
-                SANDBOX_API_TIMEOUT, "kill",
+            opts = self._sdk_options(session_id=session_id)
+            await provider.kill_by_id(
+                api_key=opts["api_key"],
+                sandbox_id=meta["sandbox_id"],
+                proxy=opts.get("proxy") or "",
             )
         except Exception as exc:
-            if not self._is_sandbox_not_found(exc):
+            if not self._is_sandbox_not_found(exc, provider_id=provider.provider_id):
                 # 云端销毁未确认成功时保留本地唯一记录句柄，供后续重试
                 raise
         self._delete_sandbox_session(session_id)
@@ -287,17 +274,19 @@ class SandboxManagerMixin:
             return
         if not meta.get("sandbox_id"):
             await self._recover_uncertain_sandbox(session_id)
-        try:
-            info = await self._call_sandbox_entrypoint(
-                self._sandbox_sdk.get_info, {"sandbox_id": meta["sandbox_id"], **self._sdk_options(session_id=session_id)},
-                SANDBOX_API_TIMEOUT, "get_info",
-            )
-        except Exception as exc:
-            if self._is_sandbox_not_found(exc):
-                self._delete_sandbox_session(session_id)
-                await self._capacity.release(session_id)
-                return
-            raise
+            meta = self.sandbox_sessions.get(session_id)
+        provider = self._get_provider(self._session_provider_id(meta))
+        opts = self._sdk_options(session_id=session_id)
+        info = await provider.get_info(
+            api_key=opts["api_key"],
+            sandbox_id=meta["sandbox_id"],
+            proxy=opts.get("proxy") or "",
+            timeout=SANDBOX_API_TIMEOUT,
+        )
+        if info is None:
+            self._delete_sandbox_session(session_id)
+            await self._capacity.release(session_id)
+            return
         await self._apply_cloud_state(session_id, info)
 
     async def _apply_cloud_state(self, session_id, info, *, require_persist=False):
@@ -386,8 +375,10 @@ class SandboxManagerMixin:
         admitted = not charge_call
         subjects = self._usage_subjects(event)
         group = self._group_identity(event)
+        provider_id = self._session_provider_id(sandbox_meta) if sandbox_meta else "e2b"
+        provider = self._get_provider(provider_id)
 
-        if not self._key_pool.has_keys or self._sandbox_sdk is None:
+        if not self._key_pool.has_keys or not provider.is_available():
             raise RuntimeError("E2B API Key or AsyncSandbox SDK is missing.")
         await self._configure_capacity()
         if sandbox_meta and not sandbox_meta.get("sandbox_id"):
@@ -403,7 +394,7 @@ class SandboxManagerMixin:
             # 在占用运行名额或修改暂停记录前先完成本地账户配置与 SDK 能力校验
             owner = sandbox_meta.get("key_id") or self._key_pool.legacy_id
             self._key_pool.resolve(owner)
-            if getattr(self._sandbox_sdk, "connect", None) is None:
+            if not provider.capabilities.reconnect:
                 raise RuntimeError("Current E2B SDK does not support reconnecting sandboxes.")
             await self._capacity.acquire(session_id)
             try:
@@ -411,6 +402,7 @@ class SandboxManagerMixin:
                 self._update_sandbox_session(
                     session_id, sandbox_meta["sandbox_id"], template=existing_template,
                     status="starting", key_id=owner, require_persist=True, group_id=group, usage_user=subjects[0],
+                    provider_id=provider_id,
                 )
                 if not admitted:
                     # 本地写盘确认后、发起云端重连前正式记入调用次数与冷却，避免排队繁忙误扣配额
@@ -430,19 +422,24 @@ class SandboxManagerMixin:
                 started = time.time()
                 sandbox = await self._connect_to_existing_sandbox(
                     sandbox_meta["sandbox_id"], timeout=granted,
-                    key_id=owner,
+                    key_id=owner, provider_id=provider_id,
                 )
                 if self._usage.has_runtime_limits(*subjects):
                     # connect 只能延长云端已运行实例的超时，本地记录也可能尚未同步外部恢复。
-                    set_timeout = getattr(sandbox, "set_timeout", None)
-                    if set_timeout is not None:
-                        await asyncio.wait_for(set_timeout(granted), timeout=SANDBOX_API_TIMEOUT)
+                    handle = ensure_sandbox_handle(
+                        sandbox,
+                        provider_id=provider.provider_id,
+                        work_dir=provider.work_dir,
+                        upload_dir=provider.upload_dir,
+                    )
+                    if handle.capabilities.extend_timeout:
+                        await asyncio.wait_for(handle.set_timeout(granted), timeout=SANDBOX_API_TIMEOUT)
                         shortened = True
             except BaseException as exc:
-                if self._is_sandbox_not_found(exc):
+                if self._is_sandbox_not_found(exc, provider_id=provider_id):
                     self._delete_sandbox_session(session_id)
                     await self._capacity.release(session_id)
-                elif sandbox is None and sandbox_meta.get("status") == "paused" and self._is_activation_rejected(exc):
+                elif sandbox is None and sandbox_meta.get("status") == "paused" and self._is_activation_rejected(exc, provider_id=provider_id):
                     # 云端明确拒绝重连并未唤醒已暂停虚拟机，恢复原有暂停记录并释放槽位
                     self.sandbox_sessions[session_id] = sandbox_meta
                     self._save_sandbox_sessions()
@@ -457,7 +454,7 @@ class SandboxManagerMixin:
             else:
                 self._update_sandbox_session(
                     session_id, sandbox_meta["sandbox_id"],
-                    template=existing_template, status="running",
+                    template=existing_template, status="running", provider_id=provider_id,
                 )
                 self._begin_runtime(session_id, subjects, started, granted, reconnect=not shortened)
                 return (
@@ -489,7 +486,7 @@ class SandboxManagerMixin:
                     self._update_sandbox_session(
                         session_id, "", template=requested_template, status="starting",
                         request_id=request_id, key_id=key_id, require_persist=True,
-                        group_id=group, usage_user=subjects[0],
+                        group_id=group, usage_user=subjects[0], provider_id=provider_id,
                     )
                     if not admitted:
                         # 即将发起云端创建时才正式扣减调用配额并记录冷却，切 Key 重试不重复计费
@@ -503,7 +500,7 @@ class SandboxManagerMixin:
                         api_key=api_key, timeout=timeout, proxy=proxy, template=requested_template,
                         metadata={"plugin": PLUGIN_NAME, "request_id": request_id,
                                   "installation": self._usage.installation_id},
-                        on_start=mark_starting,
+                        on_start=mark_starting, provider_id=provider_id,
                     )
                     sandbox_id = self._extract_sandbox_id(sandbox)
                     if not sandbox_id:
@@ -514,12 +511,15 @@ class SandboxManagerMixin:
                         self._delete_sandbox_session(session_id)
                     continue
                 except BaseException as exc:
-                    status = self._api_error_status(exc)
+                    status = self._api_error_status(exc, provider_id=provider_id)
                     account_rejected = (
                         isinstance(exc, Exception)
-                        and self._key_pool.is_definitive_account_rejection(exc, status)
+                        and (
+                            self._key_pool.is_definitive_account_rejection(exc, status)
+                            or provider.is_account_rejection(exc)
+                        )
                     )
-                    if not request_started or account_rejected or self._is_activation_rejected(exc):
+                    if not request_started or account_rejected or self._is_activation_rejected(exc, provider_id=provider_id):
                         # 明确被拒绝的创建尝试必须在切换下一把 Key 等待前先删除本地意图记录
                         self._delete_sandbox_session(session_id)
                         if request_started and account_rejected:
@@ -536,7 +536,7 @@ class SandboxManagerMixin:
                 else:
                     self._update_sandbox_session(
                         session_id, sandbox_id, template=requested_template,
-                        status="running", key_id=key_id,
+                        status="running", key_id=key_id, provider_id=provider_id,
                     )
                     self._begin_runtime(session_id, subjects, request_started, granted)
                     return (
@@ -583,167 +583,86 @@ class SandboxManagerMixin:
         except Exception:
             logger.warning("[E2B] Could not record runtime end.")
 
-    async def _connect_to_existing_sandbox(self, sandbox_id: str, timeout: int = DEFAULT_SANDBOX_TIMEOUT, key_id: str = None):
-        if self._sandbox_sdk is None:
+    async def _connect_to_existing_sandbox(
+        self,
+        sandbox_id: str,
+        timeout: int = DEFAULT_SANDBOX_TIMEOUT,
+        key_id: str = None,
+        provider_id: str = None,
+    ):
+        provider = self._get_provider(provider_id)
+        if not provider.is_available():
             raise RuntimeError("self._sandbox_sdk class not found.")
-
-        connect_method = getattr(self._sandbox_sdk, "connect", None)
-        if connect_method is None:
-            raise RuntimeError(
-                "Current E2B SDK does not support reconnecting sandboxes. Upgrade the E2B SDK first."
-            )
-
         api_key = self._key_pool.resolve(key_id)
         proxy = str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip()
-        connect_kwargs = {
-            "sandbox_id": sandbox_id,
-            "api_key": api_key,
-            "proxy": proxy or None,
-            "timeout": timeout,
-        }
-        return await self._call_sandbox_entrypoint(
-            connect_method,
-            connect_kwargs,
-            call_timeout=20,
-            action_name="connect",
+        return await provider.connect(
+            api_key=api_key,
+            sandbox_id=sandbox_id,
+            timeout=timeout,
+            proxy=proxy,
         )
 
     async def _call_sandbox_entrypoint(
         self, method, kwargs, call_timeout: int, action_name: str, on_start=None,
     ):
-        filtered_kwargs = {k: v for k, v in kwargs.items() if v is not None}
-        try:
-            signature = inspect.signature(method)
-            if not any(
-                param.kind == inspect.Parameter.VAR_KEYWORD
-                for param in signature.parameters.values()
-            ):
-                filtered_kwargs = {
-                    key: value
-                    for key, value in filtered_kwargs.items()
-                    if key in signature.parameters
-                }
-        except (TypeError, ValueError):
-            pass
-
-        activation_rejected = False
-
-        async def invoke():
-            nonlocal activation_rejected
-            deadline = time.monotonic() + call_timeout
-            for attempt in range(3):
-                if attempt == 0 and on_start:
-                    # 在实际执行 RPC 边界持久化激活意图
-                    granted = on_start()
-                    if granted is not None and "timeout" in filtered_kwargs:
-                        filtered_kwargs["timeout"] = granted
-                elif on_start and action_name in ("create", "beta_create"):
-                    self._key_pool.ensure_available(self._key_pool.identifier(kwargs["api_key"]))
-                activation_rejected = False
-                try:
-                    result = method(**filtered_kwargs)
-                    return await result if inspect.isawaitable(result) else result
-                except Exception as exc:
-                    rate_limited = (
-                        self._api_error_status(exc) == 429
-                        or type(exc).__name__ == "RateLimitException"
-                    )
-                    if not rate_limited or attempt == 2:
-                        raise
-                    activation_rejected = True
-                    response = getattr(exc, "response", None)
-                    headers = getattr(exc, "headers", None) or getattr(response, "headers", {})
-                    try:
-                        delay = max(float(headers.get("Retry-After", 1.1 * (attempt + 1))), 1.05)
-                    except (TypeError, ValueError):
-                        delay = 1.1 * (attempt + 1)
-                    if delay >= deadline - time.monotonic():
-                        raise
-                    try:
-                        await asyncio.sleep(delay)
-                    except asyncio.CancelledError as cancelled:
-                        # 429 明确拒绝后的等待期间没有在途 RPC，标记已拒绝以便外层安全清理
-                        cancelled.activation_rejected = True
-                        raise
-            raise RuntimeError(f"E2B SDK {action_name} retry limit reached.")
-
-        try:
-            return await asyncio.wait_for(invoke(), timeout=call_timeout)
-        except (asyncio.CancelledError, asyncio.TimeoutError) as exc:
-            # 保留重试休眠期间尚未发出新 RPC 的标记
-            if activation_rejected:
-                exc.activation_rejected = True
-            raise
-
-    async def _pause_sandbox(self, sandbox):
-        for method_name in ("pause", "beta_pause"):
-            pause_method = getattr(sandbox, method_name, None)
-            if pause_method is None:
-                continue
-            result = pause_method()
-            if inspect.isawaitable(result):
-                await result
-            return method_name
-
-        raise RuntimeError(
-            "Current E2B SDK does not support pause(). Upgrade to a newer E2B SDK with sandbox persistence support."
+        provider = self._get_provider("e2b")
+        check_available = None
+        if on_start and action_name in ("create", "beta_create") and kwargs.get("api_key"):
+            key_id = self._key_pool.identifier(kwargs["api_key"])
+            check_available = lambda: self._key_pool.ensure_available(key_id)
+        return await provider.call_entrypoint(
+            method, kwargs, call_timeout, action_name,
+            on_start=on_start, check_available=check_available,
         )
+
+    async def _pause_sandbox(self, sandbox, provider_id=None):
+        provider = self._get_provider(provider_id)
+        handle = ensure_sandbox_handle(
+            sandbox,
+            provider_id=provider.provider_id,
+            work_dir=provider.work_dir,
+            upload_dir=provider.upload_dir,
+        )
+        return await handle.pause()
 
     async def _create_sandbox(
         self, api_key: str, timeout: int, proxy: str, template: str = "",
-        metadata=None, on_start=None,
+        metadata=None, on_start=None, provider_id: str = None,
     ):
-        if self._sandbox_sdk is None:
+        provider = self._get_provider(provider_id)
+        if not provider.is_available():
             raise RuntimeError("self._sandbox_sdk class not found.")
 
         template = str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
-        create_kwargs = {
-            "api_key": api_key,
-            "timeout": timeout,
-            "proxy": proxy or None,
-            "template": template or None,
-            "metadata": metadata,
-        }
-        create_method = getattr(self._sandbox_sdk, "create", None)
-        beta_create = getattr(self._sandbox_sdk, "beta_create", None)
-        supports_lifecycle = False
-        if create_method:
-            try:
-                supports_lifecycle = "lifecycle" in inspect.signature(create_method).parameters
-            except (TypeError, ValueError):
-                pass
-        if supports_lifecycle:
-            create_kwargs["lifecycle"] = {"on_timeout": "pause", "auto_resume": False}
-            method, action_name = create_method, "create"
-        elif beta_create is not None:
-            create_kwargs["auto_pause"] = True
-            method, action_name = beta_create, "beta_create"
-        elif create_method is not None:
-            method, action_name = create_method, "create"
-        else:
-            raise RuntimeError("Current E2B SDK does not support sandbox creation.")
 
         # 双层锁并发模型（严格固定加锁顺序：先按 Key 锁 -> 后全局速率准入锁）：
         # 1. 同一把 Key 的并发新建串行等待，首个 401/402/429 发布冷却后，同 Key 等待者零 RPC 跳过；
-        # 2. 全局 _creation_lock 仅用于预约 1.05s 发车间隔，不包裹耗时的海外网络 RPC，使多把不同 Key 真正并行创建。
+        # 2. 全局 _creation_lock 仅用于预约供应商发车间隔，不包裹耗时的海外网络 RPC，使多把不同 Key 真正并行创建。
         key_id = self._key_pool.identifier(api_key)
+        min_interval = max(0.0, float(getattr(provider, "min_create_interval_seconds", 0.0) or 0.0))
         async with self._key_pool.creation_lock(key_id):
             self._key_pool.ensure_available(key_id)
             async with self._creation_lock:
                 self._key_pool.ensure_available(key_id)
-                delay = self._next_creation_time - time.monotonic()
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                self._key_pool.ensure_available(key_id)
-                self._next_creation_time = time.monotonic() + 1.05
+                if min_interval > 0:
+                    delay = self._next_creation_time - time.monotonic()
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    self._key_pool.ensure_available(key_id)
+                    self._next_creation_time = time.monotonic() + min_interval
             try:
-                return await self._call_sandbox_entrypoint(
-                    method, create_kwargs, call_timeout=SANDBOX_API_TIMEOUT, action_name=action_name,
+                return await provider.create(
+                    api_key=api_key,
+                    timeout=timeout,
+                    proxy=proxy,
+                    template=template,
+                    metadata=metadata,
                     on_start=on_start,
+                    check_available=lambda: self._key_pool.ensure_available(key_id),
                 )
             except Exception as exc:
-                status = self._api_error_status(exc)
-                if self._key_pool.is_definitive_account_rejection(exc, status):
+                status = self._api_error_status(exc, provider_id=provider.provider_id)
+                if self._key_pool.is_definitive_account_rejection(exc, status) or provider.is_account_rejection(exc):
                     # 在释放该 Key 创建锁前发布冷却，确保同 Key 排队请求立即感知
-                    self._key_pool.reject(key_id, status)
+                    self._key_pool.reject(key_id, status if status is not None else 429)
                 raise

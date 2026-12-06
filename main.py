@@ -12,12 +12,15 @@ from astrbot.api.provider import ProviderRequest
 from .api_keys import ApiKeyPool
 from .constants import (
     DEFAULT_SANDBOX_TIMEOUT,
+    DEFAULT_UPLOAD_DIR,
+    DEFAULT_WORK_DIR,
     MAX_SESSION_FILE_COUNT,
     PLUGIN_NAME as PLUGIN_NAME,
 )
 from .execution_policy import apply_execution_policy
 from .executor import ExecutorMixin
 from .media_handler import MediaMixin
+from .providers import E2BProvider, ProviderRegistry
 from .runtime_capacity import RuntimeCapacity
 # 保留现有集成辅助与单测依赖的公开符号导出
 from .sandbox_bootstrap import FONT_SETUP_CODE as FONT_SETUP_CODE
@@ -104,6 +107,15 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._last_expired_cleanup = None
             self._last_usage_cleanup = time.monotonic()
             self._stopping = False
+            self._providers = ProviderRegistry()
+            self._providers.register(
+                E2BProvider(
+                    sdk_getter=lambda: self._sandbox_sdk,
+                    query_getter=lambda: self._sandbox_query,
+                    state_getter=lambda: self._sandbox_state,
+                    entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
+                )
+            )
             self._register_llm_tools()
             # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
             self._web_panel = WebPanel(self)
@@ -144,6 +156,39 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
     @property
     def _host_data_path(self):
         return get_astrbot_data_path
+
+    def _get_provider(self, provider_id=None):
+        """按 provider_id 获取已注册的云沙箱 Provider，缺省回退至内置 E2B。"""
+        target = str(provider_id or "e2b").strip() or "e2b"
+        registry = getattr(self, "_providers", None)
+        if registry is None:
+            registry = ProviderRegistry()
+            registry.register(
+                E2BProvider(
+                    sdk_getter=lambda: self._sandbox_sdk,
+                    query_getter=lambda: self._sandbox_query,
+                    state_getter=lambda: self._sandbox_state,
+                    entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
+                )
+            )
+            self._providers = registry
+        return registry.require(target)
+
+    def _session_work_dirs(self, session_id=None):
+        """解析指定会话当前绑定的 (work_dir, upload_dir)。"""
+        sessions = getattr(self, "sandbox_sessions", None)
+        meta = sessions.get(session_id, {}) if (session_id and isinstance(sessions, dict)) else {}
+        if isinstance(meta, dict):
+            meta_work = meta.get("work_dir")
+            meta_upload = meta.get("upload_dir")
+            if meta_work and meta_upload:
+                return meta_work, meta_upload
+        provider_id = self._session_provider_id(meta) if hasattr(self, "_session_provider_id") else "e2b"
+        try:
+            provider = self._get_provider(provider_id)
+            return provider.work_dir, provider.upload_dir
+        except Exception:
+            return DEFAULT_WORK_DIR, DEFAULT_UPLOAD_DIR
 
     def _register_llm_tools(self):
         tools = [
@@ -452,11 +497,12 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         )
 
         session_id = self._get_session_id(event)
+        work_dir, upload_dir = self._session_work_dirs(session_id)
         pending_files = self._get_pending_files(event)
         file_list = []
         for file_meta in pending_files:
             try:
-                remote_path = self._resolve_remote_path(file_meta["name"])
+                remote_path = self._resolve_remote_path(file_meta["name"], upload_dir=upload_dir)
             except Exception:
                 continue
             file_list.append(f"- {file_meta['name']} -> {remote_path}")
@@ -485,7 +531,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 + "\n".join(f"- {path}" for path in already_uploaded)
             )
         sections.append(
-            "[System Notice] Save generated deliverable files under /home/user/uploads/ (or print their /home/user/... path), "
+            f"[System Notice] Save generated deliverable files under {upload_dir}/ (or print their {work_dir}/... path), "
             "then call e2b_sandbox_list_files and e2b_sandbox_send_file to deliver them. "
             "Do not call send_message_to_user with a sandbox path."
         )

@@ -42,7 +42,11 @@ class SessionStoreMixin:
             for session_id, meta in loaded.items():
                 if not isinstance(session_id, str) or not isinstance(meta, dict):
                     raise ValueError("Invalid session record.")
-                for name in ("sandbox_id", "key_id", "request_id", "template", "status", "group_id", "usage_user"):
+                for name in (
+                    "sandbox_id", "key_id", "request_id", "template", "status",
+                    "group_id", "usage_user", "provider_id", "account_id",
+                    "work_dir", "upload_dir", "pause_mode",
+                ):
                     if name in meta and not isinstance(meta[name], str):
                         raise ValueError("Invalid session identity or status.")
                 if not (meta.get("sandbox_id") or meta.get("request_id")):
@@ -144,6 +148,14 @@ class SessionStoreMixin:
     def _effective_template(self, template: str = ""):
         return str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
 
+    def _session_provider_id(self, meta=None) -> str:
+        """读取会话所属供应商 ID；历史旧记录缺省兼容回退为 e2b。"""
+        if isinstance(meta, dict):
+            value = str(meta.get("provider_id") or "").strip()
+            if value:
+                return value
+        return "e2b"
+
     def _extract_sandbox_id(self, sandbox):
         for attr in ("sandbox_id", "id"):
             value = getattr(sandbox, attr, None)
@@ -167,6 +179,11 @@ class SessionStoreMixin:
         require_persist: bool = False,
         group_id: str = "",
         usage_user: str = "",
+        provider_id: str = "",
+        account_id: str = "",
+        work_dir: str = "",
+        upload_dir: str = "",
+        pause_mode: str = "",
     ):
         previous = self.sandbox_sessions.get(session_id, {})
         self.sandbox_sessions[session_id] = {
@@ -179,7 +196,15 @@ class SessionStoreMixin:
             # 旧版记录未保存创建时间；恢复重连不是新建，保持为 0（未知）而不伪造最近时间
             "created_at": previous.get("created_at", 0) if previous else time.time(),
         }
-        for name, value in (("group_id", group_id), ("usage_user", usage_user)):
+        for name, value in (
+            ("group_id", group_id),
+            ("usage_user", usage_user),
+            ("provider_id", provider_id),
+            ("account_id", account_id),
+            ("work_dir", work_dir),
+            ("upload_dir", upload_dir),
+            ("pause_mode", pause_mode),
+        ):
             if value or previous.get(name):
                 self.sandbox_sessions[session_id][name] = value or previous[name]
         if self._save_sandbox_sessions() is False and require_persist:

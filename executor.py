@@ -20,6 +20,7 @@ from .constants import (
     PLOT_IDENTIFIERS,
     PLOT_MODULES,
 )
+from .providers import ensure_sandbox_handle
 from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
@@ -70,7 +71,9 @@ class ExecutorMixin:
 
         if not self._key_pool.has_keys:
             return "Error: E2B API Key is missing."
-        if self._sandbox_sdk is None:
+        previous_meta = self.sandbox_sessions.get(session_id, {})
+        provider_id = self._session_provider_id(previous_meta) if previous_meta else "e2b"
+        if not self._get_provider(provider_id).is_available():
             return "Error: self._sandbox_sdk class not found."
 
         exec_timeout = self._safe_int(config_get(self.config, "timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
@@ -137,12 +140,19 @@ class ExecutorMixin:
                     charge_call=True,
                 )
                 key_id = sandbox_meta.get("key_id", "")
+                provider = self._get_provider(self._session_provider_id(sandbox_meta))
+                handle = ensure_sandbox_handle(
+                    sandbox,
+                    provider_id=provider.provider_id,
+                    work_dir=provider.work_dir,
+                    upload_dir=provider.upload_dir,
+                )
                 reused = bool(previous and previous.get("sandbox_id") == sandbox_meta["sandbox_id"])
                 if sandbox_notice:
                     llm_feedback.append(f"[System Notification] {sandbox_notice}")
 
                 stage = "file upload"
-                uploaded_paths = await self._stage_pending_files(event, sandbox, pending_files)
+                uploaded_paths = await self._stage_pending_files(event, handle, pending_files)
                 if uploaded_paths:
                     llm_feedback.append(
                         "[System Notification] Uploaded files: " + ", ".join(uploaded_paths)
@@ -151,9 +161,9 @@ class ExecutorMixin:
                 stage = "dependency preparation"
                 packages = self._detect_packages(code_to_run)
                 if packages:
-                    await self._install_dependencies(sandbox, packages)
+                    await self._install_dependencies(handle, packages)
 
-                before_snapshot = await self._snapshot_sandbox_files(sandbox)
+                before_snapshot = await self._snapshot_sandbox_files(handle)
                 full_code = self._build_execution_code(code_to_run)
 
                 stage = "code execution"
@@ -166,12 +176,13 @@ class ExecutorMixin:
                 code_timer = time.monotonic()
                 try:
                     execution = await asyncio.wait_for(
-                        sandbox.run_code(
+                        self._execute_python_code(
+                            handle,
                             full_code,
+                            timeout=exec_timeout,
                             on_stdout=lambda msg: streamed_stdout.append(self._stringify_output(msg)),
                             on_stderr=lambda msg: streamed_stderr.append(self._stringify_output(msg)),
                             on_result=lambda result: streamed_results.append(result),
-                            timeout=exec_timeout,
                         ),
                         timeout=exec_timeout + 5,
                     )
@@ -218,7 +229,7 @@ class ExecutorMixin:
                 if not execution_error:
                     sent_files = await self._handle_generated_files(
                         event,
-                        sandbox,
+                        handle,
                         pending_files,
                         [
                             stdout_text,
@@ -268,7 +279,7 @@ class ExecutorMixin:
                     )
                 directives.append(pause_summary)
                 directives.append(
-                    "DO NOT pass /home/user/... sandbox paths to send_message_to_user. "
+                    f"DO NOT pass {handle.work_dir}/... sandbox paths to send_message_to_user. "
                     "Explain the result to the user now.]"
                 )
                 return (
@@ -309,9 +320,25 @@ class ExecutorMixin:
                 if sandbox is not None and not completed:
                     await self._finish_pause(session_id, sandbox)
 
+    async def _execute_python_code(
+        self, sandbox, full_code: str, *, timeout: int, on_stdout=None, on_stderr=None, on_result=None,
+    ):
+        """统一调度原生 Python 内核执行；非原生后端将在 Phase 1 接入托管 Python Worker。"""
+        handle = ensure_sandbox_handle(sandbox)
+        if handle.capabilities.native_code_interpreter:
+            return await handle.run_python_native(
+                full_code,
+                timeout=timeout,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                on_result=on_result,
+            )
+        raise NotImplementedError("该后端尚未启用托管 Python 执行器（Phase 1）。")
+
     async def _install_dependencies(self, sandbox, packages):
         """先在沙箱内快速检查缺失模块，仅对未预装的包执行 pip 安装，并按沙箱 ID 缓存已验证结果。"""
-        sandbox_id = self._extract_sandbox_id(sandbox)
+        handle = ensure_sandbox_handle(sandbox)
+        sandbox_id = self._extract_sandbox_id(handle)
         verified_map = getattr(self, "_verified_sandbox_packages", None)
         verified = verified_map.setdefault(sandbox_id, set()) if (verified_map is not None and sandbox_id) else set()
         pending_packages = [pkg for pkg in packages if pkg not in verified]
@@ -330,7 +357,7 @@ class ExecutorMixin:
         )
         install_cmd = f"python -c {shlex_quote(probe_py)}"
         logger.info(f"[E2B] Checking/installing dependencies: {pending_packages}")
-        install_result = await sandbox.commands.run(install_cmd, timeout=180)
+        install_result = await handle.run_command(install_cmd, timeout=180)
 
         exit_code = getattr(install_result, "exit_code", 0)
         if exit_code not in (0, None):

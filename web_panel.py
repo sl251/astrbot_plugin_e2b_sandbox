@@ -362,6 +362,7 @@ class WebPanel:
             sessions.append({
                 "session_ref": self._reference(session_id),
                 "session_label": self._public_text(session_id),
+                "provider_id": plugin._session_provider_id(meta) if hasattr(plugin, "_session_provider_id") else "e2b",
                 "sandbox_id": public_id,
                 "version": version,
                 "status": state,
@@ -611,6 +612,18 @@ class WebPanel:
         except ImportError:
             host_version = ""
         sdk = plugin._sandbox_sdk
+        registry = getattr(plugin, "_providers", None)
+        providers_diag = []
+        if registry is not None:
+            for prov in registry.list_providers():
+                caps = prov.capabilities
+                providers_diag.append({
+                    "provider_id": prov.provider_id,
+                    "available": prov.is_available(),
+                    "pause_mode": caps.pause_mode.value,
+                    "native_code_interpreter": caps.native_code_interpreter,
+                    "inventory_list": caps.inventory_list,
+                })
         usage = snapshot["usage"]
         # 诊断导出仅保留汇总指标，严格剔除含 key_ref 的分 Key 列表与单轮明细分项
         aggregate_usage = {
@@ -651,7 +664,8 @@ class WebPanel:
                                 and plugin._sandbox_state is not None
                             ),
                             "pause": bool(sdk is not None and (hasattr(sdk, "pause") or hasattr(sdk, "beta_pause"))),
-                        }},
+                        },
+                        "providers": providers_diag},
             "recent_execution": aggregate_usage,
         }
 

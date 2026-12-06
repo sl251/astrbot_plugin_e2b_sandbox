@@ -57,16 +57,16 @@ class CloudCheck:
                     and tags.get("request_id") == meta["request_id"]
                     and tags.get("installation", self.installation) == self.installation)
 
-    async def _info(self, key, sandbox_id):
-        try:
-            info = await self.plugin._call_sandbox_entrypoint(
-                self.plugin._sandbox_sdk.get_info,
-                {"sandbox_id": sandbox_id, **self.plugin._sdk_options(key_id=key)},
-                8, "get_info",
-            )
-        except Exception as exc:
-            if not self.plugin._is_sandbox_not_found(exc):
-                raise
+    async def _info(self, key, sandbox_id, provider_id=None):
+        provider = self.plugin._get_provider(provider_id)
+        opts = self.plugin._sdk_options(key_id=key)
+        info = await provider.get_info(
+            api_key=opts["api_key"],
+            sandbox_id=sandbox_id,
+            proxy=opts.get("proxy") or "",
+            timeout=8,
+        )
+        if info is None:
             return None
         if getattr(info, "sandbox_id", None) != sandbox_id:
             raise CloudTargetChanged
@@ -83,11 +83,9 @@ class CloudCheck:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 22
         now = time.time()
+        default_provider = plugin._get_provider("e2b")
         has_list = bool(
-            plugin._sandbox_sdk is not None
-            and hasattr(plugin._sandbox_sdk, "list")
-            and plugin._sandbox_query is not None
-            and plugin._sandbox_state is not None
+            default_provider.is_available() and default_provider.capabilities.inventory_list
         )
         if not has_list and pool._order:
             logger.warning("[E2B] Cloud check inventory skipped: E2B SDK list/query API is unavailable.")
@@ -113,6 +111,10 @@ class CloudCheck:
 
         async def inspect_local(session, meta):
             key, sandbox_id = meta.get("key_id"), meta.get("sandbox_id")
+            provider_id = plugin._session_provider_id(meta)
+            provider = plugin._get_provider(provider_id)
+            if not provider.capabilities.inventory_list:
+                return ("unverified", session, key, sandbox_id or "", "provider_unsupported", None)
             if key not in per_key:
                 return ("key_missing", session, key, sandbox_id, "", None)
             if sandbox_id and duplicates[sandbox_id] > 1:
@@ -137,7 +139,10 @@ class CloudCheck:
                     if remaining <= 0:
                         return ("unverified", session, key, sandbox_id, "", None)
                     try:
-                        info = await asyncio.wait_for(self._info(key, sandbox_id), timeout=remaining)
+                        info = await asyncio.wait_for(
+                            self._info(key, sandbox_id, provider_id=provider_id),
+                            timeout=remaining,
+                        )
                     except Exception as exc:
                         logger.warning(f"[E2B] Cloud check get_info failed: {type(exc).__name__}")
                         return ("unverified", session, key, sandbox_id, "", None)
@@ -173,14 +178,16 @@ class CloudCheck:
     async def repair(self, finding):
         kind, session, key, sandbox_id, expected_state, target = finding
         if kind == "orphan":
-            info = await self._info(key, sandbox_id)
+            provider = self.plugin._get_provider("e2b")
+            info = await self._info(key, sandbox_id, provider_id=provider.provider_id)
             if (info is None or not self._owned(info) or info.metadata["request_id"] != target
                     or self._state(info) != expected_state or self._is_bound(sandbox_id, target)):
                 raise CloudTargetChanged
-            await self.plugin._call_sandbox_entrypoint(
-                self.plugin._sandbox_sdk.kill,
-                {"sandbox_id": sandbox_id, **self.plugin._sdk_options(key_id=key)},
-                SANDBOX_API_TIMEOUT, "kill",
+            opts = self.plugin._sdk_options(key_id=key)
+            await provider.kill_by_id(
+                api_key=opts["api_key"],
+                sandbox_id=sandbox_id,
+                proxy=opts.get("proxy") or "",
             )
             return
 
@@ -188,12 +195,13 @@ class CloudCheck:
         async with plugin._session_operation(session):
             if plugin.sandbox_sessions.get(session) != target:
                 raise CloudTargetChanged
+            provider_id = plugin._session_provider_id(target)
             if kind == "unconfirmed_missing":
                 request_id = target.get("request_id") if isinstance(target, dict) else ""
                 if not request_id or target.get("sandbox_id"):
                     raise CloudTargetChanged
                 matches, complete = await asyncio.wait_for(
-                    plugin._cloud_inventory(key, {"request_id": request_id}),
+                    plugin._cloud_inventory(key, {"request_id": request_id}, provider_id=provider_id),
                     SANDBOX_API_TIMEOUT,
                 )
                 if not complete or matches or plugin.sandbox_sessions.get(session) != target:
@@ -202,7 +210,7 @@ class CloudCheck:
                 plugin._evict_session_memory_cache(session)
                 await plugin._capacity.release(session)
                 return
-            info = await self._info(key, sandbox_id)
+            info = await self._info(key, sandbox_id, provider_id=provider_id)
             meta = plugin.sandbox_sessions.get(session)
             if meta != target or self._is_bound(sandbox_id, meta.get("request_id"), except_session=session):
                 raise CloudTargetChanged
