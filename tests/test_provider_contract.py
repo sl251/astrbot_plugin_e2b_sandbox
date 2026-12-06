@@ -18,6 +18,7 @@ CapabilityFlags = providers_pkg.CapabilityFlags
 CloudSandboxInfo = providers_pkg.CloudSandboxInfo
 E2BProvider = providers_pkg.E2BProvider
 E2BSandboxHandle = providers_pkg.E2BSandboxHandle
+ExecutionResult = providers_pkg.ExecutionResult
 PauseMode = providers_pkg.PauseMode
 ProviderErrorKind = providers_pkg.ProviderErrorKind
 ProviderRegistry = providers_pkg.ProviderRegistry
@@ -247,7 +248,29 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(collected[0][0], "report.txt")
         self.assertEqual(collected[0][2], "/workspace/out/report.txt")
 
-        # 验证 CloudCheck 遇到不支持 inventory_list 的 Provider 时安全标记而非崩溃
+        # 已有 sandbox_id 且 inventory_list=False 时仍能走单实例 get_info 对账
+        findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
+        self.assertFalse(any(f[1] == session_id for f in findings))
+
+        # 云端已暂停而本地记录为 running 时，单实例核对识别 mismatch
+        handle.paused = True
+        findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
+        self.assertTrue(any(f[0] == "mismatch" and f[1] == session_id and f[4] == "paused" for f in findings))
+
+        # 云端已销毁时，单实例核对识别 expired
+        del mock_prov.handles["mc-001"]
+        findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
+        self.assertTrue(any(f[0] == "expired" and f[1] == session_id for f in findings))
+
+        # 缺少 sandbox_id 的未确认记录遇 inventory_list=False 时标记 provider_unsupported
+        self.plugin._update_sandbox_session(
+            session_id,
+            "",
+            status="starting",
+            request_id="a" * 32,
+            key_id=self.plugin._key_pool._order[0],
+            provider_id="mock_cloud",
+        )
         findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
         self.assertTrue(
             any(f[0] == "unverified" and f[1] == session_id and f[4] == "provider_unsupported" for f in findings)
@@ -271,3 +294,92 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin._session_provider_id(meta), "e2b")
         diag = self.plugin._web_panel._diagnostics()
         self.assertTrue(any(p["provider_id"] == "e2b" for p in diag["runtime"]["providers"]))
+
+    async def test_pause_mode_none_lifecycle_and_idle_kill(self):
+        class NonPausableProvider(MockCloudProvider):
+            provider_id = "ephemeral_cloud"
+            display_name = "Ephemeral Cloud"
+
+            @property
+            def capabilities(self):
+                return CapabilityFlags(
+                    native_code_interpreter=True,
+                    pause_mode=PauseMode.NONE,
+                    reconnect=True,
+                    extend_timeout=False,
+                    inventory_list=False,
+                )
+
+            async def create(self, *, api_key: str, timeout: int, proxy: str = "", template: str = "", metadata=None, on_start=None, check_available=None, options=None):
+                if on_start:
+                    on_start()
+                handle = MockCloudHandle("ep-001", work_dir=self.work_dir, upload_dir=self.upload_dir)
+                handle.provider_id = self.provider_id
+                handle.capabilities = self.capabilities
+                self.handles[handle.sandbox_id] = handle
+                return handle
+
+        eph = NonPausableProvider()
+        self.plugin._providers.register(eph)
+        self.plugin.config["default_provider"] = "ephemeral_cloud"
+        self.plugin.config["idle_pause_seconds"] = 5
+
+        event = Event("u_eph")
+        session_id = self.plugin._get_session_id(event)
+        out = await self.plugin.run_python_code(event, code="print('hi')", auto_pause=True)
+        self.assertIn("Provider does not support pause", out)
+        self.assertEqual(self.plugin.sandbox_sessions[session_id]["status"], "running")
+
+        # 面板中 can_pause 必须为 False
+        snap = self.plugin._web_panel.snapshot()
+        row = next(item for item in snap["sessions"] if item["sandbox_id"] == "ep-001")
+        self.assertFalse(row["can_pause"])
+
+        # 手动调用暂停返回明确不支持提示
+        pause_msg = await self.plugin.pause_session_sandbox(event)
+        self.assertIn("does not support pausing", pause_msg)
+
+        # 空闲超时后维护循环直接销毁并释放并发槽位（绝不卡在 unknown 无限重试）
+        self.plugin.sandbox_sessions[session_id]["last_active"] = 0.0
+        await self.plugin._maintain_sessions()
+        self.assertNotIn(session_id, self.plugin.sandbox_sessions)
+        self.assertIn("ep-001", eph.killed)
+        self.assertNotIn(session_id, self.plugin._capacity.occupied)
+
+    async def test_set_timeout_bool_semantics_and_execution_result_consumption(self):
+        raw_without_timeout = types.SimpleNamespace(sandbox_id="raw-1")
+        raw_with_timeout = types.SimpleNamespace(sandbox_id="raw-2", set_timeout=AsyncMock())
+        h1 = E2BSandboxHandle(raw_without_timeout)
+        h2 = E2BSandboxHandle(raw_with_timeout)
+        self.assertFalse(await h1.set_timeout(120))
+        self.assertTrue(await h2.set_timeout(120))
+        raw_with_timeout.set_timeout.assert_awaited_once_with(120)
+
+        # 测试 ExecutionResult 标准输出、变量重置通知与执行消费
+        mock_prov = MockCloudProvider()
+        self.plugin._providers.register(mock_prov)
+        self.plugin.config["default_provider"] = "mock_cloud"
+        event = Event("u_res")
+        session_id = self.plugin._get_session_id(event)
+        handle = MockCloudHandle("mc-001")
+        mock_prov.handles["mc-001"] = handle
+
+        async def first_exec(sandbox, full_code, *, timeout, on_stdout=None, on_stderr=None, on_result=None):
+            return ExecutionResult(stdout="first ok", text="42", variables_reset=False)
+
+        async def second_exec(sandbox, full_code, *, timeout, on_stdout=None, on_stderr=None, on_result=None):
+            return ExecutionResult(stdout="second ok", stderr="warn msg", variables_reset=True)
+
+        with patch.object(self.plugin, "_execute_python_code", side_effect=first_exec):
+            res1 = await self.plugin.run_python_code(event, code="x = 42", auto_pause=False)
+        self.assertIn("first ok", res1)
+        self.assertIn("RESULT:\n42", res1)
+        self.assertNotIn("variables were reset", res1)
+
+        with patch.object(self.plugin, "_execute_python_code", side_effect=second_exec):
+            res2 = await self.plugin.run_python_code(event, code="print('x')", auto_pause=False)
+        self.assertIn("second ok", res2)
+        self.assertIn("STDERR:\nwarn msg", res2)
+        self.assertIn("In-memory Python variables were reset", res2)
+        self.assertIn("/workspace", res2)
+        self.assertIn(session_id, self.plugin.sandbox_sessions)

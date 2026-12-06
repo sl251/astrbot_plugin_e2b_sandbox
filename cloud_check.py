@@ -8,6 +8,7 @@ from collections import Counter
 from astrbot.api import logger
 
 from .constants import PLUGIN_NAME, SANDBOX_API_TIMEOUT
+from .providers import ProviderErrorKind
 
 _REQUEST_ID = re.compile(r"[0-9a-f]{32}\Z")
 # 未确认创建记录在云端无匹配时，需等待超过该宽限期才允许管理员确认清理，避免误删仍在创建途中的实例
@@ -21,21 +22,21 @@ class CloudTargetChanged(Exception):
 class CloudCheck:
     def __init__(self, plugin):
         self.plugin = plugin
+        self._orphan_providers = {}
 
     @property
     def installation(self):
         return self.plugin._usage.installation_id
 
-    def _classify_error(self, exc):
-        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+    def _classify_error(self, exc, provider_id=None):
+        kind = self.plugin._get_provider(provider_id).classify_error(exc)
+        if kind == ProviderErrorKind.TIMEOUT:
             return "timeout"
-        status = self.plugin._api_error_status(exc)
-        name = type(exc).__name__
-        if status in (401, 403) or name == "AuthenticationException":
+        if kind == ProviderErrorKind.AUTH:
             return "auth"
-        if status == 429 or name == "RateLimitException":
+        if kind == ProviderErrorKind.RATE_LIMITED:
             return "rate_limit"
-        if status == 402:
+        if kind == ProviderErrorKind.QUOTA_EXHAUSTED:
             return "quota"
         return "network"
 
@@ -113,14 +114,12 @@ class CloudCheck:
             key, sandbox_id = meta.get("key_id"), meta.get("sandbox_id")
             provider_id = plugin._session_provider_id(meta)
             provider = plugin._get_provider(provider_id)
-            if not provider.capabilities.inventory_list:
-                return ("unverified", session, key, sandbox_id or "", "provider_unsupported", None)
-            if key not in per_key:
-                return ("key_missing", session, key, sandbox_id, "", None)
-            if sandbox_id and duplicates[sandbox_id] > 1:
-                return ("unverified", session, key, sandbox_id, "", None)
-            boxes, complete = per_key[key]
             if not sandbox_id:
+                if not provider.capabilities.inventory_list:
+                    return ("unverified", session, key, "", "provider_unsupported", None)
+                if key not in per_key:
+                    return ("key_missing", session, key, sandbox_id, "", None)
+                boxes, complete = per_key[key]
                 matching = [box for box in boxes.values() if self._matches(box, meta)]
                 if (complete and len(matching) == 1 and matching[0].sandbox_id not in bound_ids
                         and self._state(matching[0]) in ("paused", "running")):
@@ -132,7 +131,13 @@ class CloudCheck:
                         and now - created_at >= UNCONFIRMED_GRACE_SECONDS):
                     return ("unconfirmed_missing", session, key, "", "", meta)
                 return ("unverified", session, key, "", "", None)
-            info = boxes.get(sandbox_id)
+
+            if key not in per_key:
+                return ("key_missing", session, key, sandbox_id, "", None)
+            if sandbox_id and duplicates[sandbox_id] > 1:
+                return ("unverified", session, key, sandbox_id, "", None)
+            boxes, _ = per_key[key]
+            info = boxes.get(sandbox_id) if provider.capabilities.inventory_list else None
             if info is None:
                 async with semaphore:
                     remaining = min(8, deadline - loop.time())
@@ -159,6 +164,7 @@ class CloudCheck:
 
         findings = await asyncio.gather(*(inspect_local(session, meta) for session, meta in records.items()))
         seen = set()
+        self._orphan_providers.clear()
         for key, boxes, _, _ in inventories:
             for sandbox_id, info in boxes.items():
                 if sandbox_id in bound_ids or sandbox_id in seen or not self._owned(info) or self._state(info) == "unknown":
@@ -167,6 +173,7 @@ class CloudCheck:
                 if request in requests:
                     continue
                 seen.add(sandbox_id)
+                self._orphan_providers[(key, sandbox_id)] = getattr(info, "provider_id", "e2b") or "e2b"
                 findings.append(("orphan", "", key, sandbox_id, self._state(info), request))
         return (
             [row for row in findings if row is not None],
@@ -178,7 +185,8 @@ class CloudCheck:
     async def repair(self, finding):
         kind, session, key, sandbox_id, expected_state, target = finding
         if kind == "orphan":
-            provider = self.plugin._get_provider("e2b")
+            orphan_provider_id = self._orphan_providers.get((key, sandbox_id), "e2b")
+            provider = self.plugin._get_provider(orphan_provider_id)
             info = await self._info(key, sandbox_id, provider_id=provider.provider_id)
             if (info is None or not self._owned(info) or info.metadata["request_id"] != target
                     or self._state(info) != expected_state or self._is_bound(sandbox_id, target)):

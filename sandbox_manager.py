@@ -26,7 +26,7 @@ from .constants import (
     PLUGIN_NAME,
     SANDBOX_API_TIMEOUT,
 )
-from .providers import ensure_sandbox_handle
+from .providers import PauseMode, ensure_sandbox_handle
 from .runtime_capacity import SandboxBusyError
 from .usage_store import UsageLimitReached
 from .utils import config_get
@@ -53,7 +53,17 @@ class SandboxManagerMixin:
             if lock.locked():
                 continue
             async with lock:
-                await self._pause_session_safely(session_id)
+                meta = self.sandbox_sessions.get(session_id)
+                if not meta:
+                    continue
+                provider = self._get_provider(self._session_provider_id(meta))
+                if provider.capabilities.pause_mode == PauseMode.NONE:
+                    try:
+                        await self._kill_sandbox_by_id(session_id)
+                    except Exception as exc:
+                        logger.warning(f"[E2B] Shutdown cleanup failed for {session_id}: {self._key_pool.redact(exc)}")
+                else:
+                    await self._pause_session_safely(session_id)
 
     def _start_maintenance(self):
         if not self._stopping and (
@@ -145,7 +155,16 @@ class SandboxManagerMixin:
                 continue
             async with lock:
                 if self.sandbox_sessions.get(session_id) is meta:
-                    await self._pause_session_safely(session_id)
+                    provider = self._get_provider(self._session_provider_id(meta))
+                    if provider.capabilities.pause_mode == PauseMode.NONE:
+                        try:
+                            await self._kill_sandbox_by_id(session_id)
+                        except Exception as exc:
+                            logger.warning(
+                                f"[E2B] Idle cleanup failed for non-pausable {session_id}: {self._key_pool.redact(exc)}"
+                            )
+                    else:
+                        await self._pause_session_safely(session_id)
         await self._cleanup_expired_sessions()
 
     def _sdk_options(self, session_id=None, key_id=None):
@@ -175,6 +194,9 @@ class SandboxManagerMixin:
             await self._capacity.release(session_id)
             return True
         provider = self._get_provider(self._session_provider_id(meta))
+        if provider.capabilities.pause_mode == PauseMode.NONE:
+            logger.warning(f"[E2B] Provider {provider.provider_id} does not support pause for {session_id}.")
+            return False
         try:
             if not meta.get("sandbox_id"):
                 await self._recover_uncertain_sandbox(session_id)
@@ -375,11 +397,14 @@ class SandboxManagerMixin:
         admitted = not charge_call
         subjects = self._usage_subjects(event)
         group = self._group_identity(event)
-        provider_id = self._session_provider_id(sandbox_meta) if sandbox_meta else "e2b"
+        default_provider_id = self._default_provider_id() if hasattr(self, "_default_provider_id") else "e2b"
+        provider_id = self._session_provider_id(sandbox_meta) if sandbox_meta else default_provider_id
         provider = self._get_provider(provider_id)
 
         if not self._key_pool.has_keys or not provider.is_available():
-            raise RuntimeError("E2B API Key or AsyncSandbox SDK is missing.")
+            if provider_id == "e2b":
+                raise RuntimeError("E2B API Key or AsyncSandbox SDK is missing.")
+            raise RuntimeError(f"{provider.display_name} API Key or SDK is missing.")
         await self._configure_capacity()
         if sandbox_meta and not sandbox_meta.get("sandbox_id"):
             await self._recover_uncertain_sandbox(session_id)
@@ -395,14 +420,25 @@ class SandboxManagerMixin:
             owner = sandbox_meta.get("key_id") or self._key_pool.legacy_id
             self._key_pool.resolve(owner)
             if not provider.capabilities.reconnect:
-                raise RuntimeError("Current E2B SDK does not support reconnecting sandboxes.")
+                if provider_id == "e2b":
+                    raise RuntimeError("Current E2B SDK does not support reconnecting sandboxes.")
+                raise RuntimeError(f"{provider.display_name} does not support reconnecting sandboxes.")
             await self._capacity.acquire(session_id)
             try:
                 granted = self._reserve_runtime(session_id, subjects, timeout, check_admit=not admitted)
+                extra_session_meta = (
+                    {
+                        "work_dir": provider.work_dir,
+                        "upload_dir": provider.upload_dir,
+                        "pause_mode": provider.capabilities.pause_mode.value,
+                    }
+                    if provider_id != "e2b"
+                    else {}
+                )
                 self._update_sandbox_session(
                     session_id, sandbox_meta["sandbox_id"], template=existing_template,
                     status="starting", key_id=owner, require_persist=True, group_id=group, usage_user=subjects[0],
-                    provider_id=provider_id,
+                    provider_id=provider_id, **extra_session_meta,
                 )
                 if not admitted:
                     # 本地写盘确认后、发起云端重连前正式记入调用次数与冷却，避免排队繁忙误扣配额
@@ -433,8 +469,9 @@ class SandboxManagerMixin:
                         upload_dir=provider.upload_dir,
                     )
                     if handle.capabilities.extend_timeout:
-                        await asyncio.wait_for(handle.set_timeout(granted), timeout=SANDBOX_API_TIMEOUT)
-                        shortened = True
+                        shortened = bool(
+                            await asyncio.wait_for(handle.set_timeout(granted), timeout=SANDBOX_API_TIMEOUT)
+                        )
             except BaseException as exc:
                 if self._is_sandbox_not_found(exc, provider_id=provider_id):
                     self._delete_sandbox_session(session_id)
@@ -479,6 +516,16 @@ class SandboxManagerMixin:
                 request_started = None
                 granted = timeout
 
+                extra_session_meta = (
+                    {
+                        "work_dir": provider.work_dir,
+                        "upload_dir": provider.upload_dir,
+                        "pause_mode": provider.capabilities.pause_mode.value,
+                    }
+                    if provider_id != "e2b"
+                    else {}
+                )
+
                 def mark_starting():
                     nonlocal request_started, admitted, granted
                     self._key_pool.ensure_available(key_id)
@@ -487,6 +534,7 @@ class SandboxManagerMixin:
                         session_id, "", template=requested_template, status="starting",
                         request_id=request_id, key_id=key_id, require_persist=True,
                         group_id=group, usage_user=subjects[0], provider_id=provider_id,
+                        **extra_session_meta,
                     )
                     if not admitted:
                         # 即将发起云端创建时才正式扣减调用配额并记录冷却，切 Key 重试不重复计费
@@ -537,6 +585,7 @@ class SandboxManagerMixin:
                     self._update_sandbox_session(
                         session_id, sandbox_id, template=requested_template,
                         status="running", key_id=key_id, provider_id=provider_id,
+                        **extra_session_meta,
                     )
                     self._begin_runtime(session_id, subjects, request_started, granted)
                     return (

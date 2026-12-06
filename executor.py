@@ -20,7 +20,7 @@ from .constants import (
     PLOT_IDENTIFIERS,
     PLOT_MODULES,
 )
-from .providers import ensure_sandbox_handle
+from .providers import PauseMode, ProviderErrorKind, ensure_sandbox_handle
 from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
@@ -72,9 +72,13 @@ class ExecutorMixin:
         if not self._key_pool.has_keys:
             return "Error: E2B API Key is missing."
         previous_meta = self.sandbox_sessions.get(session_id, {})
-        provider_id = self._session_provider_id(previous_meta) if previous_meta else "e2b"
-        if not self._get_provider(provider_id).is_available():
-            return "Error: self._sandbox_sdk class not found."
+        default_provider_id = self._default_provider_id() if hasattr(self, "_default_provider_id") else "e2b"
+        provider_id = self._session_provider_id(previous_meta) if previous_meta else default_provider_id
+        provider = self._get_provider(provider_id)
+        if not provider.is_available():
+            if provider_id == "e2b":
+                return "Error: self._sandbox_sdk class not found."
+            return f"Error: {provider.display_name} SDK is missing."
 
         exec_timeout = self._safe_int(config_get(self.config, "timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
         output_limit = self._safe_int(
@@ -198,6 +202,16 @@ class ExecutorMixin:
                         stdout_text = "".join(execution.logs.stdout)
                     if not stderr_text and getattr(execution.logs, "stderr", None):
                         stderr_text = "".join(execution.logs.stderr)
+                if not stdout_text and getattr(execution, "stdout", None):
+                    stdout_text = str(execution.stdout)
+                if not stderr_text and getattr(execution, "stderr", None):
+                    stderr_text = str(execution.stderr)
+
+                if reused and getattr(execution, "variables_reset", False):
+                    llm_feedback.append(
+                        f"[System Notification] In-memory Python variables were reset after sandbox restart; "
+                        f"files under {handle.work_dir} remain available."
+                    )
 
                 if stdout_text:
                     llm_feedback.append(f"STDOUT:\n{stdout_text}")
@@ -253,7 +267,9 @@ class ExecutorMixin:
 
                 finished = time.monotonic()
                 pause_summary = "Sandbox kept running."
-                if auto_pause:
+                if handle.capabilities.pause_mode == PauseMode.NONE:
+                    pause_summary = "Provider does not support pause; sandbox kept running until idle cleanup or kill."
+                elif auto_pause:
                     paused = await self._finish_pause(session_id, sandbox)
                     pause_summary = (
                         "Sandbox auto-paused."
@@ -302,7 +318,7 @@ class ExecutorMixin:
                     return f"Error: Execution timed out (>{exec_timeout}s)."
                 return f"E2B {stage} timed out. Sandbox state will be reconciled before retry."
             except Exception as exc:
-                if type(exc).__name__ in ("TimeoutException", "SandboxTimeoutError"):
+                if provider.classify_error(exc) == ProviderErrorKind.TIMEOUT:
                     outcome = "timeout"
                     if stage == "code execution":
                         return f"Error: Execution timed out (>{exec_timeout}s)."
@@ -318,7 +334,8 @@ class ExecutorMixin:
                     except Exception:
                         logger.warning("[E2B] Could not record execution history.")
                 if sandbox is not None and not completed:
-                    await self._finish_pause(session_id, sandbox)
+                    if handle.capabilities.pause_mode != PauseMode.NONE:
+                        await self._finish_pause(session_id, sandbox)
 
     async def _execute_python_code(
         self, sandbox, full_code: str, *, timeout: int, on_stdout=None, on_stderr=None, on_result=None,

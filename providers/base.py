@@ -81,7 +81,6 @@ class SandboxHandle(ABC):
     async def run_command(self, command: str, timeout: int = 60) -> Any:
         """在沙箱内执行单条 Shell 命令并返回含 stdout/stderr/exit_code 的对象。"""
 
-    @abstractmethod
     async def run_python_native(
         self,
         code: str,
@@ -92,6 +91,7 @@ class SandboxHandle(ABC):
         on_result=None,
     ) -> Any:
         """使用后端原生 Python 解释器执行代码（仅 native_code_interpreter=True 时可用）。"""
+        raise NotImplementedError("This sandbox handle does not support native Python interpreter.")
 
     @abstractmethod
     async def read_bytes(self, remote_path: str, timeout: int = 30) -> bytes:
@@ -101,13 +101,13 @@ class SandboxHandle(ABC):
     async def write_bytes(self, remote_path: str, content: bytes) -> None:
         """向沙箱指定路径写入二进制或文本内容。"""
 
-    @abstractmethod
     async def pause(self) -> Any:
-        """暂停或休眠当前沙箱实例。"""
+        """暂停或休眠当前沙箱实例（不支持暂停的后端保持默认 NotImplementedError）。"""
+        raise NotImplementedError("This sandbox provider does not support pausing.")
 
-    @abstractmethod
-    async def set_timeout(self, seconds: int) -> Any:
-        """更新运行中沙箱的存活超时时间。"""
+    async def set_timeout(self, seconds: int) -> bool:
+        """更新运行中沙箱的存活超时时间；成功更新返回 True，不支持返回 False。"""
+        return False
 
 
 class SandboxProvider(ABC):
@@ -140,6 +140,7 @@ class SandboxProvider(ABC):
         metadata: dict | None = None,
         on_start=None,
         check_available=None,
+        options: dict | None = None,
     ) -> SandboxHandle:
         """在云端创建新沙箱并返回统一操作句柄。"""
 
@@ -151,6 +152,7 @@ class SandboxProvider(ABC):
         sandbox_id: str,
         timeout: int,
         proxy: str = "",
+        options: dict | None = None,
     ) -> SandboxHandle:
         """重连或唤醒已有沙箱并返回统一操作句柄。"""
 
@@ -161,6 +163,7 @@ class SandboxProvider(ABC):
         api_key: str,
         sandbox_id: str,
         proxy: str = "",
+        options: dict | None = None,
     ) -> Any:
         """按沙箱 ID 在控制面执行暂停/休眠。"""
 
@@ -171,6 +174,7 @@ class SandboxProvider(ABC):
         api_key: str,
         sandbox_id: str,
         proxy: str = "",
+        options: dict | None = None,
     ) -> Any:
         """按沙箱 ID 销毁云端沙箱。"""
 
@@ -182,6 +186,7 @@ class SandboxProvider(ABC):
         sandbox_id: str,
         proxy: str = "",
         timeout: int = 20,
+        options: dict | None = None,
     ) -> CloudSandboxInfo | None:
         """查询单个云端沙箱状态；若云端确认已不存在（404）返回 None。"""
 
@@ -192,14 +197,19 @@ class SandboxProvider(ABC):
         api_key: str,
         proxy: str = "",
         metadata: dict | None = None,
+        options: dict | None = None,
     ) -> tuple[list[CloudSandboxInfo], bool]:
         """列举云端运行中/暂停中的实例，返回 (实例列表, 是否完整无截断)。"""
 
-    async def test_connection(self, *, api_key: str, proxy: str = "") -> dict:
+    async def test_connection(
+        self, *, api_key: str, proxy: str = "", options: dict | None = None,
+    ) -> dict:
         """可选连通性探测，供管理面板或调度前验证凭据可用性。"""
         return {"ok": self.is_available(), "provider_id": self.provider_id}
 
-    async def query_quota(self, *, api_key: str, proxy: str = "") -> dict | None:
+    async def query_quota(
+        self, *, api_key: str, proxy: str = "", options: dict | None = None,
+    ) -> dict | None:
         """可选官方额度/并发查询接口；不支持官方查询时返回 None。"""
         return None
 

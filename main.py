@@ -20,7 +20,7 @@ from .constants import (
 from .execution_policy import apply_execution_policy
 from .executor import ExecutorMixin
 from .media_handler import MediaMixin
-from .providers import E2BProvider, ProviderRegistry
+from .providers import E2BProvider, PauseMode, ProviderRegistry
 from .runtime_capacity import RuntimeCapacity
 # 保留现有集成辅助与单测依赖的公开符号导出
 from .sandbox_bootstrap import FONT_SETUP_CODE as FONT_SETUP_CODE
@@ -38,7 +38,7 @@ from .tools import (
     sandbox_action,
 )
 from .usage_store import UsageStore
-from .utils import migrate_legacy_grouped_config
+from .utils import config_get, migrate_legacy_grouped_config
 from .web_panel import WebPanel
 
 try:
@@ -156,6 +156,15 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
     @property
     def _host_data_path(self):
         return get_astrbot_data_path
+
+    def _default_provider_id(self) -> str:
+        """读取默认新建会话所使用的云沙箱 Provider；缺省与未注册配置回退至 e2b。"""
+        configured = str(config_get(getattr(self, "config", None), "default_provider", "") or "").strip()
+        if configured:
+            registry = getattr(self, "_providers", None)
+            if registry is not None and registry.get(configured) is not None:
+                return configured
+        return "e2b"
 
     def _get_provider(self, provider_id=None):
         """按 provider_id 获取已注册的云沙箱 Provider，缺省回退至内置 E2B。"""
@@ -328,6 +337,12 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 return "No sandbox exists for this session."
             if sandbox_meta.get("status") == "paused":
                 return f"Sandbox is already paused.\nSandbox ID: {sandbox_meta['sandbox_id']}"
+            provider = self._get_provider(self._session_provider_id(sandbox_meta))
+            if provider.capabilities.pause_mode == PauseMode.NONE:
+                return (
+                    "This sandbox provider does not support pausing. "
+                    "Kill the sandbox or wait for idle cleanup."
+                )
 
             if not await self._finish_pause(session_id):
                 return "Error: Pause could not be confirmed. The slot is retained and cleanup will retry."

@@ -25,8 +25,9 @@ from .constants import (
     MAX_RETURN_FILE_SIZE_MB,
     PLUGIN_NAME,
 )
-from .runtime_capacity import SandboxBusyError
 from .cloud_check import CloudCheck, CloudTargetChanged
+from .providers import PauseMode
+from .runtime_capacity import SandboxBusyError
 from .usage_store import LIMITS, nonnegative
 from .utils import config_get
 
@@ -265,9 +266,9 @@ class WebPanel:
         return hmac.new(self._salt, session_id.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def _version(self, session_id, meta):
-        # 同时绑定生命周期标识与状态时间戳，确保沙箱恢复、换绑或重建后旧快照令牌立即失效
+        # 同时绑定生命周期标识、所属供应商与状态时间戳，确保沙箱恢复、换绑或重建后旧快照令牌立即失效
         fields = [session_id]
-        for name in ("sandbox_id", "key_id", "request_id", "status", "last_active", "paused_at"):
+        for name in ("provider_id", "sandbox_id", "key_id", "request_id", "status", "last_active", "paused_at"):
             value = meta.get(name)
             fields.append(value if isinstance(value, (str, int, float, type(None)))
                           and not isinstance(value, bool) else None)
@@ -359,10 +360,15 @@ class WebPanel:
                        else "ambiguous_target" if ambiguous
                        else "identity_unconfirmed" if not identity_safe or not version
                        else "stopping" if not allowed else "")
+            provider_id = plugin._session_provider_id(meta) if hasattr(plugin, "_session_provider_id") else "e2b"
+            try:
+                supports_pause = plugin._get_provider(provider_id).capabilities.pause_mode != PauseMode.NONE
+            except Exception:
+                supports_pause = True
             sessions.append({
                 "session_ref": self._reference(session_id),
                 "session_label": self._public_text(session_id),
-                "provider_id": plugin._session_provider_id(meta) if hasattr(plugin, "_session_provider_id") else "e2b",
+                "provider_id": provider_id,
                 "sandbox_id": public_id,
                 "version": version,
                 "status": state,
@@ -378,7 +384,7 @@ class WebPanel:
                 "pending_files": _bounded_int(len(getattr(plugin, "session_files", {}).get(session_id) or ()), 0, 0, 1000),
                 "uploaded_files": _bounded_int(len(getattr(plugin, "uploaded_session_files", {}).get(session_id) or ()), 0, 0, 1000),
                 "generated_files": _bounded_int(len(getattr(plugin, "generated_files", {}).get(session_id) or ()), 0, 0, 1000),
-                "can_pause": allowed and state != "paused",
+                "can_pause": allowed and state != "paused" and supports_pause,
                 "can_kill": allowed,
                 "blocked_reason": blocked,
                 "legacy_scope": bool(

@@ -113,14 +113,14 @@ class E2BSandboxHandle(SandboxHandle):
             "Current E2B SDK does not support pause(). Upgrade to a newer E2B SDK with sandbox persistence support."
         )
 
-    async def set_timeout(self, seconds: int):
+    async def set_timeout(self, seconds: int) -> bool:
         setter = getattr(self.raw, "set_timeout", None)
         if setter is None:
-            return None
+            return False
         result = setter(seconds)
         if inspect.isawaitable(result):
-            return await result
-        return result
+            await result
+        return True
 
 
 def ensure_sandbox_handle(
@@ -326,6 +326,7 @@ class E2BProvider(SandboxProvider):
         metadata: dict | None = None,
         on_start=None,
         check_available=None,
+        options: dict | None = None,
     ) -> SandboxHandle:
         sdk = self._sdk()
         if sdk is None:
@@ -374,6 +375,7 @@ class E2BProvider(SandboxProvider):
         sandbox_id: str,
         timeout: int,
         proxy: str = "",
+        options: dict | None = None,
     ) -> SandboxHandle:
         sdk = self._sdk()
         if sdk is None:
@@ -397,7 +399,9 @@ class E2BProvider(SandboxProvider):
         )
         return self._wrap_handle(raw)
 
-    async def pause_by_id(self, *, api_key: str, sandbox_id: str, proxy: str = ""):
+    async def pause_by_id(
+        self, *, api_key: str, sandbox_id: str, proxy: str = "", options: dict | None = None,
+    ):
         sdk = self._sdk()
         pause_method = getattr(sdk, "pause", None) or getattr(sdk, "beta_pause", None) if sdk else None
         if pause_method is None:
@@ -409,7 +413,9 @@ class E2BProvider(SandboxProvider):
             "pause",
         )
 
-    async def kill_by_id(self, *, api_key: str, sandbox_id: str, proxy: str = ""):
+    async def kill_by_id(
+        self, *, api_key: str, sandbox_id: str, proxy: str = "", options: dict | None = None,
+    ):
         sdk = self._sdk()
         if sdk is None:
             raise RuntimeError("self._sandbox_sdk class not found.")
@@ -427,6 +433,7 @@ class E2BProvider(SandboxProvider):
         sandbox_id: str,
         proxy: str = "",
         timeout: int = SANDBOX_API_TIMEOUT,
+        options: dict | None = None,
     ) -> CloudSandboxInfo | None:
         sdk = self._sdk()
         if sdk is None:
@@ -450,6 +457,7 @@ class E2BProvider(SandboxProvider):
         api_key: str,
         proxy: str = "",
         metadata: dict | None = None,
+        options: dict | None = None,
     ) -> tuple[list[CloudSandboxInfo], bool]:
         sdk = self._sdk()
         query_cls = self._query_getter()
@@ -491,10 +499,22 @@ class E2BProvider(SandboxProvider):
     def _wrap_handle(self, raw_sandbox) -> E2BSandboxHandle:
         if isinstance(raw_sandbox, E2BSandboxHandle):
             return raw_sandbox
+        caps = self.capabilities
+        if getattr(raw_sandbox, "set_timeout", None) is None and caps.extend_timeout:
+            caps = CapabilityFlags(
+                native_code_interpreter=caps.native_code_interpreter,
+                pause_mode=caps.pause_mode,
+                reconnect=caps.reconnect,
+                extend_timeout=False,
+                inventory_list=caps.inventory_list,
+                metadata_filter=caps.metadata_filter,
+                quota_query=caps.quota_query,
+                custom_template=caps.custom_template,
+            )
         return E2BSandboxHandle(
             raw_sandbox,
             provider_id=self.provider_id,
             work_dir=self.work_dir,
             upload_dir=self.upload_dir,
-            capabilities=self.capabilities,
+            capabilities=caps,
         )
