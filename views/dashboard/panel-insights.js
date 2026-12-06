@@ -39,7 +39,7 @@
         id: 'no_keys',
         title: '未配置云沙箱凭据',
         detail: '需至少配置一个云商账号或 E2B API Key，才能创建并运行云沙箱。',
-        field: '云商与密钥 / E2B API Keys',
+        field: '云服务 / E2B API Keys',
       });
     } else if (
       keys && keys.length > 0 && keys.every((item) => item.available === false) && !hasActiveMultiCloud
@@ -117,7 +117,7 @@
         level: 'info',
         id: 'limit_pending',
         title: '并发上限修改待生效',
-        detail: '插件配置中的同时运行上限尚未同步到当前运行时，可在 Key 与配额页查看对比。',
+        detail: '插件配置中的同时运行上限尚未同步到当前运行时，可在 云服务页查看对比。',
         tab: 'keys',
       });
     }

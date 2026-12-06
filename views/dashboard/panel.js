@@ -10,7 +10,7 @@
   const RING_R = 15;
   const RING_C = 2 * Math.PI * RING_R;
   const VALID_PAGE_SIZES = Object.freeze([10, 20, 50]);
-  const TAB_ORDER = Object.freeze(['monitor', 'sessions', 'groups', 'keys']);
+  const TAB_ORDER = Object.freeze(['monitor', 'sessions', 'keys', 'groups', 'settings']);
   const THEME_MODES = Object.freeze(['auto', 'light', 'dark']);
   const THEME_LABELS = Object.freeze({auto: '跟随宿主', light: '浅色', dark: '深色'});
   const BILLING_PRESET_LABELS = Object.freeze({
@@ -118,11 +118,13 @@
     tabSessions: $('tab-sessions'),
     tabGroups: $('tab-groups'),
     tabKeys: $('tab-keys'),
+    tabSettings: $('tab-settings'),
     tabKeysDot: $('tab-keys-dot'),
     panelMonitor: $('tabpanel-monitor'),
     panelSessions: $('tabpanel-sessions'),
     panelGroups: $('tabpanel-groups'),
     panelKeys: $('tabpanel-keys'),
+    panelSettings: $('tabpanel-settings'),
     viewSwitchWrap: $('view-switch-wrap'),
     viewTableBtn: $('view-table-btn'),
     viewCardBtn: $('view-card-btn'),
@@ -470,6 +472,7 @@
     if (name === 'monitor') return {tab: dom.tabMonitor, panel: dom.panelMonitor};
     if (name === 'sessions') return {tab: dom.tabSessions, panel: dom.panelSessions};
     if (name === 'groups') return {tab: dom.tabGroups, panel: dom.panelGroups};
+    if (name === 'settings') return {tab: dom.tabSettings, panel: dom.panelSettings};
     return {tab: dom.tabKeys, panel: dom.panelKeys};
   }
 
@@ -823,6 +826,8 @@
   /* ==================== 渲染运行监控（Tab 1） ==================== */
   function renderMonitor() {
     if (!snapshot) return;
+    if (window.E2BPageOverview?.render({snapshot, trendMetric, renderTrendChart, renderLatencyChart,
+      renderSplitBar, renderKeyLoadGrid, formatDuration, formatUsd, formatLocalTime, formatKeyDisplay})) return;
     const usage = snapshot.usage && typeof snapshot.usage === 'object' ? snapshot.usage : null;
     const counts = snapshot.counts;
     const cap = snapshot.capacity;
@@ -1744,6 +1749,8 @@
   function openGroupDialog(group = '') {
     const dlg = dom.groupDialog || $('group-dialog');
     if (disposed || actionBusy || isAnyDialogOpen()) return;
+    if ($('group-search')) $('group-search').value = '';
+    renderKnownGroups(group);
     fillGroupForm(group);
     text($('group-dialog-title'), group && snapshot && snapshot.group_rules.some((r) => r.group === group) ? '编辑群聊规则' : '添加群聊规则');
     if (dlg && typeof dlg.showModal === 'function') {
@@ -1751,7 +1758,8 @@
       cancelRead();
       dlg.showModal();
       updatePollLabel();
-      if ($('group-name') && !$('group-name').value) $('group-name').focus();
+      if ($('group-search') && !group) $('group-search').focus();
+      else if ($('group-name') && !$('group-name').value) $('group-name').focus();
     }
   }
 
@@ -1792,6 +1800,34 @@
     );
   }
 
+  function renderKnownGroups(preselected) {
+    if (!snapshot || !Array.isArray(snapshot.group_rules)) return;
+    const known = [...new Set([
+      ...(Array.isArray(snapshot.known_groups) ? snapshot.known_groups : []),
+      ...snapshot.group_rules.map((row) => row.group),
+    ])].sort();
+
+    const select = $('group-known');
+    if (!select) return;
+    const selected = preselected === undefined ? select.value : preselected;
+    const page = window.E2BPageAccess;
+    const matched = page ? page.filterGroups(snapshot, known, $('group-search')?.value) : known;
+    const initial = element('option', '', '选择群聊或手动填写');
+    initial.value = '';
+    select.replaceChildren(initial, ...matched.map((group) => {
+      const label = page ? page.groupLabel(snapshot, group) : {title: parseSessionIdentity(group).title, secondary: group.split(':GroupMessage:', 1)[0]};
+      const option = element('option', '', [label.title, label.secondary].filter(Boolean).join(' · '));
+      option.value = group;
+      return option;
+    }));
+    select.value = matched.includes(selected) ? selected : '';
+    const hint = $('group-known-feedback');
+    if (hint) {
+      hint.hidden = matched.length > 0;
+      text(hint, known.length ? '没有匹配的群聊，可以手动填写' : '暂未记录群聊，可以手动填写');
+    }
+  }
+
   function renderGroupRules() {
     if (!snapshot || !Array.isArray(snapshot.group_rules)) return;
     const platformList = $('group-platform-list');
@@ -1829,42 +1865,10 @@
       policySelect.value = opts.some((o) => o.value === cur) ? cur : '';
     }
 
-    const known = [...new Set([
-      ...(Array.isArray(snapshot.known_groups) ? snapshot.known_groups : []),
-      ...snapshot.group_rules.map((row) => row.group),
-    ])].sort();
-
-    const select = $('group-known');
-    if (select) {
-      const selected = select.value;
-      const first = element('option', '', '选择已知群聊或手动填写');
-      first.value = '';
-      select.replaceChildren(first, ...known.map((group) => {
-        const label = parseSessionIdentity(group);
-        const rawPlatform = group.split(':GroupMessage:', 1)[0];
-        const option = element('option', '', `${label.title} · ${rawPlatform}`);
-        option.value = group;
-        return option;
-      }));
-      select.value = known.includes(selected) ? selected : '';
-    }
-
-    // 快捷选群条：列出尚未配置例外的已知群聊
-    const quickBar = $('known-groups-bar');
-    const quickChips = $('known-groups-chips');
-    if (quickBar && quickChips) {
-      const existing = new Set(snapshot.group_rules.map((r) => r.group));
-      const candidates = known.filter((g) => !existing.has(g)).slice(0, 8);
-      quickBar.hidden = !candidates.length;
-      quickChips.replaceChildren(...candidates.map((group) => {
-        const label = parseSessionIdentity(group);
-        const rawPlatform = group.split(':GroupMessage:', 1)[0];
-        const btn = element('button', 'filter-pill', `${label.title} (${rawPlatform}) +`);
-        btn.type = 'button';
-        btn.addEventListener('click', () => openGroupDialog(group));
-        return btn;
-      }));
-    }
+    window.E2BPageAccess?.renderDefaults(snapshot, formatDuration);
+    const add = $('group-add-btn');
+    if (add) add.disabled = false;
+    renderKnownGroups();
 
     const list = $('group-rules');
     if (!list) return;
@@ -1875,22 +1879,17 @@
     list.replaceChildren(...snapshot.group_rules.map((rule) => {
       const row = element('li');
       const main = element('div', 'management-row-main');
-      const label = parseSessionIdentity(rule.group);
-      const rawPlatform = rule.group.split(':GroupMessage:', 1)[0];
+      const fallback = parseSessionIdentity(rule.group);
+      const label = window.E2BPageAccess?.groupLabel(snapshot, rule.group)
+        || {title: fallback.title, secondary: rule.group.split(':GroupMessage:', 1)[0]};
       main.appendChild(element('strong', '', label.title));
-      main.appendChild(element('span', 'platform-tag mono', rawPlatform));
-      const scopeChipCls = rule.scope === 'disabled' ? 'chip chip--danger' : 'chip chip--primary';
-      main.appendChild(element('span', scopeChipCls, hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope));
-      if (rule.scope !== 'disabled') {
-        main.appendChild(element('span', 'chip chip--neutral', rule.admission === 'all' ? '允许全群' : '跟随白名单'));
-      }
-      if (typeof rule.provider_policy === 'string' && rule.provider_policy) {
-        main.appendChild(element('span', 'chip chip--primary mono', rule.provider_policy));
-      }
-      const insights = getInsights();
-      if (insights && typeof insights.describeGroupEffect === 'function') {
-        main.appendChild(element('p', 'rule-effect', insights.describeGroupEffect(rule, groupEffectContext())));
-      }
+      if (label.secondary) main.appendChild(element('span', 'rule-detail mono', label.secondary));
+      const overriding = rule.scope !== 'inherit' || rule.admission !== 'inherit' || Boolean(rule.provider_policy);
+      const scope = hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope;
+      const details = rule.scope === 'disabled' ? '禁用沙箱'
+        : [rule.scope !== 'inherit' ? scope : '', rule.admission === 'all' ? '允许全群' : '', rule.provider_policy ? '指定云服务' : ''].filter(Boolean).join(' · ');
+      main.appendChild(element('span', rule.scope === 'disabled' ? 'rule-type rule-type--disabled' : 'rule-type',
+        overriding ? `独立覆盖${details ? `：${details}` : ''}` : '继承全局'));
       row.appendChild(main);
       const actions = element('div', 'management-row-actions');
       actions.appendChild(managementButton('编辑', () => openGroupDialog(rule.group)));
@@ -2069,6 +2068,23 @@
     return copy;
   }
 
+  let sessionPage = null;
+  function getSessionPage() {
+    if (!sessionPage && window.E2BSessionPage && $('session-detail')) {
+      sessionPage = window.E2BSessionPage.createController({
+        $, element, text, parseSessionIdentity, formatRelativeTime, formatLocalTime, formatDuration,
+        formatKeyDisplay, displayNumber, copySandboxId, openConfirmation, safeFailure,
+        fetchHistory: (body) => {
+          if (!client || disposed || actionBusy) return Promise.reject(new Error('panel unavailable'));
+          return client.act(body);
+        },
+        statusLabels: STATUS_LABELS, blockedLabels: BLOCKED_LABELS, executionLabels: EXECUTION_LABELS,
+        isActionBusy: () => disposed || actionBusy,
+      });
+    }
+    return sessionPage;
+  }
+
   function renderSessions() {
     if (!snapshot) return;
     relativeTimeNodes.length = 0;
@@ -2117,7 +2133,11 @@
       ? snapshot.capacity.paused_retention_hours * 3600 : 12 * 3600;
 
     const fragment = document.createDocumentFragment();
-    visible.forEach((session) => fragment.appendChild(sessionRow(session, retentionSeconds)));
+    const page = getSessionPage();
+    visible.forEach((session) => fragment.appendChild(page
+      ? page.row(session, (node, ts) => relativeTimeNodes.push({node, ts}))
+      : sessionRow(session, retentionSeconds)));
+    page?.sync(snapshot, retentionSeconds);
     if (dom.list) dom.list.replaceChildren(fragment);
 
     const hasRows = visible.length > 0;
@@ -2125,7 +2145,7 @@
     if (dom.empty) {
       dom.empty.hidden = hasRows;
       if (!hasRows) {
-        const hasFilters = Boolean(query || filter !== 'all');
+        const hasFilters = Boolean(query || filter !== 'all' || activeProviderFilter !== 'all');
         text(dom.emptyTitle, hasFilters ? '无匹配实例' : '暂无云沙箱实例');
         if (dom.resetFilters) dom.resetFilters.hidden = !hasFilters;
       }
@@ -2410,6 +2430,7 @@
 
   /* ==================== 实时计时更新 ==================== */
   function updateRelativeTimes() {
+    sessionPage?.tick();
     const nowMs = Date.now();
     relativeTimeNodes.forEach((item) => text(item.node, formatRelativeTime(item.ts, nowMs)));
     lifespanNodes.forEach((item) => {
@@ -2698,6 +2719,7 @@
     stopTicker();
     hideToast();
     hideTooltip();
+    sessionPage?.destroy();
     window.clearTimeout(searchTimer);
     searchTimer = null;
     window.clearTimeout(readyTimer);
@@ -2738,7 +2760,7 @@
   }
 
   function setTrendMetric(metric) {
-    trendMetric = metric === 'calls' ? 'calls' : 'time';
+    trendMetric = ['time', 'calls', 'latency'].includes(metric) ? metric : 'time';
     if ($('trend-time')) {
       $('trend-time').className = trendMetric === 'time' ? 'seg-btn is-active' : 'seg-btn';
       $('trend-time').setAttribute('aria-pressed', trendMetric === 'time' ? 'true' : 'false');
@@ -2755,6 +2777,8 @@
   $('usage-window')?.addEventListener('change', () => setUsageWindow($('usage-window').value));
   $('trend-time')?.addEventListener('click', () => setTrendMetric('time'));
   $('trend-calls')?.addEventListener('click', () => setTrendMetric('calls'));
+  $('trend-latency')?.addEventListener('click', () => setTrendMetric('latency'));
+  $('overview-open-services')?.addEventListener('click', () => switchTab('keys'));
   $('goto-sessions')?.addEventListener('click', () => switchTab('sessions'));
   $('goto-keys')?.addEventListener('click', () => switchTab('keys'));
 
@@ -2800,6 +2824,7 @@
   $('group-dialog-close')?.addEventListener('click', closeGroupDialog);
   $('group-cancel')?.addEventListener('click', closeGroupDialog);
   $('group-dialog')?.addEventListener('cancel', (event) => { event.preventDefault(); closeGroupDialog(); });
+  $('group-search')?.addEventListener('input', () => renderKnownGroups());
   $('group-known')?.addEventListener('change', () => { if (snapshot) fillGroupForm($('group-known').value); });
   $('group-platform')?.addEventListener('input', () => $('group-platform').removeAttribute('aria-invalid'));
   $('group-name')?.addEventListener('input', () => $('group-name').removeAttribute('aria-invalid'));

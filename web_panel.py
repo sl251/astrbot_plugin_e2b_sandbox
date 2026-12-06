@@ -342,6 +342,7 @@ class WebPanel:
         plugin = self.plugin
         pool = getattr(plugin, "_key_pool", None)
         usage = plugin._usage
+        generated_at = time.time()
         order = list(getattr(pool, "_order", ()))
         labels = {identifier: f"Key #{index + 1}" for index, identifier in enumerate(order)}
         alias_getter = getattr(pool, "alias", None)
@@ -355,6 +356,11 @@ class WebPanel:
         sessions = []
         known_groups = set(plugin._known_groups)
         records = list(getattr(plugin, "sandbox_sessions", {}).items())
+        instance_billing = usage.instance_billed_seconds({
+            session_id: _number(meta.get("created_at"))
+            for session_id, meta in records
+            if isinstance(session_id, str) and isinstance(meta, dict)
+        }, now=generated_at)
         sandbox_counts = {}
         for _, meta in records:
             sandbox_id = meta.get("sandbox_id") if isinstance(meta, dict) else None
@@ -415,6 +421,8 @@ class WebPanel:
                     account_alias = self._public_text(acc_rec.get("alias") or "", 40)
             sessions.append({
                 "session_ref": self._reference(session_id),
+                "history_ref": usage.ref("history", session_id)[:24],
+                "billed_seconds_7d": instance_billing.get(session_id),
                 "session_label": self._public_text(session_id),
                 "provider_id": provider_id,
                 "provider_name": provider_name,
@@ -465,7 +473,7 @@ class WebPanel:
         raw_scope = str(config_get(config, "sandbox_scope", DEFAULT_SANDBOX_SCOPE) or DEFAULT_SANDBOX_SCOPE).strip()
         scope = raw_scope if raw_scope in _SAFE_SCOPES else DEFAULT_SANDBOX_SCOPE
         return {
-            "generated_at": time.time(),
+            "generated_at": generated_at,
             "source": "local_tracking_only",
             "counts": counts,
             "capacity": {

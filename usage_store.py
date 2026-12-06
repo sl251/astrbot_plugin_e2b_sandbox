@@ -315,6 +315,41 @@ class UsageStore:
             elif end > start:
                 self.db.execute("UPDATE running SET started = ? WHERE session = ?", (end, ref))
 
+    def instance_billed_seconds(self, session_creation, now=None):
+        """Return rolling seven-day local billing time for each tracked instance.
+
+        Runtime intervals are keyed by session, not provider instance. Clip
+        intervals to creation so a previous sandbox in the same session doesn't
+        contribute. Missing records aren't proof of zero usage.
+        """
+        now = time.time() if now is None else now
+        window_start = now - 7 * DAY
+        refs = {self.ref("session", session): (session, max(window_start, created))
+                for session, created in session_creation.items()
+                if isinstance(created, (int, float)) and 0 < created <= now}
+        totals = {}
+        ref_keys = tuple(refs)
+        # Bound SQLite bind count and use the existing session/runtime indexes.
+        for start in range(0, len(ref_keys), 400):
+            batch = ref_keys[start:start + 400]
+            params = ",".join("?" for _ in batch)
+            stored = self.db.execute(
+                f"SELECT session, started, ended FROM runtime_spans "
+                f"WHERE session IN ({params}) AND ended > ?",
+                (*batch, window_start),
+            )
+            live = self.db.execute(
+                f"SELECT session, started, deadline FROM running WHERE session IN ({params})",
+                batch,
+            )
+            for rows in (stored, live):
+                for ref, start_at, end_at in rows:
+                    session, lower = refs[ref]
+                    seconds = min(now, end_at) - max(lower, start_at)
+                    if seconds > 0:
+                        totals[session] = totals.get(session, 0.0) + seconds
+        return {session: round(seconds, 2) for session, seconds in totals.items()}
+
     def begin_runtime(self, session, user, group, deadline, now=None, *, keep_longer_deadline=False):
         now = time.time() if now is None else now
         ref = self.ref("session", session)

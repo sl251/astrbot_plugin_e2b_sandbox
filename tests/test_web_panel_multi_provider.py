@@ -272,6 +272,8 @@ class FakeEl {
     this.tagName = tag.toUpperCase();
     this.id = id;
     this.children = [];
+    this.parentElement = null;
+    this.dataset = {};
     this.attributes = {};
     this.listeners = new Map();
     this.className = '';
@@ -289,11 +291,31 @@ class FakeEl {
   getAttribute(k) { return this.attributes[k]; }
   removeAttribute(k) { delete this.attributes[k]; }
   appendChild(c) {
-    if (c && c._isFragment) this.children.push(...c.children);
-    else this.children.push(c);
+    if (c && c._isFragment) c.children.slice().forEach((node) => this.appendChild(node));
+    else {
+      if (c.parentElement) c.parentElement.children = c.parentElement.children.filter((child) => child !== c);
+      c.parentElement = this;
+      this.children.push(c);
+    }
     return c;
   }
-  replaceChildren(...nodes) { this.children = []; nodes.forEach((n) => this.appendChild(n)); }
+  append(...nodes) { nodes.forEach((node) => this.appendChild(node)); }
+  replaceChildren(...nodes) {
+    this.children.forEach((child) => { child.parentElement = null; });
+    this.children = [];
+    this.append(...nodes);
+  }
+  contains(other) { return Boolean(other && (other === this || this.children.some((node) => node.contains(other)))); }
+  querySelector(selector) {
+    if (selector === '[aria-pressed="true"]') return this.children.find((node) => node.getAttribute('aria-pressed') === 'true') || null;
+    return null;
+  }
+  querySelectorAll(selector) {
+    if (selector === '[data-focus-key]') {
+      return this.children.flatMap((node) => node.dataset?.focusKey ? [node] : node.querySelectorAll(selector));
+    }
+    return [];
+  }
   addEventListener(name, fn) {
     if (!this.listeners.has(name)) this.listeners.set(name, []);
     this.listeners.get(name).push(fn);
@@ -301,7 +323,7 @@ class FakeEl {
   removeEventListener() {}
   dispatch(name, ev = {}) {
     const fns = (this.listeners.get(name) || []).slice();
-    const event = {preventDefault: () => {}, ...ev};
+    const event = {preventDefault: () => {}, target: this, ...ev};
     fns.forEach((fn) => fn(event));
   }
   focus() {}
@@ -319,6 +341,8 @@ const ids = [
   'toast', 'toast-text', 'toast-close',
   'pool-summary', 'routing-strategy', 'routing-paid-fallback', 'routing-save', 'routing-simulate', 'routing-preview',
   'provider-master-list', 'provider-detail-title', 'provider-detail-hint', 'provider-detail-caps',
+  'cloud-provider-select', 'cloud-provider-detail', 'provider-state-select', 'provider-detail-status',
+  'cloud-provider-tech', 'cloud-legacy-storage', 'routing-fee-note',
   'account-add-btn', 'account-list', 'legacy-key-section', 'extension-list',
   'account-dialog', 'account-dialog-title', 'account-dialog-close', 'account-cancel', 'account-form', 'account-save',
   'account-id', 'account-provider-id', 'account-alias', 'account-priority', 'account-lane', 'account-state',
@@ -337,6 +361,7 @@ const fakeDoc = {
   activeElement: null,
   getElementById: (id) => els.get(id) || null,
   createElement: (tag) => new FakeEl(tag),
+  createTextNode: (value) => { const node = new FakeEl('text'); node.textContent = value; return node; },
   createDocumentFragment: () => ({_isFragment: true, children: [], appendChild(c) { this.children.push(c); }}),
   addEventListener: () => {},
   querySelector: () => null,
@@ -427,16 +452,16 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
 
 (async () => {
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(els.get('pool-summary').textContent, '2 / 2 云可用');
+  assert.equal(els.get('pool-summary').textContent, '2 / 2 个服务商可调度');
   assert.equal(els.get('provider-master-list').children.length, 2);
   assert.equal(els.get('provider-detail-title').textContent, 'E2B');
-  assert.equal(els.get('legacy-key-section').hidden, false);
+  assert.equal(els.get('legacy-key-section').parentElement, els.get('account-list').children[0]);
 
   // 点击左侧 Blaxel 切换右侧工作台，并验证旧 key-list 容器自动隐藏
-  const blaxelNavBtn = els.get('provider-master-list').children[1].children[0];
+  const blaxelNavBtn = els.get('provider-master-list').children[1];
   blaxelNavBtn.dispatch('click');
   assert.equal(els.get('provider-detail-title').textContent, 'Blaxel');
-  assert.equal(els.get('legacy-key-section').hidden, true);
+  assert.equal(els.get('legacy-key-section').parentElement, els.get('cloud-legacy-storage'));
   assert.equal(els.get('account-list').children.length, 1);
 
   // 点击测活按钮发送 test_account
@@ -448,7 +473,17 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   // 点击试算命中并渲染 preview 芯片
   els.get('routing-simulate').dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
-  assert.ok(els.get('routing-preview').children[0].textContent.includes('命中: e2b'));
+  assert.ok(els.get('routing-preview').children[0].textContent.includes('预计命中：E2B'));
+
+  // 修改未保存的调度策略时，试算不可用且显示费用提醒；后台刷新不能覆盖草稿。
+  els.get('routing-paid-fallback').checked = true;
+  els.get('routing-paid-fallback').dispatch('change');
+  assert.equal(els.get('routing-fee-note').hidden, false);
+  assert.equal(els.get('routing-simulate').disabled, true);
+  assert.equal(els.get('routing-save').disabled, false);
+  els.get('routing-paid-fallback').checked = false;
+  els.get('routing-paid-fallback').dispatch('change');
+  assert.equal(els.get('routing-simulate').disabled, false);
 
   // 扩展批准切换
   const extApproveBtn = els.get('extension-list').children[0].children[1];
@@ -457,7 +492,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   assert.equal(calls.some((c) => c.action === 'set_extension' && c.package === 'ext-pkg' && c.approved === true), true);
 
   // 行内供应商状态切换
-  const blaxelSelect = els.get('provider-master-list').children[1].children[1];
+  const blaxelSelect = els.get('provider-state-select');
   blaxelSelect.value = 'draining';
   blaxelSelect.dispatch('change');
   await new Promise((r) => setTimeout(r, 20));
