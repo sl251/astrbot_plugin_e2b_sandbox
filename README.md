@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 [![License](https://img.shields.io/github/license/sl251/astrbot_plugin_e2b_sandbox)](LICENSE)
 
-面向 AstrBot 的大模型与 Agent 云端执行基础设施，基于 [E2B](https://e2b.dev/) 提供独立的 Python 运行环境、会话级状态管理和文件交互能力
+面向 AstrBot 的大模型与 Agent 云端执行基础设施，通过默认的 [E2B](https://e2b.dev/) 或其他沙箱供应商提供独立的 Python 运行环境、会话级状态管理和文件交互能力
 
 模型通过工具调用执行代码、读写文件并获取运行结果，计算任务在云端完成，与 AstrBot 宿主机分离，支持 Windows、Linux 和 Docker 部署
 
@@ -15,7 +15,7 @@
 - **云端执行**：为模型提供独立的 Python 运行环境，支持代码执行、依赖安装和网络访问
 - **文件交互**：支持聊天附件上传、生成文件及多张图片回传
 - **会话持久化**：多轮工具调用共享沙箱内的文件与变量，支持自动休眠、恢复和销毁
-- **资源调度**：多 API Key 轮询、故障切换、并发控制与请求排队
+- **资源调度**：多云凭据池、账号调度、故障切换、并发控制与请求排队
 - **访问控制**：用户白名单、群聊规则及成员级沙箱隔离
 - **可观测性**：WebUI 控制台、运行统计、执行历史、费用估算及用量限制
 
@@ -28,7 +28,7 @@ flowchart LR
         A <--> P["E2B 沙箱插件"]
         P -.- W["WebUI 控制台"]
     end
-    P <-->|代码 / 文件| C["E2B Cloud"]
+    P <-->|代码 / 文件| C["云沙箱供应商（默认 E2B）"]
     C --- S["Sandbox A / B / N"]
 ```
 
@@ -38,7 +38,7 @@ flowchart LR
 
 ![E2B 云沙箱控制台](docs/assets/dashboard.png)
 
-运行监控、沙箱实例、群聊规则、Key 与配额四个页签，支持运行统计、实例管理、费用估算及配置检查，查看本地统计不会唤醒休眠沙箱
+运行监控、沙箱实例、群聊规则、云商与密钥四个页签。可查看运行统计、实例、费用估算和配置体检，也可管理云商账号、测试连接、校准额度与试算路由。查看本地统计不会唤醒休眠沙箱
 
 ## 安装与配置
 
@@ -80,7 +80,23 @@ pip install 'e2b-code-interpreter>=2.3.0,<3.0.0'
 
 从 v1.8.1 起，同一会话里先前导出的文件可以在后续轮次继续回传。后续执行没有生成文件或报错，不会清空旧列表；文件过期或插件重载后不再保留在列表里
 
-## 费用
+## 多云供应商
+
+原有的 `e2b_api_keys`、`e2b_api_key` 配置和已有 E2B 会话继续使用。要添加其他供应商，打开控制台「云商与密钥」配置账号
+
+| 供应商 ID | Python 执行方式 | 休眠支持 |
+| --- | --- | --- |
+| `e2b`（默认） | 原生 Code Interpreter | 随 SDK 能力提供 |
+| `freestyle` | MicroVM 内的常驻 Python Worker | 支持，已保存实例可按上限清理 |
+| `e2b_compatible` | 原生 Code Interpreter 或常驻 Python Worker | 按端点与账号能力配置，包含 Novita 预设和自定义端点 |
+| `blaxel` | MicroVM 内的常驻 Python Worker | 支持 |
+
+- 新会话可按免费优先、固定优先级、轮询或最少负载调度。付费账号自动回退默认关闭
+- 群聊规则可设为 `auto`，也可用 `provider:<id>` 或 `account:<id>` 绑定供应商或账号。供应商和账号均可设为启用、停新或停用
+- 控制台标明额度来源，包括官方查询、管理员校准、本地估算和未知。供应商定价及额度以各自账户为准
+- 第三方 Python 包可通过 `astrbot_sandbox.providers` 注册扩展，经管理员批准后加载。详见 [Provider 扩展开发指南](docs/provider_extension_guide.md)
+
+## E2B 费用
 
 - Hobby 套餐无月费，提供一次性 **$100 用量额度**
 - 默认规格（2 vCPU / 512 MiB）约 **$0.109/小时**，按沙箱实际运行秒数计费
