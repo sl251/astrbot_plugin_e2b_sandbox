@@ -10,6 +10,7 @@ from .base import (
     SandboxProvider,
 )
 from .e2b import E2BProvider, E2BSandboxHandle, ensure_sandbox_handle
+from .freestyle import FreestyleAPIError, FreestyleProvider, FreestyleSandboxHandle
 from .registry import ProviderRegistry
 
 __all__ = [
@@ -18,6 +19,9 @@ __all__ = [
     "E2BProvider",
     "E2BSandboxHandle",
     "ExecutionResult",
+    "FreestyleAPIError",
+    "FreestyleProvider",
+    "FreestyleSandboxHandle",
     "PauseMode",
     "ProviderErrorKind",
     "ProviderRegistry",

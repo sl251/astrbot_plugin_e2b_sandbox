@@ -21,6 +21,7 @@ from .constants import (
     PLOT_MODULES,
 )
 from .providers import PauseMode, ProviderErrorKind, ensure_sandbox_handle
+from .python_worker import ManagedPythonWorker
 from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
@@ -340,7 +341,7 @@ class ExecutorMixin:
     async def _execute_python_code(
         self, sandbox, full_code: str, *, timeout: int, on_stdout=None, on_stderr=None, on_result=None,
     ):
-        """统一调度原生 Python 内核执行；非原生后端将在 Phase 1 接入托管 Python Worker。"""
+        """统一调度原生 Python 内核或托管 Python Worker 执行。"""
         handle = ensure_sandbox_handle(sandbox)
         if handle.capabilities.native_code_interpreter:
             return await handle.run_python_native(
@@ -350,7 +351,27 @@ class ExecutorMixin:
                 on_stderr=on_stderr,
                 on_result=on_result,
             )
-        raise NotImplementedError("该后端尚未启用托管 Python 执行器（Phase 1）。")
+        worker = getattr(self, "_python_worker", None)
+        if worker is None:
+            worker = ManagedPythonWorker()
+            self._python_worker = worker
+        worker_pids = getattr(self, "_worker_pids", None)
+        if not isinstance(worker_pids, dict):
+            worker_pids = {}
+            self._worker_pids = worker_pids
+        known_pid = worker_pids.get(handle.sandbox_id)
+        result, new_pid = await worker.execute(
+            handle,
+            full_code,
+            timeout=timeout,
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            on_result=on_result,
+            known_pid=known_pid,
+        )
+        if new_pid is not None:
+            worker_pids[handle.sandbox_id] = new_pid
+        return result
 
     async def _install_dependencies(self, sandbox, packages):
         """先在沙箱内快速检查缺失模块，仅对未预装的包执行 pip 安装，并按沙箱 ID 缓存已验证结果。"""

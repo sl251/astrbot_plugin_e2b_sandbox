@@ -20,7 +20,8 @@ from .constants import (
 from .execution_policy import apply_execution_policy
 from .executor import ExecutorMixin
 from .media_handler import MediaMixin
-from .providers import E2BProvider, PauseMode, ProviderRegistry
+from .providers import E2BProvider, FreestyleProvider, PauseMode, ProviderRegistry
+from .python_worker import ManagedPythonWorker
 from .runtime_capacity import RuntimeCapacity
 # 保留现有集成辅助与单测依赖的公开符号导出
 from .sandbox_bootstrap import FONT_SETUP_CODE as FONT_SETUP_CODE
@@ -107,6 +108,8 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._last_expired_cleanup = None
             self._last_usage_cleanup = time.monotonic()
             self._stopping = False
+            self._python_worker = ManagedPythonWorker()
+            self._worker_pids = {}
             self._providers = ProviderRegistry()
             self._providers.register(
                 E2BProvider(
@@ -116,6 +119,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                     entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
                 )
             )
+            self._providers.register(FreestyleProvider())
             self._register_llm_tools()
             # 可选 WebUI 管理面板：旧版宿主缺少鉴权插件页面 API 时自动安全降级，不影响聊天功能
             self._web_panel = WebPanel(self)
@@ -180,6 +184,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                     entrypoint_caller=lambda *args, **kwargs: self._call_sandbox_entrypoint(*args, **kwargs),
                 )
             )
+            registry.register(FreestyleProvider())
             self._providers = registry
         return registry.require(target)
 
@@ -192,7 +197,12 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             meta_upload = meta.get("upload_dir")
             if meta_work and meta_upload:
                 return meta_work, meta_upload
-        provider_id = self._session_provider_id(meta) if hasattr(self, "_session_provider_id") else "e2b"
+        if meta:
+            provider_id = self._session_provider_id(meta) if hasattr(self, "_session_provider_id") else "e2b"
+        elif hasattr(self, "_default_provider_id"):
+            provider_id = self._default_provider_id()
+        else:
+            provider_id = "e2b"
         try:
             provider = self._get_provider(provider_id)
             return provider.work_dir, provider.upload_dir

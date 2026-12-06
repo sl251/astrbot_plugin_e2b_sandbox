@@ -224,9 +224,16 @@ class SessionStoreMixin:
         if removed:
             self._stop_runtime(session_id)
         if isinstance(removed, dict) and removed.get("sandbox_id"):
+            removed_sandbox_id = removed["sandbox_id"]
             verified = getattr(self, "_verified_sandbox_packages", None)
             if isinstance(verified, dict):
-                verified.pop(removed["sandbox_id"], None)
+                verified.pop(removed_sandbox_id, None)
+            worker_pids = getattr(self, "_worker_pids", None)
+            if isinstance(worker_pids, dict):
+                worker_pids.pop(removed_sandbox_id, None)
+            python_worker = getattr(self, "_python_worker", None)
+            if python_worker is not None:
+                python_worker.invalidate(removed_sandbox_id)
         # 销毁后的新虚拟机不再包含旧虚拟机的变量、已上传文件或执行副作用
         self.code_hashes.pop(session_id, None)
         self.code_hash_timestamps.pop(session_id, None)
