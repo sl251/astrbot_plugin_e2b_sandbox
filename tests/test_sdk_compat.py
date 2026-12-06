@@ -17,7 +17,10 @@ class SDKCompatibilityTests(unittest.IsolatedAsyncioTestCase):
         self.directory = TestDirectory()
         self.data_patch = patch.object(main, "get_astrbot_data_path", lambda: self.directory.name)
         self.data_patch.start()
-        self.plugin = main.Main(types.SimpleNamespace(add_llm_tools=lambda *tools: None), {})
+        self.plugin = main.Main(
+            types.SimpleNamespace(add_llm_tools=lambda *tools: None),
+            {"e2b_api_keys": ["mock"]},
+        )
 
     async def asyncTearDown(self):
         await self.plugin.terminate()
