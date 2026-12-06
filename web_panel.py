@@ -27,6 +27,7 @@ from .constants import (
 )
 from .cloud_check import CloudCheck, CloudTargetChanged
 from .providers import PauseMode
+from .panel_config import StaleSettingsError, public_settings, save_settings
 from .runtime_capacity import SandboxBusyError
 from .usage_store import LIMITS, nonnegative
 from .utils import config_get
@@ -64,6 +65,7 @@ _MANAGEMENT_FIELDS = {
     "test_account": {"account_id"},
     "calibrate_quota": {"account_id", "remaining_usd"},
     "set_routing": {"strategy", "allow_paid_fallback"},
+    "save_panel_settings": {"changes", "expected_revision"},
     "simulate_routing": set(),
     "set_extension": {"package", "entry_point", "approved"},
 }
@@ -475,6 +477,7 @@ class WebPanel:
         return {
             "generated_at": generated_at,
             "source": "local_tracking_only",
+            "panel_settings": public_settings(config),
             "counts": counts,
             "capacity": {
                 "limit": limit,
@@ -852,6 +855,20 @@ class WebPanel:
             else:
                 pool.retired.discard(key)
             return {"retired": retired}
+        if action == "save_panel_settings":
+            revision = data["expected_revision"]
+            if not isinstance(revision, str) or not _HEX_TOKEN.fullmatch(revision):
+                raise invalid
+            try:
+                return save_settings(plugin.config, data["changes"], revision)
+            except ValueError:
+                raise invalid from None
+            except StaleSettingsError:
+                raise PanelError("panel_settings_stale", "配置已在别处更新，请刷新后重试。", 409) from None
+            except NotImplementedError:
+                raise PanelError("panel_settings_readonly", "当前宿主仅支持在 AstrBot 插件配置页保存。", 409) from None
+            except (OSError, RuntimeError):
+                raise PanelError("panel_settings_save_failed", "保存失败，原配置未更改。", 503) from None
         if action == "set_group":
             group, scope, admission = (data[name] for name in ("group", "scope", "admission"))
             provider_policy = data.get("provider_policy", "")

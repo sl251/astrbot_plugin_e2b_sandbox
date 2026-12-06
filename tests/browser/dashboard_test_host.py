@@ -39,19 +39,29 @@ HTML = b"<!doctype html><title>Isolated dashboard browser QA</title><style>html,
 
 
 async def seed(test, density):
+    class BrowserConfig(dict):
+        def save_config(self):
+            destination = Path(test.directory.name) / "browser-settings.json"
+            destination.write_text(json.dumps(self), encoding="utf-8")
+    test.plugin.config = BrowserConfig(test.plugin.config)
+    test.plugin._usage.config = test.plugin.config
     if density == "empty":
+        from sandbox_plugin_test.api_keys import ApiKeyPool
+        pool = ApiKeyPool({})
+        test.plugin._key_pool = test.plugin._resource_pool.key_pool = pool
         return
     now = time.time()
-    first = await test.act("save_account", provider_id="blaxel", alias="开发测试", lane="free",
-        priority=20, state="enabled", options={"workspace": "qa-only"}, api_key="synthetic-blaxel-browser-1", key_alias="主凭据")
-    assert first.status_code == 200, first.content
-    aid = first.content["data"]["account_id"]
-    await test.act("add_credential", account_id=aid, secret="synthetic-blaxel-browser-2", alias="备用凭据")
-    await test.act("calibrate_quota", account_id=aid, remaining_usd=9.25)
-    await test.act("save_account", provider_id="freestyle", alias="团队试用", lane="paid", priority=11,
-        state="disabled", options={}, api_key="synthetic-freestyle-browser-1")
-    await test.act("save_account", provider_id="blaxel", alias="离线账号", lane="paid", priority=5,
-        state="draining", options={"workspace": "qa-disabled"})
+    if density == "many":
+        first = await test.act("save_account", provider_id="blaxel", alias="开发测试", lane="free",
+            priority=20, state="enabled", options={"workspace": "qa-only"}, api_key="synthetic-blaxel-browser-1", key_alias="主凭据")
+        assert first.status_code == 200, first.content
+        aid = first.content["data"]["account_id"]
+        await test.act("add_credential", account_id=aid, secret="synthetic-blaxel-browser-2", alias="备用凭据")
+        await test.act("calibrate_quota", account_id=aid, remaining_usd=9.25)
+        await test.act("save_account", provider_id="freestyle", alias="团队试用", lane="paid", priority=11,
+            state="disabled", options={}, api_key="synthetic-freestyle-browser-1")
+        await test.act("save_account", provider_id="blaxel", alias="离线账号", lane="paid", priority=5,
+            state="draining", options={"workspace": "qa-disabled"})
     test.plugin.config["max_running_sandboxes"] = 20 if density == "many" else 3
     test.plugin._capacity.limit = test.plugin.config["max_running_sandboxes"]
     active_count = 38 if density == "many" else 3

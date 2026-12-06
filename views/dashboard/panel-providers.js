@@ -15,6 +15,17 @@
     unknown: '未知',
   });
 
+  const COMPATIBLE = 'e2b_compatible';
+  const ADVANCED_OPTIONS = new Set([
+    'work_dir', 'upload_dir', 'native_code_interpreter', 'pause_mode', 'inventory_list',
+    'allow_private_endpoint', 'metadata_filter', 'reconnect', 'extend_timeout',
+  ]);
+  const PRESET_COPY = Object.freeze({
+    e2b: ['E2B', '官方 E2B 云沙箱'],
+    freestyle: ['Freestyle', 'Freestyle 云沙箱'],
+    blaxel: ['Blaxel', '按 Workspace 管理沙箱'],
+  });
+
   const $ = (id) => document.getElementById(id);
 
   function el(tag, className, textContent) {
@@ -51,26 +62,88 @@
     let prevMasterSignature = '';
     let prevSimulation = undefined;
     let prevDetailSignature = '';
+    let accountReturnFocus = null;
+    const openAccounts = new Set();
 
     function getProvider(pid) {
-      const list = Array.isArray(lastSnapshot?.providers) ? lastSnapshot.providers : [];
-      return list.find((p) => p.provider_id === pid) || list[0] || null;
+      const providers = Array.isArray(lastSnapshot?.providers) ? lastSnapshot.providers : [];
+      return providers.find((p) => p.provider_id === pid) || null;
     }
 
-    function openAccountDialog(providerId, account = null) {
+    function configuredProviders(snapshot) {
+      const configuredIds = new Set((Array.isArray(snapshot.accounts) ? snapshot.accounts : [])
+        .map((account) => account.provider_id));
+      if (Array.isArray(snapshot.keys) && snapshot.keys.length) configuredIds.add('e2b');
+      return (Array.isArray(snapshot.providers) ? snapshot.providers : [])
+        .filter((prov) => configuredIds.has(prov.provider_id) || Number(prov.account_count) > 0);
+    }
+
+    function providerPresets(snapshot) {
+      return (Array.isArray(snapshot?.providers) ? snapshot.providers : []).flatMap((prov) => {
+        const providerId = prov.provider_id;
+        if (providerId === COMPATIBLE) return [
+          {providerId, name: 'Novita AI', initials: 'N', description: 'E2B 兼容 · Phoenix', options: {preset: 'novita'}},
+          {providerId, name: '自定义 E2B 兼容', initials: '自', description: '自定义域名或 API URL', options: {preset: 'custom'}},
+        ];
+        const [name, description] = PRESET_COPY[providerId] || [prov.display_name || providerId, ''];
+        return [{providerId, name, initials: name.charAt(0).toUpperCase(), description, options: {}}];
+      });
+    }
+
+    function renderPresetDialog() {
+      const search = $('cloud-preset-search');
+      const list = $('cloud-preset-list');
+      if (!search || !list) return;
+      const query = search.value.trim().toLowerCase();
+      const choices = providerPresets(lastSnapshot).filter((preset) =>
+        `${preset.name} ${preset.description} ${preset.providerId}`.toLowerCase().includes(query));
+      list.replaceChildren(...choices.map((preset) => {
+        const button = el('button', 'cloud-preset-option');
+        button.type = 'button';
+        const icon = el('span', 'cloud-preset-icon', preset.initials);
+        icon.setAttribute('aria-hidden', 'true');
+        const copy = el('span', 'cloud-preset-copy');
+        copy.appendChild(el('strong', '', preset.name));
+        if (preset.description) copy.appendChild(el('small', 'cloud-meta', preset.description));
+        button.append(icon, copy);
+        button.addEventListener('click', () => {
+          $('cloud-preset-dialog')?.close();
+          openAccountDialog(preset.providerId, null, preset, $('provider-add-btn'));
+        });
+        return button;
+      }));
+      const empty = $('cloud-preset-empty');
+      if (empty) empty.hidden = Boolean(choices.length);
+    }
+
+    function openPresetDialog() {
+      const dlg = $('cloud-preset-dialog');
+      if (!dlg || dlg.open || !providerPresets(lastSnapshot).length) return;
+      const search = $('cloud-preset-search');
+      if (search) search.value = '';
+      renderPresetDialog();
+      deps.stopPolling?.();
+      dlg.showModal();
+      search?.focus();
+    }
+
+    function openAccountDialog(providerId, account = null, preset = null, trigger = null) {
       const dlg = $('account-dialog');
       if (!dlg || typeof dlg.showModal !== 'function') return;
-      const prov = getProvider(providerId || selectedProviderId);
-      const pid = account ? account.provider_id : (prov ? prov.provider_id : 'e2b');
+      const pid = account?.provider_id || providerId || selectedProviderId;
       const targetProv = getProvider(pid);
+      if (!targetProv || dlg.open) return;
+      accountReturnFocus = trigger || document.activeElement;
+      const providerName = preset?.name || targetProv.display_name || pid;
 
       $('account-id').value = account ? account.account_id : '';
       $('account-provider-id').value = pid;
       $('account-dialog-title').textContent = account
-        ? `编辑账号 · ${targetProv ? targetProv.display_name : pid}`
-        : `新增账号 · ${targetProv ? targetProv.display_name : pid}`;
+        ? `编辑账号 · ${providerName}`
+        : `新增账号 · ${providerName}`;
       $('account-alias').value = account ? (account.alias || '') : '';
-      $('account-lane').value = account ? (account.lane || 'free') : (targetProv?.default_lane || 'free');
+      $('account-alias').placeholder = preset ? `如 ${preset.name} 主账号` : '账号名称';
+      $('account-lane').value = account ? (account.lane || 'free') : (targetProv.default_lane === 'paid' ? 'paid' : 'free');
       $('account-priority').value = String(account ? (account.priority || 100) : 50);
       $('account-state').value = account ? (account.state || 'enabled') : 'enabled';
       $('account-apikey').value = '';
@@ -84,7 +157,11 @@
       if (optsContainer) {
         optsContainer.replaceChildren();
         const schema = Array.isArray(targetProv?.config_schema) ? targetProv.config_schema : [];
-        const existingOpts = (account && account.options && typeof account.options === 'object') ? account.options : {};
+        const existingOpts = account?.options || preset?.options || {};
+        const optionsUi = new Map();
+        const advanced = el('details', 'cloud-account-advanced');
+        const advancedFields = el('div', 'form-stack');
+        advanced.append(el('summary', '', '高级选项'), advancedFields);
         schema.forEach((field) => {
           const optKey = field && (field.key || field.name);
           if (!optKey) return;
@@ -101,6 +178,9 @@
             toggleLbl.appendChild(chk);
             toggleLbl.appendChild(el('span', '', field.label || optKey));
             wrap.appendChild(toggleLbl);
+            if (optKey === 'allow_private_endpoint') {
+              wrap.appendChild(el('p', 'cloud-meta cloud-fee-note', '仅对你信任且有权访问的内网端点启用。'));
+            }
           } else {
             const lbl = el('label', '', field.label || optKey);
             lbl.setAttribute('for', `acc-opt-${optKey}`);
@@ -115,24 +195,52 @@
                 o.value = opt.value;
                 sel.appendChild(o);
               });
-              sel.value = existingOpts[optKey] ?? field.default ?? (field.options[0]?.value || '');
+              const storedCustomEndpoint = optKey === 'preset' && account && !existingOpts[optKey]
+                && (existingOpts.domain || existingOpts.api_url || existingOpts.base_url);
+              if (storedCustomEndpoint) {
+                const oldValue = el('option', '', '沿用当前端点');
+                oldValue.value = '';
+                sel.appendChild(oldValue);
+              }
+              sel.value = storedCustomEndpoint ? '' : (existingOpts[optKey] ?? field.default ?? (field.options[0]?.value || ''));
+              optionsUi.set(optKey, sel);
               wrap.appendChild(sel);
             } else {
               const inp = el('input', 'text-input mono');
               inp.id = `acc-opt-${optKey}`;
-              inp.type = 'text';
+              inp.type = field.type === 'int' ? 'number' : 'text';
+              if (field.type === 'int') inp.step = '1';
               inp.setAttribute('data-opt-key', optKey);
               inp.value = existingOpts[optKey] !== undefined ? String(existingOpts[optKey]) : String(field.default || '');
               if (field.placeholder) inp.placeholder = field.placeholder;
+              optionsUi.set(optKey, inp);
               wrap.appendChild(inp);
             }
           }
-          optsContainer.appendChild(wrap);
+          (ADVANCED_OPTIONS.has(optKey) ? advancedFields : optsContainer).appendChild(wrap);
         });
+        if (advancedFields.children.length) optsContainer.appendChild(advanced);
+        if (pid === COMPATIBLE) {
+          const presetField = optionsUi.get('preset');
+          const domainField = optionsUi.get('domain');
+          const endpointField = optionsUi.get('api_url');
+          const applyPresetHints = () => {
+            const choice = presetField?.value || '';
+            if (domainField) domainField.placeholder = ({
+              novita: '默认 us-phx-1.sandbox.novita.ai',
+              novita_legacy: '默认 sandbox.novita.ai',
+              custom: '例如 sandbox.example.com',
+            })[choice] || '沿用当前端点';
+            if (endpointField) endpointField.placeholder = choice === 'custom' ? '例如 https://sandbox.example.com' : '留空使用当前渠道';
+          };
+          applyPresetHints();
+          presetField?.addEventListener('change', applyPresetHints);
+        }
       }
 
       if (typeof deps.stopPolling === 'function') deps.stopPolling();
       dlg.showModal();
+      $('account-alias').focus();
     }
 
     function closeAccountDialog() {
@@ -206,9 +314,10 @@
     function renderRouting(snapshot) {
       const routing = snapshot.routing || {strategy: 'free_first', allow_paid_fallback: false};
       const providers = Array.isArray(snapshot.providers) ? snapshot.providers : [];
-      const enabledCount = providers.filter((provider) => provider.state === 'enabled' && provider.available === true && provider.enabled_account_count > 0).length;
+      const configured = configuredProviders(snapshot);
+      const enabledCount = configured.filter((provider) => provider.state === 'enabled' && provider.available === true && provider.enabled_account_count > 0).length;
       const summary = $('pool-summary');
-      if (summary) summary.textContent = providers.length ? `${enabledCount} / ${providers.length} 个服务商可调度` : '';
+      if (summary) summary.textContent = configured.length ? `${enabledCount} / ${configured.length} 个可调度` : '';
       const strategySelect = $('routing-strategy');
       const paidCheck = $('routing-paid-fallback');
       const signature = JSON.stringify([routing.strategy, Boolean(routing.allow_paid_fallback)]);
@@ -279,7 +388,16 @@
       const container = $('provider-master-list');
       const picker = $('cloud-provider-select');
       if (!container || !picker) return;
-      const providers = Array.isArray(snapshot.providers) ? snapshot.providers : [];
+      const providers = configuredProviders(snapshot);
+      const workbench = $('provider-workbench');
+      const empty = $('cloud-empty-state');
+      const newButton = $('provider-add-btn');
+      if (newButton) newButton.disabled = !providerPresets(snapshot).length;
+      if (workbench) workbench.hidden = !providers.length;
+      if (empty) {
+        empty.hidden = Boolean(providers.length);
+        empty.textContent = providerPresets(snapshot).length ? '还没有配置云服务商' : '未发现可配置的云服务商';
+      }
       if (!providers.some((p) => p.provider_id === selectedProviderId)) {
         selectedProviderId = providers[0]?.provider_id || '';
       }
@@ -298,9 +416,11 @@
         btn.dataset.providerId = prov.provider_id;
         btn.setAttribute('aria-pressed', String(prov.provider_id === selectedProviderId));
         btn.addEventListener('click', () => selectProvider(prov.provider_id, true));
+        const icon = el('span', 'cloud-provider-icon', name.charAt(0).toUpperCase());
+        icon.setAttribute('aria-hidden', 'true');
         const identity = el('span', 'cloud-provider-identity');
         identity.append(el('strong', '', name), el('span', 'cloud-meta', `${prov.account_count || 0} 个账号`));
-        btn.append(identity, status('cloud-status', label, tone));
+        btn.append(icon, identity, status('cloud-status', label, tone));
         return btn;
       });
       container.replaceChildren(...(nodes.length ? nodes : [el('p', 'cloud-empty', '未发现云服务商')]));
@@ -356,13 +476,23 @@
     }
 
     function renderAccountCard(acc) {
-      const card = el('article', 'cloud-account');
-      const head = el('div', 'cloud-account-head');
-      const identity = el('div', 'cloud-account-identity');
+      const card = el('details', 'cloud-account');
+      card.open = openAccounts.has(acc.account_id);
+      card.addEventListener('toggle', () => {
+        if (card.open) openAccounts.add(acc.account_id);
+        else openAccounts.delete(acc.account_id);
+      });
+      const summary = el('summary', 'cloud-account-summary');
+      summary.dataset.focusKey = `${acc.account_id}:summary`;
       const name = acc.alias || acc.account_id;
       const [label, tone] = effectiveAccountStatus(acc);
-      identity.append(el('h3', '', name), status('cloud-status', label, tone));
-      head.appendChild(identity);
+      const identity = el('span', 'cloud-account-identity');
+      const qty = Array.isArray(acc.credentials) ? acc.credentials.length : 0;
+      identity.append(el('strong', '', name), el('small', 'cloud-meta', `${qty} 把密钥`));
+      summary.append(identity, status('cloud-status', label, tone), el('span', 'cloud-account-chevron'));
+      card.appendChild(summary);
+      const body = el('div', 'cloud-account-body');
+      card.appendChild(body);
       const actions = el('div', 'cloud-account-actions');
       const button = (label, kind, handler, operation) => {
         const item = el('button', `btn btn--sm ${kind}`, label);
@@ -400,7 +530,7 @@
         });
       }, 'calibrate');
       if (acc.source !== 'legacy_e2b') {
-        button('编辑', 'btn--text', () => openAccountDialog(acc.provider_id, acc), 'edit');
+        button('编辑', 'btn--text', (item) => openAccountDialog(acc.provider_id, acc, null, item), 'edit');
         if (acc.source === 'sqlite') {
           button('删除', 'btn--text cloud-destructive', () => {
             deps.confirmManagement({
@@ -417,8 +547,7 @@
           }, 'delete');
         }
       }
-      head.appendChild(actions);
-      card.appendChild(head);
+      body.appendChild(actions);
 
       const q = acc.quota || {};
       const quotaSource = QUOTA_SOURCE_LABELS[q.quota_source || 'unknown'] || q.quota_source;
@@ -435,21 +564,21 @@
       pair('计费模式', billing || '—', acc.lane === 'paid' ? '付费调度' : '免费调度');
       pair('调度优先级', acc.priority ?? '—');
       pair('绑定实例', Number(acc.bound_sessions || 0));
-      card.appendChild(metrics);
+      body.appendChild(metrics);
 
       const usage = el('p', 'cloud-meta cloud-account-usage',
         `本月 ${q.month_calls || 0} 次执行 · ${formatDurationShort(q.month_runtime_seconds || 0)} 运行`);
       if (q.saved_vm_limit > 0) {
         usage.appendChild(document.createTextNode(` · 保留实例 ${q.saved_vm_count || 0}/${q.saved_vm_limit}`));
       }
-      card.appendChild(usage);
+      body.appendChild(usage);
       if (acc.last_check_ok === false && acc.last_check_error) {
-        card.appendChild(el('p', 'cloud-account-error is-danger', acc.last_check_error));
+        body.appendChild(el('p', 'cloud-account-error is-danger', acc.last_check_error));
       }
 
       if (acc.source === 'legacy_e2b') {
         const mount = $('legacy-key-section');
-        if (mount) card.appendChild(mount);
+        if (mount) body.appendChild(mount);
       } else {
         const keyHead = el('div', 'cloud-key-heading');
         const keyCount = Array.isArray(acc.credentials) ? acc.credentials.length : 0;
@@ -477,7 +606,7 @@
         } else {
           keyHead.appendChild(el('span', 'cloud-meta cloud-key-source', '通过插件配置管理'));
         }
-        card.append(keyHead, renderCredentialList(acc));
+        body.append(keyHead, renderCredentialList(acc));
       }
       return card;
     }
@@ -511,9 +640,9 @@
         prov.paused_sandboxes ? `休眠 ${prov.paused_sandboxes} 台` : ''].filter(Boolean);
       info.replaceChildren(status('cloud-status', label, tone));
       if (pieces.length) info.appendChild(document.createTextNode(` · ${pieces.join(' · ')}`));
-      if (tech.dataset.providerId !== prov.provider_id) {
+      if (tech.dataset.providerRef !== prov.provider_id) {
         tech.open = false;
-        tech.dataset.providerId = prov.provider_id;
+        tech.dataset.providerRef = prov.provider_id;
       }
       const hint = $('provider-detail-hint');
       hint.textContent = [prov.description, prov.free_tier_hint].filter(Boolean).join(' · ');
@@ -547,7 +676,7 @@
       if (prov.provider_id === 'e2b' && legacy && !accounts.some((acc) => acc.source === 'legacy_e2b')
           && Array.isArray(snapshot.keys) && snapshot.keys.length) {
         // 旧版快照可没有账号列表：仍把旧凭据归在其默认账号下。
-        const fallback = el('article', 'cloud-account');
+        const fallback = el('article', 'cloud-account cloud-account-body');
         fallback.append(el('h3', '', 'E2B 默认账号'), legacy);
         accList.appendChild(fallback);
       }
@@ -597,6 +726,7 @@
       bound = true;
 
       const markRoutingDirty = () => {
+        if (!lastSnapshot) return;
         const routing = lastSnapshot?.routing || {};
         routingDirty = (($('routing-strategy')?.value || 'free_first') !== (routing.strategy || 'free_first')
           || Boolean($('routing-paid-fallback')?.checked) !== Boolean(routing.allow_paid_fallback));
@@ -665,12 +795,18 @@
         renderDetail(lastSnapshot);
       });
 
-      $('account-add-btn')?.addEventListener('click', () => openAccountDialog(selectedProviderId, null));
+      $('provider-add-btn')?.addEventListener('click', openPresetDialog);
+      $('cloud-preset-search')?.addEventListener('input', renderPresetDialog);
+      $('cloud-preset-close')?.addEventListener('click', () => $('cloud-preset-dialog')?.close());
+      $('cloud-preset-dialog')?.addEventListener('close', () => deps.schedulePoll?.());
+      $('account-add-btn')?.addEventListener('click', (evt) => openAccountDialog(selectedProviderId, null, null, evt.target));
       $('account-dialog-close')?.addEventListener('click', closeAccountDialog);
       $('account-cancel')?.addEventListener('click', closeAccountDialog);
       $('account-dialog')?.addEventListener('close', () => {
         $('account-apikey').value = '';
         $('account-key-alias').value = '';
+        if (accountReturnFocus?.isConnected && !$('account-dialog')?.open) accountReturnFocus.focus();
+        accountReturnFocus = null;
         if (typeof deps.schedulePoll === 'function') deps.schedulePoll();
       });
       $('account-form')?.addEventListener('submit', (ev) => {
@@ -682,7 +818,8 @@
           deps.showToast('请填写账号名称。', 'error');
           return;
         }
-        const options = {};
+        const original = accId ? lastSnapshot?.accounts?.find((acc) => acc.account_id === accId) : null;
+        const options = {...(original?.options || {})};
         const extraWrap = $('account-extra-options');
         const collectOptNodes = (node) => {
           if (!node) return;
@@ -693,6 +830,7 @@
             } else {
               const v = String(node.value || '').trim();
               if (v) options[k] = v;
+              else delete options[k];
             }
           }
           if (node.children) {
@@ -700,6 +838,11 @@
           }
         };
         if (extraWrap) collectOptNodes(extraWrap);
+        if (!accId && pid === COMPATIBLE && options.preset === 'custom'
+          && !(options.domain || options.api_url || options.base_url)) {
+          deps.showToast('请填写兼容网关的域名或 API URL。', 'error');
+          return;
+        }
         const payload = {
           action: 'save_account',
           provider_id: pid,
@@ -711,7 +854,6 @@
         };
         if (accId) {
           payload.account_id = accId;
-          const original = lastSnapshot?.accounts?.find((acc) => acc.account_id === accId);
           if (original?.billing_mode) payload.billing_mode = original.billing_mode;
         }
         const secretVal = ($('account-apikey')?.value || '').trim();
@@ -723,7 +865,9 @@
         void deps.manage(
           'write',
           payload,
-          () => {
+          (result) => {
+            selectedProviderId = pid;
+            if (result?.account_id) openAccounts.add(result.account_id);
             closeAccountDialog();
             deps.showToast('账号配置已保存', 'success');
           },

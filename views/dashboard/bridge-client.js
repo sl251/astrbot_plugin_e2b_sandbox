@@ -8,6 +8,10 @@
   const CHANNEL = 'astrbot-plugin-page';
   const ENDPOINTS = Object.freeze({snapshot: 'dashboard/snapshot', action: 'dashboard/action'});
   const PUBLIC_CODES = Object.freeze({
+    panel_settings_stale: '配置已在别处更新，请刷新后重试。',
+    panel_settings_readonly: '当前宿主仅支持在 AstrBot 插件配置页保存。',
+    panel_settings_save_failed: '保存失败，原配置未更改。',
+
     unauthorized: '登录状态已失效，请重新登录 AstrBot WebUI。',
     stopping: '插件正在停止，请稍后刷新。',
     stale_target: '目标沙箱或版本已变化，请刷新后重新确认。',

@@ -17,3 +17,11 @@
 - 浏览器：在独立测试目录用 `tests/browser/dashboard_test_host.py` 启动三个回环地址（18724/many、18725/few、18726/empty），`node tests/browser/dashboard-smoke.cjs /path/to/screenshots`。需要在测试环境安装 `playwright-core`，并可用 `E2B_BROWSER` 指定 Chromium 或 Edge 的可执行文件。该入口运行真实快照、规则、账号与调度处理函数及临时 SQLite。用合成会话与凭据覆盖空态和高密度状态，不会对真实沙箱或云账号写入。生产验收单独执行。
 
 本轮验收：Edge 在 1440、820、390、320 px 下分别打开五个页面，覆盖明 / 暗色、空 / 少量 / 大量记录、多个云商和账号、加载及异常。验证桌面表格 / 移动列表、实例抽屉及历史、筛选、添加群聊规则、保存并试算调度策略。独立检查还验证了账号保存、凭据增删和额度校准。和 xiaoyu 现网同镜像的隔离环境通过 233 项回归；截图中的会话和凭据均为测试数据。
+
+## 第二轮：按 AstrBot 原生源码对齐
+
+对照 xiaoyu 同镜像的 Dashboard 前端（AstrBot 4.29.4 / WebUI 4.30.0）。参考 ProviderPage.vue、ProviderSourcesPanel.vue、ProviderSourceDialog.vue、AstrBotConfigV4.vue、ConfigItemRenderer.vue、Vuetify 默认控件及主题变量。插件在独立 iframe 中，没有宿主 Vue/Vuetify 上下文；以原生 HTML 控件移植列表、预设选择器、对话框及主题行为，不注入宿主或打包第二套框架。
+
+- 云服务只列出已有账号的供应商（包含已停用但有配置的供应商）。预设只在添加窗口中出现；Novita 继续走现有 E2B 兼容适配器及预设字段。全局调度独立放进设置。
+- 保留 AstrBot 的插件配置文件、格式和原生配置入口。在该主机版本的插件 bridge 没有宿主路由跳转或插件原生配置界面接口，所以在已有管理 API 上新增一项受限的配置保存操作，调用现成的 `AstrBotConfig.save_config()`。面板不读取或写入云密钥、代理 URL、用户名单与扩展授权字段，不建立额外存储。保存会检测同一配置已在别处变更。
+- 空实例隐藏无效筛选及分页但保留核对；配置编辑、许可和操作风险只在相关流程里提示。预算为本地估算，费用以云商账单为准。

@@ -190,6 +190,7 @@
   let historyPage = 0;
   let lastCloudResult = null;
   let providerController = null;
+  let settingsController = null;
   const busyScopes = {history: false, diagnostics: false, write: false, cloud: false};
 
   const keyCountdowns = [];
@@ -203,6 +204,8 @@
     || (dom.managementDialog && dom.managementDialog.open)
     || ($('account-dialog') && $('account-dialog').open)
     || ($('input-modal') && $('input-modal').open)
+    || $('cloud-preset-dialog')?.open
+    || $('panel-config-dialog')?.open || $('cloud-account-detail')?.open
   );
   const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   const isFiniteNum = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -1478,7 +1481,14 @@
     renderHealth(limitMismatch);
     renderSessions();
     renderKeys(limitMismatch);
-    renderQuotaUsageBox();
+    if (!settingsController && window.E2BPanelConfig && $('panel-config-dialog')) {
+      settingsController = window.E2BPanelConfig.create({
+        $, element, text, manage, stopPolling, schedulePoll, showToast, formatDuration,
+        canOpen: () => !disposed && !actionBusy && !isAnyDialogOpen(),
+      });
+    }
+    if (settingsController) settingsController.render(snapshot);
+    else renderQuotaUsageBox();
     renderGroupRules();
     if (!providerController && window.E2BPanelProviders && typeof window.E2BPanelProviders.createController === 'function') {
       providerController = window.E2BPanelProviders.createController({
@@ -2781,6 +2791,7 @@
   $('overview-open-services')?.addEventListener('click', () => switchTab('keys'));
   $('goto-sessions')?.addEventListener('click', () => switchTab('sessions'));
   $('goto-keys')?.addEventListener('click', () => switchTab('keys'));
+  $('cloud-routing-shortcut')?.addEventListener('click', () => { switchTab('settings', true); $('routing-bar')?.scrollIntoView({block:'nearest'}); });
 
   $('history-panel')?.addEventListener('toggle', () => {
     const isOpen = Boolean($('history-panel').open);

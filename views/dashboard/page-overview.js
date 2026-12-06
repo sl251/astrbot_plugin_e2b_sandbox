@@ -3,6 +3,7 @@
   'use strict';
 
   const DAY = 24 * 60 * 60;
+  const detailsRenderers = new WeakMap();
   const resultLabels = Object.freeze({success: '成功', failure: '失败', timeout: '超时'});
   const $ = (id) => document.getElementById(id);
   const finite = (value) => typeof value === 'number' && Number.isFinite(value);
@@ -119,7 +120,7 @@
     const usage = snapshot.usage || {};
     const capacity = snapshot.capacity || {};
     const counts = snapshot.counts || {};
-    const providers = list(snapshot.providers);
+    const providers = list(snapshot.providers).filter((provider) => Number(provider.account_count) > 0);
     const accounts = list(snapshot.accounts);
     const keys = list(snapshot.keys);
     const isWeek = $('usage-window')?.value === 'week';
@@ -172,8 +173,20 @@
       print('overview-chart-summary', summary);
     }
     const share = billed > 0 ? Math.min(1, Math.max(0, run / billed)) : null;
-    renderSplitBar(shortRange, run, idle, billed, share, hourlyUsd, capacity.idle_pause_seconds);
-    renderKeyLoadGrid(list(stats.keys), keys);
+    const breakdown = document.querySelector('#tabpanel-monitor .overview-breakdown')?.closest('details');
+    const renderBreakdown = () => {
+      renderSplitBar(shortRange, run, idle, billed, share, hourlyUsd, capacity.idle_pause_seconds);
+      renderKeyLoadGrid(list(stats.keys), keys);
+    };
+    if (breakdown) {
+      if (!detailsRenderers.has(breakdown)) {
+        breakdown.addEventListener('toggle', () => {
+          if (breakdown.open) detailsRenderers.get(breakdown)?.();
+        });
+      }
+      detailsRenderers.set(breakdown, renderBreakdown);
+      if (breakdown.open) renderBreakdown();
+    }
     renderProviders(providers);
     print('overview-activity-range', range);
     renderRecent(recent, keys, formatLocalTime, formatKeyDisplay);

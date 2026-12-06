@@ -18,6 +18,7 @@
   <script src="./panel-insights.js" defer></script>
   <script src="./panel-providers.js" defer></script>
   <script src="./page-access.js" defer></script>
+  <script src="./page-config.js" defer></script>
   <script src="./page-overview.js" defer></script>
   <script src="./page-sessions.js" defer></script>
   <script src="./panel.js" defer></script>
@@ -379,11 +380,11 @@
 
     <!-- ==================== Tab 3：群聊规则（独立页签 + 快捷选群 + 弹窗编辑） ==================== -->
     <div id="tabpanel-groups" role="tabpanel" aria-labelledby="tab-groups" hidden>
-      <section class="console-section" aria-labelledby="access-default-heading">
-        <h2 id="access-default-heading">全局默认策略</h2>
+      <section class="native-panel" aria-labelledby="access-default-heading">
+        <div class="native-panel-head"><h2 id="access-default-heading">全局默认策略</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="access" disabled>编辑配置</button></div>
         <div class="access-default-grid">
           <div>
-            <h3>权限与隔离</h3>
+
             <dl class="console-list">
               <div><dt>访问权限</dt><dd id="access-admission">—</dd></div>
               <div><dt>群聊沙箱</dt><dd id="access-isolation">—</dd></div>
@@ -391,8 +392,8 @@
             </dl>
             <p id="access-whitelist-warning" class="console-warning" hidden>白名单已开启，但还没有允许的用户</p>
           </div>
-          <div>
-            <h3>使用限制</h3>
+          <details class="access-limits">
+            <summary>使用限制</summary>
             <dl class="console-list">
               <div><dt>个人调用</dt><dd id="access-user-calls">—</dd></div>
               <div><dt>群聊调用</dt><dd id="access-group-calls">—</dd></div>
@@ -401,12 +402,11 @@
               <div><dt>个人冷却</dt><dd id="access-user-cooldown">—</dd></div>
               <div><dt>群聊冷却</dt><dd id="access-group-cooldown">—</dd></div>
             </dl>
-          </div>
+          </details>
         </div>
-        <p class="console-note">全局规则在 AstrBot 的插件配置里修改，下方只管理单个群的例外</p>
       </section>
-      <section class="console-section" aria-labelledby="groups-heading">
-        <div class="section-head">
+      <section class="native-panel" aria-labelledby="groups-heading">
+        <div class="native-panel-head">
           <h2 id="groups-heading">群聊例外</h2>
           <button class="btn btn--flat" id="group-add-btn" type="button" disabled>添加规则</button>
         </div>
@@ -416,37 +416,18 @@
 
     <!-- ==================== Tab 4：云商与密钥（零废话 Master-Detail 多云工作台） ==================== -->
 <div id="tabpanel-keys" class="cloud-page" role="tabpanel" aria-labelledby="tab-keys" hidden>
-  <section class="cloud-routing" id="routing-bar" aria-labelledby="cloud-routing-title">
+  <div class="cloud-page-head">
     <div class="cloud-heading">
-      <h2 id="cloud-routing-title">全局调度</h2>
-      <span class="cloud-meta" id="pool-summary">—</span>
+      <h2 id="cloud-services-title">云服务商</h2>
+      <span class="cloud-meta" id="pool-summary" aria-live="polite"></span>
     </div>
-    <div class="cloud-routing-controls">
-      <label class="cloud-strategy">
-        <span>策略</span>
-        <select id="routing-strategy" class="select">
-          <option value="free_first">免费优先</option>
-          <option value="priority">优先级</option>
-          <option value="round_robin">轮询均衡</option>
-          <option value="least_loaded">最少负载</option>
-        </select>
-      </label>
-      <label class="routing-toggle" for="routing-paid-fallback">
-        <input id="routing-paid-fallback" type="checkbox">
-        <span>允许付费回退</span>
-      </label>
-      <div class="cloud-routing-actions">
-        <button class="btn btn--sm btn--flat" id="routing-save" type="button" disabled>保存策略</button>
-        <button class="btn btn--sm btn--text" id="routing-simulate" type="button" disabled>试算</button>
-      </div>
+    <div class="head-right"><button class="btn btn--text btn--sm" id="cloud-routing-shortcut" type="button">全局调度</button>
+    <button class="btn btn--sm btn--flat" id="provider-add-btn" type="button" disabled>＋ 添加服务商</button>
     </div>
-    <p class="cloud-fee-note" id="routing-fee-note" hidden>免费账号不可用时，可能调度付费账号并产生费用。</p>
-    <div class="routing-preview cloud-simulation" id="routing-preview" role="status" aria-live="polite" hidden></div>
-  </section>
-
-  <div class="cloud-workbench" id="provider-workbench">
-    <aside class="cloud-catalog" aria-label="云服务商">
-      <h2>服务商</h2>
+  </div>
+  <div id="cloud-empty-state" class="cloud-empty-state" role="status">正在读取云服务配置…</div>
+  <div class="cloud-workbench" id="provider-workbench" hidden>
+    <aside class="cloud-catalog" aria-label="已配置服务商">
       <div id="provider-master-list" class="cloud-catalog-list"></div>
       <label class="cloud-provider-picker" for="cloud-provider-select">
         <span>服务商</span>
@@ -459,79 +440,104 @@
     <section class="cloud-detail" id="cloud-provider-detail" aria-labelledby="provider-detail-title" aria-busy="true">
       <div class="cloud-detail-head">
         <div>
-          <h2 id="provider-detail-title">服务商详情</h2>
+          <h3 id="provider-detail-title">服务商详情</h3>
           <p class="cloud-meta" id="provider-detail-status"></p>
         </div>
-        <div class="cloud-detail-actions">
-          <select id="provider-state-select" class="select" aria-label="服务商调度状态" disabled>
-            <option value="enabled">允许分配</option>
-            <option value="draining">停止新分配</option>
-            <option value="disabled">停用</option>
-          </select>
-          <button class="btn btn--sm btn--flat" id="account-add-btn" type="button" disabled>添加账号</button>
-        </div>
+        <button class="btn btn--sm btn--tonal" id="account-add-btn" type="button" disabled>添加账号</button>
       </div>
       <details class="cloud-tech" id="cloud-provider-tech" hidden>
-        <summary>能力与运行环境</summary>
+        <summary>服务商设置</summary>
         <div class="cloud-tech-content">
+          <label class="cloud-tech-row">
+            <span class="cloud-meta">调度状态</span>
+            <select id="provider-state-select" class="select" disabled>
+              <option value="enabled">允许分配</option>
+              <option value="draining">停止新分配</option>
+              <option value="disabled">停用</option>
+            </select>
+          </label>
           <p class="cloud-meta" id="provider-detail-hint"></p>
           <div id="provider-detail-caps"></div>
         </div>
       </details>
       <div id="account-list" class="cloud-accounts"><p class="cloud-empty">正在加载账号…</p></div>
-      <div id="cloud-legacy-storage" hidden>
-        <div id="legacy-key-section" class="cloud-legacy-credentials">
-          <div class="cloud-key-heading"><h4 id="keys-heading">API Key</h4><span id="key-count" class="cloud-meta"></span></div>
-          <div id="key-list" class="key-list"></div>
-        </div>
-      </div>
     </section>
+  </div>
+  <div id="cloud-legacy-storage" hidden>
+    <div id="legacy-key-section" class="cloud-legacy-credentials">
+      <div class="cloud-key-heading"><h4 id="keys-heading">API Key</h4><span id="key-count" class="cloud-meta"></span></div>
+      <div id="key-list" class="key-list"></div>
+    </div>
   </div>
 </div>
     <div id="tabpanel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
-      <p class="console-note native-settings-hint">运行、预算和文件上限由 AstrBot 保存。修改请到「扩展 → 插件 → E2B 云沙箱 → 配置」</p>
-      <section class="console-section" aria-labelledby="capacity-heading">
-        <div class="section-head">
-          <h2 id="capacity-heading">运行与生命周期</h2>
-          <span id="capacity-pending" class="console-warning" hidden>上限待同步</span>
-        </div>
-        <dl class="console-list">
-          <div><dt>并发占用 / 上限</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
-          <div><dt>剩余槽位</dt><dd class="mono" id="capacity-free">—</dd></div>
-          <div><dt>排队 / 上限</dt><dd class="mono" id="capacity-queue">—</dd></div>
-          <div><dt>排队超时</dt><dd class="mono" id="capacity-timeout">—</dd></div>
-          <div><dt>空闲休眠</dt><dd class="mono" id="policy-idle-pause">—</dd></div>
-          <div><dt>休眠保留</dt><dd class="mono" id="policy-paused-retention">—</dd></div>
-        </dl>
-      </section>
-      <section class="console-section" aria-labelledby="settings-usage-heading">
-        <h2 id="settings-usage-heading">用量与预算</h2>
-        <div class="quota-dynamic" id="quota-usage-box"><p class="muted small">正在加载用量…</p></div>
-        <p class="console-note">这里显示本地计量和预估，云账单以服务商为准</p>
-      </section>
-      <section class="console-section" aria-labelledby="settings-files-heading">
-        <h2 id="settings-files-heading">文件管理</h2>
-        <dl class="console-list">
-          <div><dt>上传上限</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
-          <div><dt>回传上限</dt><dd class="mono" id="policy-return-limit">—</dd></div>
-        </dl>
-      </section>
-      <section class="console-section" aria-labelledby="settings-ext-heading">
-        <h2 id="settings-ext-heading">扩展管理</h2>
-        <div id="extension-list" class="ext-list"></div>
-        <p class="console-note">获准的扩展会在 AstrBot 进程中运行，只批准可信的软件包</p>
-      </section>
-      <section class="console-section" aria-labelledby="settings-diag-heading">
-        <h2 id="settings-diag-heading">诊断与维护</h2>
-        <div class="console-row"><div>同步方式</div>
-          <div><label class="sync-inline" id="poll-pill" for="auto-refresh" title="每 10 秒同步一次">
-            <input id="auto-refresh" type="checkbox" checked>
-            <span class="sync-dot" aria-hidden="true"></span><span id="poll-state">准备中</span>
-          </label></div>
-        </div>
-        <div class="console-row"><span>运行时长</span><strong class="mono" id="plugin-uptime">—</strong></div>
-        <div class="console-row"><span>脱敏诊断报告</span><div><button class="btn btn--tonal" id="export-diagnostics" type="button"><span id="export-diagnostics-label">导出 JSON</span></button></div></div>
-      </section>
+      <div class="native-settings-grid">
+        <section class="native-panel" aria-labelledby="capacity-heading">
+          <div class="native-panel-head"><h2 id="capacity-heading">运行与生命周期</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="runtime" disabled>编辑配置</button></div>
+          <dl class="console-list">
+            <div><dt>并发占用 / 上限</dt><dd class="mono"><span id="capacity-occupied-detail">—</span> / <span id="capacity-limit-detail">—</span></dd></div>
+            <div><dt>排队 / 上限</dt><dd class="mono" id="capacity-queue">—</dd></div>
+            <div><dt>空闲休眠</dt><dd class="mono" id="policy-idle-pause">—</dd></div>
+            <div><dt>休眠保留</dt><dd class="mono" id="policy-paused-retention">—</dd></div>
+          </dl>
+          <p id="capacity-pending" class="console-warning" role="status" hidden></p>
+        </section>
+        <section class="native-panel" aria-labelledby="settings-usage-heading">
+          <div class="native-panel-head"><h2 id="settings-usage-heading">用量与预算</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="usage" disabled>编辑配置</button></div>
+          <dl class="console-list">
+            <div><dt>本月计费时长</dt><dd class="mono" id="settings-billed">—</dd></div>
+            <div><dt>本月费用 <span class="native-tag" title="按本地计量估算，以云商账单为准" tabindex="0">估算</span></dt><dd class="mono" id="settings-estimate">—</dd></div>
+            <div><dt>月预算</dt><dd class="mono" id="settings-budget">—</dd></div>
+            <div><dt>费率</dt><dd id="settings-rate">—</dd></div>
+          </dl>
+        </section>
+        <section class="native-panel" aria-labelledby="settings-files-heading">
+          <div class="native-panel-head"><h2 id="settings-files-heading">文件与输出</h2><button type="button" class="btn btn--tonal btn--sm" data-edit-config="files" disabled>编辑配置</button></div>
+          <dl class="console-list">
+            <div><dt>上传上限</dt><dd class="mono" id="policy-upload-limit">—</dd></div>
+            <div><dt>回传上限</dt><dd class="mono" id="policy-return-limit">—</dd></div>
+            <div><dt>导出缓存保留</dt><dd class="mono" id="settings-file-retention">—</dd></div>
+            <div><dt>执行历史保留</dt><dd class="mono" id="settings-history-days">—</dd></div>
+          </dl>
+        </section>
+        <section class="native-panel" aria-labelledby="settings-diag-heading">
+          <div class="native-panel-head"><h2 id="settings-diag-heading">诊断与维护</h2><button class="btn btn--tonal btn--sm" id="export-diagnostics" type="button"><span id="export-diagnostics-label">导出 JSON</span></button></div>
+          <dl class="console-list">
+            <div><dt>同步方式</dt><dd><label class="sync-inline" id="poll-pill" for="auto-refresh" title="每 10 秒同步一次">
+              <input id="auto-refresh" type="checkbox" checked><span class="sync-dot" aria-hidden="true"></span><span id="poll-state">准备中</span>
+            </label></dd></div>
+            <div><dt>运行时长</dt><dd class="mono" id="plugin-uptime">—</dd></div>
+          </dl>
+        </section>
+        <section class="cloud-routing native-panel" id="routing-bar" aria-labelledby="cloud-routing-title">
+  <div class="cloud-heading"><h2 id="cloud-routing-title">全局调度</h2></div>
+  <div class="cloud-routing-controls">
+    <label class="cloud-strategy">
+      <span>策略</span>
+      <select id="routing-strategy" class="select">
+        <option value="free_first">免费优先</option>
+        <option value="priority">优先级</option>
+        <option value="round_robin">轮询均衡</option>
+        <option value="least_loaded">最少负载</option>
+      </select>
+    </label>
+    <label class="routing-toggle" for="routing-paid-fallback">
+      <input id="routing-paid-fallback" type="checkbox">
+      <span>允许付费回退</span>
+    </label>
+    <div class="cloud-routing-actions">
+      <button class="btn btn--sm btn--flat" id="routing-save" type="button" disabled>保存策略</button>
+      <button class="btn btn--sm btn--text" id="routing-simulate" type="button" disabled>试算</button>
+    </div>
+  </div>
+  <p class="cloud-fee-note" id="routing-fee-note" hidden>免费账号不可用时，可能调度付费账号并产生费用。</p>
+  <div class="routing-preview cloud-simulation" id="routing-preview" role="status" aria-live="polite" hidden></div>
+</section>
+        <section class="native-panel" aria-labelledby="settings-ext-heading">
+          <div class="native-panel-head"><h2 id="settings-ext-heading">扩展管理</h2></div>
+          <div id="extension-list" class="ext-list"></div>
+        </section>
+      </div>
     </div>
   </main>
 
@@ -767,5 +773,29 @@
       <path d="M17 6l3 3"/>
     </svg>
   </template>
+<dialog id="cloud-preset-dialog" closedby="closerequest" aria-labelledby="cloud-preset-title">
+  <div class="dialog-body">
+    <header class="cloud-preset-head">
+      <h2 id="cloud-preset-title">选择服务商</h2>
+      <input class="text-input" type="search" id="cloud-preset-search" aria-label="搜索服务商" placeholder="搜索服务商" autocomplete="off">
+      <button type="button" class="btn btn--text btn--sm" id="cloud-preset-close" aria-label="关闭">关闭</button>
+    </header>
+    <div class="cloud-preset-grid" id="cloud-preset-list"></div>
+    <p class="cloud-meta" id="cloud-preset-empty" role="status" hidden>未找到匹配的服务商</p>
+  </div>
+</dialog>
+  <dialog id="panel-config-dialog" class="native-config-dialog" aria-labelledby="panel-config-title">
+    <form class="dialog-body" id="panel-config-form">
+      <div class="dialog-header"><h2 id="panel-config-title">编辑配置</h2><button type="button" id="panel-config-close" class="btn btn--text btn--sm">关闭</button></div>
+      <div class="native-config-fields" id="panel-config-fields"></div>
+      <p class="console-note" id="panel-config-note" hidden></p>
+      <label id="panel-config-risk" class="native-config-risk" hidden><input id="panel-config-ack" type="checkbox"><span id="panel-config-risk-text"></span></label>
+      <p id="panel-config-error" class="native-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="panel-config-cancel" type="button" class="btn btn--text">取消</button>
+        <button id="panel-config-save" type="submit" class="btn btn--tonal" disabled>保存</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

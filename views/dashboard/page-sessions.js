@@ -8,6 +8,7 @@
       formatKeyDisplay, displayNumber, copySandboxId, openConfirmation, fetchHistory,
       safeFailure, statusLabels, blockedLabels, executionLabels, isActionBusy,
     } = deps;
+    const inventory = $('sessions-section');
     const dialog = $('session-detail');
     const historyBody = $('session-detail-history');
     let selection = null;
@@ -39,9 +40,9 @@
       const dot = element('i', 'instance-status-dot');
       dot.dataset.state = state;
       dot.setAttribute('aria-hidden', 'true');
-      status.append(dot, element('span', '', statusLabels[state]));
+      status.append(dot, element('span', '', session.busy === true && state === 'running' ? '执行中' : statusLabels[state]));
       node.appendChild(status);
-      if (session.busy === true) node.appendChild(element('span', 'instance-secondary', '执行中'));
+      if (session.busy === true && state !== 'running') node.appendChild(element('span', 'instance-secondary', '执行中'));
       if (session.owner_known === false) node.appendChild(element('span', 'instance-warning', 'Key 缺失'));
       if (session.legacy_scope === true) {
         const legacy = element('span', 'instance-secondary', '旧作用域');
@@ -82,13 +83,13 @@
       bill.appendChild(element('span', 'mono', runtimeLabel(session)));
       tr.appendChild(bill);
       const actions = element('td', 'instance-actions');
-      const detail = element('button', 'btn btn--text btn--sm', '详情');
-      detail.type = 'button';
-      detail.dataset.sessionRef = session.session_ref || '';
-      detail.setAttribute('aria-label', `查看 ${session.sandbox_id || parsed.title} 详情`);
-      detail.addEventListener('click', () => show(session, detail));
-      actions.appendChild(detail);
+      actions.setAttribute('aria-hidden', 'true');
+      actions.appendChild(element('span', 'instance-chevron'));
       tr.appendChild(actions);
+      tr.addEventListener('click', (event) => {
+        if (event.target.closest('button, a, input, select') || globalThis.getSelection?.()?.type === 'Range') return;
+        show(session, open);
+      });
       tr.setAttribute('role', 'row');
       for (const cell of tr.children) cell.setAttribute('role', 'cell');
       return tr;
@@ -239,6 +240,11 @@
 
     function sync(snapshot, retention) {
       latestSnapshot = snapshot;
+      if (inventory) {
+        const hasAny = snapshot.sessions.some((session) => session && typeof session === 'object');
+        inventory.dataset.inventory = hasAny ? 'ready' : 'empty';
+        inventory.dataset.adjustPageSize = String(snapshot.sessions.length > 10);
+      }
       retentionSeconds = Number.isFinite(retention) ? retention : 0;
       if (!dialog?.open || !selection) return;
       current = snapshot.sessions.find((session) => session && session.session_ref === selection.ref

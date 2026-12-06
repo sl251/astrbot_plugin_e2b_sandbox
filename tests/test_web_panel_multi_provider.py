@@ -343,6 +343,8 @@ const ids = [
   'provider-master-list', 'provider-detail-title', 'provider-detail-hint', 'provider-detail-caps',
   'cloud-provider-select', 'cloud-provider-detail', 'provider-state-select', 'provider-detail-status',
   'cloud-provider-tech', 'cloud-legacy-storage', 'routing-fee-note',
+  'provider-workbench', 'cloud-empty-state', 'provider-add-btn', 'cloud-preset-dialog', 'cloud-preset-search',
+  'cloud-preset-close', 'cloud-preset-list', 'cloud-preset-empty',
   'account-add-btn', 'account-list', 'legacy-key-section', 'extension-list',
   'account-dialog', 'account-dialog-title', 'account-dialog-close', 'account-cancel', 'account-form', 'account-save',
   'account-id', 'account-provider-id', 'account-alias', 'account-priority', 'account-lane', 'account-state',
@@ -393,6 +395,19 @@ const snap = {
         {name: 'allow_private_endpoint', label: '允许私网端点', type: 'bool', default: false},
       ],
     },
+    {
+      provider_id: 'e2b_compatible', display_name: 'E2B 兼容 / Novita', state: 'enabled', available: true,
+      account_count: 0, enabled_account_count: 0, active_sandboxes: 0, paused_sandboxes: 0,
+      default_lane: 'monthly_free',
+      config_schema: [
+        {name: 'preset', label: '预设', type: 'select', default: 'novita',
+          options: [{value:'novita', label:'Novita'}, {value:'custom',label:'自定义'}]},
+        {name: 'domain', label: '域名', type: 'text', default: ''},
+        {name: 'api_url', label: 'API URL', type: 'text', default: ''},
+      ],
+    },
+    {provider_id:'freestyle', display_name:'Freestyle', state:'disabled', available:true,
+      account_count:1, enabled_account_count:0, active_sandboxes:0, paused_sandboxes:0},
   ],
   accounts: [
     {
@@ -452,10 +467,12 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
 
 (async () => {
   await new Promise((r) => setTimeout(r, 30));
-  assert.equal(els.get('pool-summary').textContent, '2 / 2 个服务商可调度');
-  assert.equal(els.get('provider-master-list').children.length, 2);
+  assert.equal(els.get('pool-summary').textContent, '2 / 3 个可调度');
+  assert.equal(els.get('provider-master-list').children.length, 3);
+  assert.deepEqual(els.get('provider-master-list').children.map((node) => node.dataset.providerId),
+    ['e2b', 'blaxel', 'freestyle']);
   assert.equal(els.get('provider-detail-title').textContent, 'E2B');
-  assert.equal(els.get('legacy-key-section').parentElement, els.get('account-list').children[0]);
+  assert.equal(els.get('legacy-key-section').parentElement, els.get('account-list').children[0].children[1]);
 
   // 点击左侧 Blaxel 切换右侧工作台，并验证旧 key-list 容器自动隐藏
   const blaxelNavBtn = els.get('provider-master-list').children[1];
@@ -465,7 +482,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   assert.equal(els.get('account-list').children.length, 1);
 
   // 点击测活按钮发送 test_account
-  const testBtn = els.get('account-list').children[0].children[0].children[1].children[0];
+  const testBtn = els.get('account-list').children[0].children[1].children[0].children[0];
   testBtn.dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls.some((c) => c.action === 'test_account' && c.account_id === 'acc_bx_1'), true);
@@ -502,7 +519,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   els.get('account-add-btn').dispatch('click');
   const extraRows = els.get('account-extra-options').children;
   const wsInput = extraRows[0].children[1];
-  const privCheckbox = extraRows[1].children[0].children[0];
+  const privCheckbox = extraRows[1].children[1].children[0].children[0].children[0];
   assert.equal(wsInput.attributes['data-opt-key'], 'workspace');
   assert.equal(privCheckbox.type, 'checkbox');
   wsInput.value = 'custom-ws';
@@ -514,6 +531,23 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   assert.ok(saveCall);
   assert.equal(saveCall.options.workspace, 'custom-ws');
   assert.equal(saveCall.options.allow_private_endpoint, true);
+
+  // Novita 预设应使用 E2B 兼容适配器的已知选项，不创建虚构的 Provider。
+  els.get('provider-add-btn').dispatch('click');
+  assert.equal(els.get('cloud-preset-dialog').open, true);
+  els.get('cloud-preset-search').value = 'Novita';
+  els.get('cloud-preset-search').dispatch('input');
+  assert.equal(els.get('cloud-preset-list').children.length, 1);
+  els.get('cloud-preset-list').children[0].dispatch('click');
+  assert.equal(els.get('cloud-preset-dialog').open, false);
+  assert.equal(els.get('account-provider-id').value, 'e2b_compatible');
+  assert.equal(els.get('account-lane').value, 'free');
+  els.get('account-alias').value = 'Novita fixture';
+  els.get('account-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 20));
+  const novitaSave = calls.find((c) => c.action === 'save_account' && c.alias === 'Novita fixture');
+  assert.equal(novitaSave?.provider_id, 'e2b_compatible');
+  assert.equal(novitaSave?.options?.preset, 'novita');
 
   // 验证 panel-insights 在仅有多云账号时不会误报 no_keys
   const insightsCtx = vm.createContext({
