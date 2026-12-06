@@ -417,9 +417,9 @@ class ExecutorMixin:
             "sys.exit(0 if not missing else subprocess.call("
             "[sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', *missing]))"
         )
-        install_cmd = (
-            f"sh -c {shlex_quote('py=$(command -v python3 || command -v python || echo python3); \"$py\" -c ' + shlex_quote(probe_py))}"
-        )
+        probe_command = 'py=$(command -v python3 || command -v python || echo python3); "$py" -c '
+        probe_command += shlex_quote(probe_py)
+        install_cmd = f"sh -c {shlex_quote(probe_command)}"
         logger.info(f"[E2B] Checking/installing dependencies: {pending_packages}")
         install_result = await handle.run_command(install_cmd, timeout=180)
 
