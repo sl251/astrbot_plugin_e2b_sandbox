@@ -487,8 +487,12 @@
       const name = acc.alias || acc.account_id;
       const [label, tone] = effectiveAccountStatus(acc);
       const identity = el('span', 'cloud-account-identity');
-      const qty = Array.isArray(acc.credentials) ? acc.credentials.length : 0;
-      identity.append(el('strong', '', name), el('small', 'cloud-meta', `${qty} 把密钥`));
+      const quota = acc.quota || {};
+      const availableQuota = typeof quota.remaining_usd === 'number' && Number.isFinite(quota.remaining_usd)
+        ? `余额 ${formatUsd(quota.remaining_usd)}` : '';
+      const count = Number(acc.bound_sessions || 0);
+      identity.append(el('strong', '', name),
+        el('small', 'cloud-meta cloud-account-summary-metrics', [availableQuota, `${count} 台实例`].filter(Boolean).join(' · ')));
       summary.append(identity, status('cloud-status', label, tone), el('span', 'cloud-account-chevron'));
       card.appendChild(summary);
       const body = el('div', 'cloud-account-body');

@@ -314,3 +314,6 @@
   .cloud-preset-head { grid-template-columns: minmax(0, 1fr) auto; }
   .cloud-preset-head input { grid-column: 1 / -1; grid-row: 2; }
 }
+
+.cloud-account[open] .cloud-account-summary-metrics { display: none; }
+.cloud-account-summary-metrics { white-space: normal; }

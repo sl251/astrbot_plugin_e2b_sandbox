@@ -80,3 +80,9 @@
   .nav-tab { padding-inline: 7px; min-height: 42px; }
   .nav-tab .tab-count { display: none; }
 }
+
+.native-settings-grid > .cloud-routing.native-panel { padding: 16px 20px; }
+.native-settings-grid > .cloud-routing.native-panel .cloud-heading h2 { font-size: 1rem; font-weight: 650; }
+@media (max-width: 700px) {
+  .native-settings-grid > .cloud-routing.native-panel { padding: 13px 14px; }
+}
