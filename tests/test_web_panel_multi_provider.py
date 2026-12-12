@@ -289,7 +289,7 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("eval(", js_src, f"{js_name} 禁止使用 eval")
 
     @unittest.skipUnless(shutil.which("node"), "Node unavailable; JS VM workbench test skipped")
-    def test_provider_cards_workbench_vm_interactions(self):
+    def test_provider_accounts_workbench_vm_interactions(self):
         script = r"""
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -370,11 +370,13 @@ const ids = [
   'previous-page', 'next-page', 'page-label', 'page-summary', 'key-list', 'key-count',
   'confirm-dialog', 'confirm-action', 'cancel-action', 'pause-ack', 'kill-id', 'action-feedback',
   'toast', 'toast-text', 'toast-close',
-  'cloud-empty-state', 'cloud-empty-text', 'cloud-empty-add-btn', 'cloud-provider-cards', 'provider-add-btn',
+  'cloud-empty-state', 'account-list', 'account-rows', 'provider-add-btn', 'account-count',
+  'account-tools', 'account-search', 'account-provider', 'account-status', 'account-detail', 'account-title',
+  'account-body', 'account-close', 'account-subtitle', 'account-feedback', 'key-add-feedback', 'key-alias-field',
+  'provider-search', 'account-fields', 'account-name', 'account-lane', 'account-priority', 'account-options', 'credential-fields',
+  'routing-panel', 'routing-toggle', 'routing-preview', 'routing-summary', 'routing-group', 'routing-strategy', 'routing-dialog', 'routing-result', 'routing-paid',
   'key-add-dialog', 'key-add-title', 'key-add-form', 'key-add-close', 'key-add-cancel', 'key-add-submit',
-  'key-add-provider-wrap', 'key-add-provider-grid', 'key-add-secrets', 'key-add-alias', 'key-add-required-opts',
-  'provider-settings-dialog', 'provider-settings-title', 'provider-settings-form', 'provider-settings-fields',
-  'provider-settings-close', 'provider-settings-cancel', 'provider-settings-save',
+  'key-add-provider-wrap', 'key-add-provider-grid', 'key-add-secrets', 'key-add-alias',
   'input-modal', 'input-modal-title', 'input-modal-value', 'input-modal-form', 'input-modal-close', 'input-modal-cancel',
   'settings-ext-section', 'extension-list',
   'group-provider-policy', 'group-scope', 'group-admission', 'group-platform', 'group-name', 'group-form', 'group-save', 'group-rules',
@@ -493,14 +495,13 @@ function findNodes(rootNode, pred, out = []) {
 
 (async () => {
   await new Promise((r) => setTimeout(r, 30));
-  // 1. 仅显示已添加的 2 家云商（E2B、Blaxel），未添加的 Freestyle 与 Novita 不生成卡片
-  const cards = els.get('cloud-provider-cards').children;
-  assert.equal(cards.length, 2);
-  assert.deepEqual(cards.map((c) => c.dataset.providerId), ['e2b', 'blaxel']);
+  const rows = els.get('account-rows').children;
+  assert.deepEqual(rows.map((c) => c.dataset.accountId), ['e2b_legacy', 'acc_bx_1']);
   assert.equal(els.get('cloud-empty-state').hidden, true);
-
-  // 2. Blaxel 卡片内单把 Key 测活应精确传递 cred_id
-  const blaxelCard = cards[1];
+  rows[1].dispatch('click');
+  const blaxelCard = els.get('account-body');
+  assert.equal(els.get('account-detail').open, true);
+  assert.match(els.get('account-subtitle').textContent, /my-ws/);
   const testBtns = findNodes(blaxelCard, (n) => n.tagName === 'BUTTON' && n.textContent === '测活');
   assert.equal(testBtns.length, 1);
   testBtns[0].dispatch('click');
@@ -515,12 +516,13 @@ function findNodes(rootNode, pred, out = []) {
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(calls.some((c) => c.action === 'update_credential' && c.account_id === 'acc_bx_1' && c.cred_id === 'c1' && c.retired === true), true);
 
-  // 4. 供应商总开关切换为 disabled
-  const provSwitch = findNodes(blaxelCard, (n) => n.tagName === 'INPUT' && n.attributes['aria-label'] === '启停 Blaxel')[0];
-  provSwitch.checked = false;
-  provSwitch.dispatch('change');
+  // 停新必须限定当前账号，不能误改全供应商。
+  const draining = findNodes(blaxelCard, (n) => n.tagName === 'BUTTON' && n.textContent === '停新')[0];
+  draining.dispatch('click');
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(calls.some((c) => c.action === 'set_provider_enabled' && c.provider_id === 'blaxel' && c.state === 'disabled'), true);
+  assert.equal(calls.some((c) => c.action === 'save_account' && c.account_id === 'acc_bx_1' && c.state === 'draining'), true);
+  assert.equal(calls.some((c) => c.action === 'set_provider_enabled'), false);
+  els.get('account-close').dispatch('click');
 
   // 5. 批量添加多行 Key（通过主按钮选择 Novita AI 并一次粘贴两行）
   els.get('provider-add-btn').dispatch('click');
@@ -533,6 +535,8 @@ function findNodes(rootNode, pred, out = []) {
   await new Promise((r) => setTimeout(r, 30));
   const nvSave = calls.find((c) => c.action === 'save_account' && c.provider_id === 'e2b_compatible');
   assert.equal(nvSave?.options?.preset, 'novita');
+  assert.equal(nvSave.account_id, undefined);
+  assert.equal(els.get('key-add-secrets').value, '');
   assert.equal(nvSave?.api_key, 'nv_key_111');
   assert.equal(nvSave?.key_alias, '主号');
   const nvSecond = calls.find((c) => c.action === 'add_credential' && c.account_id === 'acc_new_1');
@@ -547,16 +551,17 @@ function findNodes(rootNode, pred, out = []) {
   assert.equal(calls.some((c) => c.action === 'set_extension' && c.package === 'ext-pkg' && c.approved === true), true);
 
   // 7. 云商设置弹窗保存（校验 bool 开关与文本字段收集）
-  const settingsBtn = findNodes(blaxelCard, (n) => n.tagName === 'BUTTON' && n.textContent === '设置')[0];
+  rows[1].dispatch('click');
+  const settingsBtn = findNodes(blaxelCard, (n) => n.tagName === 'BUTTON' && n.textContent === '编辑账号')[0];
   settingsBtn.dispatch('click');
-  assert.equal(els.get('provider-settings-dialog').open, true);
-  const wsInput = findNodes(els.get('provider-settings-fields'), (n) => n.attributes['data-opt-key'] === 'workspace')[0];
-  const privSwitch = findNodes(els.get('provider-settings-fields'), (n) => n.attributes['data-opt-key'] === 'allow_private_endpoint')[0];
+  assert.equal(els.get('key-add-dialog').open, true);
+  const wsInput = findNodes(els.get('account-options'), (n) => n.attributes['data-opt-key'] === 'workspace')[0];
+  const privSwitch = findNodes(els.get('account-options'), (n) => n.attributes['data-opt-key'] === 'allow_private_endpoint')[0];
   wsInput.value = 'new-ws';
   privSwitch.checked = true;
-  els.get('provider-settings-form').dispatch('submit');
+  els.get('key-add-form').dispatch('submit');
   await new Promise((r) => setTimeout(r, 20));
-  const bxSave = calls.find((c) => c.action === 'save_account' && c.account_id === 'acc_bx_1');
+  const bxSave = calls.slice().reverse().find((c) => c.action === 'save_account' && c.account_id === 'acc_bx_1');
   assert.equal(bxSave?.options?.workspace, 'new-ws');
   assert.equal(bxSave?.options?.allow_private_endpoint, true);
 
@@ -573,9 +578,14 @@ function findNodes(rootNode, pred, out = []) {
     accounts: [{account_id: 'acc_bx_1', state: 'enabled', active_credential_count: 1, credential_count: 1}],
     sessions: [], group_rules: [], usage: {recent: []},
   }, {});
-  assert.equal(insights.some((it) => it.id === 'no_keys'), false);
+  assert.equal(insights.some((it) => ['no_keys', 'keys_unavailable'].includes(it.id)), false);
+  const stopped = insightsCtx.E2BPanelInsights.computeHealthIssues({
+    keys: [], accounts: [{effective_status: 'draining', credential_count: 1, active_credential_count: 1}],
+  }, {limitMismatch: true});
+  assert.ok(stopped.some((it) => it.id === 'keys_unavailable' && it.tab === 'keys'));
+  assert.ok(stopped.some((it) => it.id === 'limit_pending' && it.tab === 'settings'));
 
-  console.log('provider cards workbench VM assertions passed');
+  console.log('provider accounts workbench VM assertions passed');
 })().catch((e) => { console.error(e); process.exitCode = 1; });
 """
         node = shutil.which("node")
@@ -590,7 +600,7 @@ function findNodes(rootNode, pred, out = []) {
             capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("provider cards workbench VM assertions passed", res.stdout)
+        self.assertIn("provider accounts workbench VM assertions passed", res.stdout)
 
 
 if __name__ == "__main__":

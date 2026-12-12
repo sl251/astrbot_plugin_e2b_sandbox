@@ -389,21 +389,41 @@
       </dialog>
     </div>
 
-    <!-- ==================== Tab 3：云服务（方案 A：卡片平铺 · 供应商即池） ==================== -->
+    <!-- 云服务 -->
     <div id="tabpanel-keys" class="cloud-page" role="tabpanel" aria-labelledby="tab-keys" hidden>
-      <div class="cloud-page-head">
-        <h2 id="cloud-services-title">云服务</h2>
-        <button class="btn btn--sm btn--flat" id="provider-add-btn" type="button" disabled>+ 添加 Key</button>
-      </div>
-      <div id="cloud-empty-state" class="cloud-empty-state" role="status">
-        <span id="cloud-empty-text">读取中…</span>
-        <button class="btn btn--sm btn--flat" id="cloud-empty-add-btn" type="button" hidden>+ 添加 Key</button>
-      </div>
-      <div id="cloud-provider-cards" class="cloud-cards" hidden></div>
-      <div id="cloud-legacy-storage" hidden>
-        <span id="key-count"></span>
-        <div id="key-list"></div>
-      </div>
+      <section class="native-panel account-panel" aria-labelledby="cloud-services-title">
+        <div class="native-panel-head">
+          <h2 id="cloud-services-title">云账号 <span class="tab-count mono" id="account-count"></span></h2>
+          <button class="btn btn--sm btn--tonal" id="provider-add-btn" type="button" disabled>+ 添加账号</button>
+        </div>
+        <div id="account-tools" hidden>
+          <input type="search" class="text-input" id="account-search" aria-label="搜索账号" placeholder="账号、工作区、域名" autocomplete="off">
+          <select class="select" id="account-provider" aria-label="筛选供应商"></select>
+          <select class="select" id="account-status" aria-label="筛选账号状态">
+            <option value="">全部状态</option><option value="enabled">可用</option>
+            <option value="draining">停新</option><option value="disabled">停用</option>
+            <option value="other">需处理</option>
+          </select>
+        </div>
+        <div id="cloud-empty-state" class="cloud-empty-state" role="status">加载中…</div>
+        <div id="account-list" hidden>
+          <div class="account-grid account-columns" aria-hidden="true">
+            <span>账号 / 供应商</span><span>状态</span><span>额度</span><span>可用 Key</span><span>运行中</span><span></span>
+          </div>
+          <div id="account-rows"></div>
+        </div>
+      </section>
+      <section class="native-panel routing-panel" id="routing-panel" aria-labelledby="routing-heading" hidden>
+        <div class="native-panel-head">
+          <h2 id="routing-heading"><span>调度试算</span><button type="button" class="routing-toggle" id="routing-toggle" aria-controls="routing-content" aria-expanded="false">调度试算 <span id="routing-preview"></span></button></h2>
+          <button type="button" class="btn btn--sm btn--text" id="routing-edit">策略</button>
+        </div>
+        <div id="routing-content">
+          <select class="select" id="routing-group" aria-label="试算群聊"></select>
+          <div id="routing-summary" class="muted small"></div>
+          <div id="routing-result" aria-live="polite"></div>
+        </div>
+      </section>
     </div>
 
     <!-- ==================== Tab 4：访问控制 ==================== -->
@@ -443,7 +463,7 @@
       </section>
     </div>
 
-    <!-- ==================== Tab 5：设置（2×2 极简卡片，无全局调度废话） ==================== -->
+    <!-- 设置 -->
     <div id="tabpanel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
       <div class="native-settings-grid">
         <section class="native-panel" aria-labelledby="capacity-heading">
@@ -614,10 +634,11 @@
       </div>
 
       <div class="form-field" id="group-policy-field">
-        <label for="group-provider-policy">指定云商</label>
+        <label for="group-provider-policy">新会话分配</label>
         <select class="select" id="group-provider-policy" name="provider_policy">
           <option value="">自动选择</option>
         </select>
+        <p class="console-warning" id="group-paid-warning" hidden>指定付费账号会绕过付费回退限制。</p>
       </div>
 
       <div class="dialog-actions">
@@ -642,31 +663,55 @@
     </form>
   </dialog>
 
-  <!-- 弹窗 4：方案 A 极简添加 Key（支持多行批量粘贴 + 图标网格选云商） -->
-  <dialog id="key-add-dialog" closedby="any" aria-labelledby="key-add-title">
-    <form id="key-add-form" class="dialog-body" novalidate>
+  <dialog id="account-detail" class="instance-detail" closedby="any" aria-labelledby="account-title">
+    <div class="instance-detail-layout">
+      <header class="instance-detail-head">
+        <div><h2 id="account-title">账号详情</h2><span id="account-subtitle" class="muted small"></span></div>
+        <button id="account-close" type="button" class="btn btn--text btn--icon" aria-label="关闭">✕</button>
+      </header>
+      <div class="instance-detail-scroll" id="account-body"></div>
+      <p class="cloud-feedback" id="account-feedback" role="status" hidden></p>
+    </div>
+  </dialog>
+
+  <dialog id="key-add-dialog" closedby="closerequest" aria-labelledby="key-add-title">
+    <form id="key-add-form" class="dialog-body">
       <div class="dialog-header">
-        <h2 id="key-add-title">添加 API Key</h2>
+        <h2 id="key-add-title">添加账号</h2>
         <button id="key-add-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
       </div>
-
       <div class="form-field" id="key-add-provider-wrap">
-        <span class="form-field-label">云商</span>
-        <div id="key-add-provider-grid" class="provider-picker-grid"></div>
+        <input id="provider-search" class="text-input" type="search" aria-label="搜索供应商" placeholder="搜索供应商" hidden>
+        <div id="key-add-provider-grid" class="provider-picker-grid" role="group" aria-label="供应商"></div>
       </div>
-
-      <div class="form-field">
-        <label for="key-add-secrets">API Key</label>
-        <textarea class="textarea-input mono" id="key-add-secrets" rows="3" placeholder="粘贴 Key，多把可换行" autocomplete="off" spellcheck="false"></textarea>
+      <div id="account-fields" class="form-stack">
+        <div class="form-field">
+          <label for="account-name">账号名称</label>
+          <input class="text-input" id="account-name" maxlength="60" autocomplete="off">
+        </div>
+        <div id="account-options" class="form-stack"></div>
+        <div class="instance-detail-grid">
+          <div class="form-field">
+            <label for="account-lane">调度分组</label>
+            <select class="select" id="account-lane"><option value="free">免费</option><option value="paid">付费</option></select>
+          </div>
+          <div class="form-field">
+            <label for="account-priority">优先级</label>
+            <input class="text-input" id="account-priority" required title="数值越小越优先" type="number" min="1" max="9999" step="1" value="50">
+          </div>
+        </div>
       </div>
-
-      <div class="form-field">
-        <label for="key-add-alias">名称</label>
-        <input class="text-input" id="key-add-alias" type="text" maxlength="40" placeholder="可选" autocomplete="off">
+      <div id="credential-fields" class="form-stack">
+        <div class="form-field">
+          <label for="key-add-secrets">API Key</label>
+          <textarea class="textarea-input mono" id="key-add-secrets" rows="3" placeholder="每行一把，支持 名称=Key" autocomplete="off" spellcheck="false"></textarea>
+        </div>
+        <div class="form-field" id="key-alias-field">
+          <label for="key-add-alias">Key 备注</label>
+          <input class="text-input" id="key-add-alias" maxlength="40" placeholder="可选" autocomplete="off">
+        </div>
       </div>
-
-      <div id="key-add-required-opts" class="form-stack" hidden></div>
-
+      <p id="key-add-feedback" class="cloud-feedback" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="key-add-cancel" class="btn btn--text" type="button">取消</button>
         <button id="key-add-submit" class="btn btn--flat" type="submit">保存</button>
@@ -674,17 +719,24 @@
     </form>
   </dialog>
 
-  <!-- 弹窗 5：云商连接设置（剥离低频端点/镜像/高级选项） -->
-  <dialog id="provider-settings-dialog" closedby="any" aria-labelledby="provider-settings-title">
-    <form id="provider-settings-form" class="dialog-body" novalidate>
+  <dialog id="routing-dialog" closedby="any" aria-labelledby="routing-title">
+    <form id="routing-form" class="dialog-body">
       <div class="dialog-header">
-        <h2 id="provider-settings-title">连接设置</h2>
-        <button id="provider-settings-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
+        <h2 id="routing-title">新会话调度</h2>
+        <button id="routing-close" type="button" class="btn btn--text btn--icon" aria-label="关闭">✕</button>
       </div>
-      <div id="provider-settings-fields" class="form-stack"></div>
+      <div class="form-field">
+        <label for="routing-strategy">默认策略</label>
+        <select class="select" id="routing-strategy">
+          <option value="free_first">免费优先</option><option value="priority">固定优先级</option>
+          <option value="round_robin">轮询</option><option value="least_loaded">最少负载</option>
+        </select>
+      </div>
+      <label class="cloud-line" for="routing-paid">允许付费账号参与自动调度<input type="checkbox" role="switch" class="native-switch" id="routing-paid"></label>
+      <p id="routing-feedback" class="cloud-feedback" role="alert" hidden></p>
       <div class="dialog-actions">
-        <button id="provider-settings-cancel" class="btn btn--text" type="button">取消</button>
-        <button id="provider-settings-save" class="btn btn--flat" type="submit">保存</button>
+        <button id="routing-cancel" type="button" class="btn btn--text">取消</button>
+        <button id="routing-save" type="submit" class="btn btn--flat">保存</button>
       </div>
     </form>
   </dialog>
@@ -697,8 +749,9 @@
         <button id="input-modal-close" class="btn btn--text btn--icon" type="button" aria-label="关闭">✕</button>
       </div>
       <div class="form-field">
-        <input class="text-input mono" id="input-modal-value" type="text" maxlength="120" autocomplete="off">
+        <input class="text-input mono" id="input-modal-value" aria-labelledby="input-modal-title" type="text" maxlength="120" autocomplete="off">
       </div>
+      <p class="cloud-feedback" id="input-feedback" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="input-modal-cancel" class="btn btn--text" type="button">取消</button>
         <button id="input-modal-submit" class="btn btn--flat" type="submit">保存</button>

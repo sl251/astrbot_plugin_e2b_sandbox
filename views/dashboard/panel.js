@@ -203,7 +203,8 @@
     || (dom.groupDialog && dom.groupDialog.open)
     || (dom.managementDialog && dom.managementDialog.open)
     || $('key-add-dialog')?.open
-    || $('provider-settings-dialog')?.open
+    || $('account-detail')?.open
+    || $('routing-dialog')?.open
     || $('input-modal')?.open
     || $('panel-config-dialog')?.open
     || $('session-detail')?.open
@@ -508,7 +509,18 @@
   }
 
   function showToast(message, kind = '') {
-    if (!dom.toast || !dom.toastText || disposed || isAnyDialogOpen()) return;
+    if (disposed) return;
+    if (isAnyDialogOpen()) {
+      const feedback = ['key-add', 'routing', 'input', 'account'].map((name) => $(name + '-feedback'))
+        .find((node) => node?.closest?.('dialog')?.open);
+      if (feedback) {
+        text(feedback, message);
+        feedback.hidden = false;
+        feedback.className = kind === 'success' ? 'cloud-feedback success' : 'cloud-feedback';
+      }
+      return;
+    }
+    if (!dom.toast || !dom.toastText) return;
     window.clearTimeout(toastTimer);
     text(dom.toastText, message);
     dom.toast.className = kind ? `toast toast--${kind}` : 'toast';
@@ -560,6 +572,7 @@
       }
     }
     if (resolved === 'groups' && snapshot) renderGroupRules();
+    if (resolved === 'keys') providerController?.simulate();
   }
 
   function setViewMode(nextMode) {
@@ -735,8 +748,8 @@
     return value;
   }
 
-  async function refresh(manual, announce = false) {
-    if (!client || disposed || document.hidden || actionBusy || isAnyDialogOpen()) return false;
+  async function refresh(manual, announce = false, afterWrite = false) {
+    if (!client || disposed || document.hidden || actionBusy || (isAnyDialogOpen() && !afterWrite)) return false;
     if (manual) failures = 0;
     stopPolling();
     cancelRead();
@@ -1558,6 +1571,8 @@
         manage,
         showToast,
         confirmManagement,
+        cancelRead,
+        refresh: () => refresh(true, false, true),
         stopPolling,
         schedulePoll,
         closeDialog: closeTopLayer,
@@ -1578,7 +1593,7 @@
   function confirmManagement(config, callback) {
     const options = typeof config === 'string' ? {message: config} : (config || {});
     const dialog = dom.managementDialog || $('management-confirm');
-    if (disposed || actionBusy || busyScopes.write || busyScopes.cloud || isAnyDialogOpen()) return;
+    if (disposed || actionBusy || busyScopes.write || busyScopes.cloud || (isAnyDialogOpen() && !options.parent?.open)) return;
     if (!dialog || typeof dialog.showModal !== 'function') {
       showToast('当前浏览器不支持原生确认框，已禁用该操作。', 'error');
       return;
@@ -1630,8 +1645,8 @@
     try {
       const value = await client.act(body);
       if (disposed) return false;
-      apply(value);
-      if (updateSnapshot) await refresh(true, false);
+      await apply(value);
+      if (updateSnapshot) await refresh(true, false, true);
       return true;
     } catch (error) {
       if (!disposed) {
@@ -1775,7 +1790,15 @@
     });
   }
 
+  function updateGroupCostWarning() {
+    const warning = $('group-paid-warning');
+    if (!warning) return;
+    const policy = $('group-provider-policy')?.value;
+    warning.hidden = !snapshot?.accounts?.some((a) => a.lane === 'paid' && policy === 'account:' + a.account_id);
+  }
+
   function syncGroupAdmissionVisibility() {
+    updateGroupCostWarning();
     const scopeSelect = $('group-scope');
     const admissionSelect = $('group-admission');
     const admissionField = $('group-admission-field');
@@ -1937,6 +1960,11 @@
       platformInput.value = platforms[0].id;
     }
 
+    const accountNames = new Map((snapshot.accounts || []).map((account) => {
+      const provider = snapshot.providers?.find((p) => p.provider_id === account.provider_id);
+      const name = window.E2BPanelProviders?.accountLabel?.(account, provider) || account.alias || account.account_id;
+      return ['account:' + account.account_id, name + (account.lane === 'paid' ? ' · 付费' : '')];
+    }));
     const policySelect = $('group-provider-policy');
     if (policySelect) {
       const cur = policySelect.value;
@@ -1950,6 +1978,11 @@
         const o = element('option', '', p.display_name || p.provider_id);
         o.value = `provider:${p.provider_id}`;
         opts.push(o);
+      });
+      accountNames.forEach((name, policy) => {
+        const item = element('option', '', '账号 · ' + name);
+        item.value = policy;
+        opts.push(item);
       });
       policySelect.replaceChildren(...opts);
       policySelect.value = opts.some((o) => o.value === cur) ? cur : '';
@@ -1989,7 +2022,7 @@
         if (rule.provider_policy) {
           const pText = rule.provider_policy.startsWith('provider:')
             ? (provNames.get(rule.provider_policy.slice(9)) || rule.provider_policy.slice(9))
-            : '指定云商';
+            : accountNames.get(rule.provider_policy) || '未找到绑定账号';
           badges.appendChild(element('span', 'chip chip--neutral', pText));
         }
         if (!badges.children.length) badges.appendChild(element('span', 'chip chip--neutral', '默认'));
@@ -2437,9 +2470,11 @@
         : [];
       const hasKeyError = Array.isArray(issues)
         && issues.some((item) => item && (item.id === 'no_keys' || item.id === 'keys_unavailable'));
-      dom.tabKeysDot.hidden = cooldownCount === 0 && !limitMismatch && !(validKeys.length > 0 && availableCount === 0) && !hasKeyError;
+      const cooling = snapshot.accounts?.some((a) => a.effective_status === 'cooldown');
+      dom.tabKeysDot.hidden = !cooling && cooldownCount === 0 && !hasKeyError && (Boolean(snapshot.accounts?.length) || !validKeys.length || availableCount > 0);
     }
 
+    if (!dom.keys) return;
     const activePeakKeys = new Set();
     const fragment = document.createDocumentFragment();
     validKeys.forEach((key) => {
@@ -2965,6 +3000,7 @@
     syncGroupSegs();
     updateGroupEffectPreview();
   });
+  $('group-provider-policy')?.addEventListener('change', updateGroupCostWarning);
   $('group-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const platform = $('group-platform') ? $('group-platform').value.trim() : '';
