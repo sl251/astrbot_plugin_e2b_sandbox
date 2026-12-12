@@ -120,6 +120,7 @@ class SandboxProvider(ABC):
     upload_dir: str = DEFAULT_UPLOAD_DIR
     min_create_interval_seconds: float = 0.0
     free_tier_summary: str = ""
+    automatic_standby: bool = False  # 允许在云端无法区分运行和待机时返回本地 idle
     default_lane: str = "one_time_credit"
     config_schema: tuple[dict, ...] = ()
 
@@ -178,7 +179,7 @@ class SandboxProvider(ABC):
         proxy: str = "",
         options: dict | None = None,
     ) -> Any:
-        """按沙箱 ID 在控制面执行暂停/休眠。"""
+        """按 ID 暂停沙箱。自动待机后端可返回 {"state": "idle"} 表示仅释放本地名额。"""
 
     @abstractmethod
     async def kill_by_id(

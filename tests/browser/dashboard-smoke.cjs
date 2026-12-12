@@ -67,6 +67,62 @@ async function shot(page, frame, name) {
   }
 }
 
+async function checkBlaxelRelease(browser) {
+  const {page, frame} = await load(browser, 'few', 'dark', 320, 900);
+  const sandboxId = 'qa-sandbox-0001';
+  let releasedAt = null;
+  // Only simulate cloud-facing actions. Keep the panel's real confirmation and refresh flow.
+  await page.route('**/snapshot', async route => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    const snap = payload.data;
+    const session = snap.sessions.find(item => item.sandbox_id === sandboxId);
+    Object.assign(session, {provider_id:'blaxel', provider_name:'Blaxel', automatic_standby:true});
+    if (releasedAt) {
+      Object.assign(session, {status:'idle', idle_at:releasedAt, can_pause:false});
+      snap.counts.running -= 1;
+      snap.counts.idle = 1;
+    }
+    await route.fulfill({response, json:payload});
+  });
+  await page.route('**/action', async route => {
+    const body = route.request().postDataJSON();
+    if (body.action !== 'pause') return route.continue();
+    assert.equal(body.expected_sandbox_id, sandboxId);
+    assert.equal(body.confirm, true);
+    assert.equal(releasedAt, null);
+    releasedAt = Date.now() / 1000;
+    await route.fulfill({json:{status:'ok', data:{action:'pause', sandbox_id:sandboxId, outcome:'idle'}}});
+  });
+  await page.reload();
+  await ready(frame);
+  await clickTab(frame, 'sessions');
+  await layout(frame, 'sessions');
+  const opener = frame.locator('.instance-link').filter({hasText:sandboxId});
+  await opener.click();
+  const release = frame.locator('#session-detail-pause');
+  assert.equal(await release.textContent(), '释放名额');
+  await release.click();
+  await frame.locator('#confirm-dialog').waitFor();
+  assert.match(await frame.locator('#confirm-title').textContent(), /释放本地名额/);
+  assert.equal(await frame.locator('#confirm-action').isDisabled(), true);
+  await frame.locator('#pause-ack').check();
+  await frame.locator('#confirm-action').click();
+  await frame.locator('#session-list').getByText('本地空闲').waitFor();
+  await frame.locator('#status-pills [data-filter="idle"]').click();
+  assert.equal(await frame.locator('.instance-link').count(), 1);
+  await opener.click();
+  assert.equal(await release.isDisabled(), true);
+  await frame.locator('#session-detail-expiry').waitFor();
+  await frame.locator('#session-detail-kill').click();
+  await frame.locator('#kill-id').waitFor();
+  assert.equal(await frame.locator('#confirm-action').isDisabled(), true);
+  await frame.locator('#cancel-action').click();
+  await frame.locator('#confirm-dialog').waitFor({state:'hidden'});
+  await page.close();
+  console.log('PASS 320px Blaxel release, idle filter, retention and cancel destroy');
+}
+
 async function main() {
   fs.mkdirSync(output, {recursive: true});
   const browser = await chromium.launch({
@@ -74,6 +130,7 @@ async function main() {
     headless: true, args: ['--disable-gpu'],
   });
   try {
+    await checkBlaxelRelease(browser);
     const scenarios = [
       ['many', 'light', 1440, 1050],
       ['few', 'dark', 820, 1050],

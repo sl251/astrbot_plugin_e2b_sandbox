@@ -2,6 +2,9 @@
 
 import re
 
+# paused 表示云端确认休眠，idle 只表示本地任务已结束、由供应商自动管理待机。
+INACTIVE_SESSION_STATES = frozenset(("paused", "idle"))
+
 DEFAULT_EXEC_TIMEOUT = 60
 DEFAULT_OUTPUT_LIMIT = 2000
 DEFAULT_PROXY = ""

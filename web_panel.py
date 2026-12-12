@@ -22,6 +22,7 @@ from .constants import (
     DEFAULT_PAUSED_RETENTION_HOURS,
     DEFAULT_QUEUE_WAIT_TIMEOUT,
     DEFAULT_SANDBOX_SCOPE,
+    INACTIVE_SESSION_STATES,
     MAX_RETURN_FILE_SIZE_MB,
     PLUGIN_NAME,
 )
@@ -44,7 +45,7 @@ PUBLIC_HEADERS = {
     "Referrer-Policy": "no-referrer",
 }
 _HEX_TOKEN = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_STATES = frozenset(("running", "paused", "starting", "unknown"))
+_SAFE_STATES = frozenset(("running", "paused", "idle", "starting", "unknown"))
 _SAFE_SCOPES = frozenset(("session", "group_member"))
 # 允许 AstrBot 自定义平台实例 ID（含中文等非空白、非冒号、非 # 字符），避免真实多平台配置被静默过滤
 _PLATFORM_ID = re.compile(r"[^\s:\x00-\x1f\x7f#]{1,80}\Z")
@@ -294,7 +295,7 @@ class WebPanel:
     def _version(self, session_id, meta):
         # 同时绑定生命周期标识、所属供应商与状态时间戳，确保沙箱恢复、换绑或重建后旧快照令牌立即失效
         fields = [session_id]
-        for name in ("provider_id", "sandbox_id", "key_id", "request_id", "status", "last_active", "paused_at"):
+        for name in ("provider_id", "sandbox_id", "key_id", "request_id", "status", "last_active", "paused_at", "idle_at"):
             value = meta.get(name)
             fields.append(value if isinstance(value, (str, int, float, type(None)))
                           and not isinstance(value, bool) else None)
@@ -356,7 +357,7 @@ class WebPanel:
             identifier: self._public_text(alias_getter(identifier), 40) if callable(alias_getter) else ""
             for identifier in order
         }
-        counts = {"total": 0, "running": 0, "paused": 0, "unknown": 0, "busy": 0}
+        counts = {"total": 0, "running": 0, "idle": 0, "paused": 0, "unknown": 0, "busy": 0}
         bound = {identifier: 0 for identifier in order}
         pending = {identifier: 0 for identifier in order}
         sessions = []
@@ -401,7 +402,7 @@ class WebPanel:
                 else:
                     pending[owner] += 1
             counts["total"] += 1
-            counts[state if state in ("running", "paused") else "unknown"] += 1
+            counts[state if state in ("running", "paused", "idle") else "unknown"] += 1
             counts["busy"] += int(busy)
             blocked = ("busy" if busy else "owner_missing" if not owner_known
                        else "ambiguous_target" if ambiguous
@@ -409,9 +410,11 @@ class WebPanel:
                        else "stopping" if not allowed else "")
             provider_id = plugin._session_provider_id(meta) if hasattr(plugin, "_session_provider_id") else "e2b"
             account_id = self._public_text(meta.get("account_id") or "", 64)
+            automatic_standby = False
             provider_name = provider_id
             try:
                 prov_obj = plugin._get_provider(provider_id)
+                automatic_standby = bool(getattr(prov_obj, "automatic_standby", False))
                 provider_name = prov_obj.display_name
                 if hasattr(plugin, "_session_pause_mode"):
                     supports_pause = plugin._session_pause_mode(meta, provider=prov_obj) != PauseMode.NONE
@@ -443,13 +446,15 @@ class WebPanel:
                 "key_alias": aliases.get(owner, "") if isinstance(owner, str) else "",
                 "owner_known": owner_known,
                 "last_active": max(0.0, _number(meta.get("last_active"))),
+                "idle_at": max(0.0, _number(meta.get("idle_at"))),
+                "automatic_standby": automatic_standby,
                 "paused_at": max(0.0, _number(meta.get("paused_at"))),
                 "created_at": max(0.0, _number(meta.get("created_at"))),
                 "template": self._public_text(meta.get("template"), 120),
                 "pending_files": _bounded_int(len(getattr(plugin, "session_files", {}).get(session_id) or ()), 0, 0, 1000),
                 "uploaded_files": _bounded_int(len(getattr(plugin, "uploaded_session_files", {}).get(session_id) or ()), 0, 0, 1000),
                 "generated_files": _bounded_int(len(getattr(plugin, "generated_files", {}).get(session_id) or ()), 0, 0, 1000),
-                "can_pause": allowed and state != "paused" and supports_pause,
+                "can_pause": allowed and state not in INACTIVE_SESSION_STATES and supports_pause,
                 "can_kill": allowed,
                 "blocked_reason": blocked,
                 "legacy_scope": bool(
@@ -649,9 +654,9 @@ class WebPanel:
                     raise PanelError("pause_unconfirmed", "暂停尚未确认；会话记录与容量保留，请刷新后检查。", 502)
                 meta = self.plugin.sandbox_sessions.get(session_id)
                 if meta is not None and (meta.get("sandbox_id") != data["expected_sandbox_id"]
-                                         or meta.get("status") != "paused"):
+                                         or meta.get("status") not in INACTIVE_SESSION_STATES):
                     raise PanelError("pause_unconfirmed", "暂停状态尚未确认，请刷新后检查。", 502)
-                outcome = "paused" if meta is not None else "already_missing"
+                outcome = meta["status"] if meta is not None else "already_missing"
             else:
                 await self.plugin._kill_sandbox_by_id(session_id)
                 if session_id in self.plugin.sandbox_sessions:

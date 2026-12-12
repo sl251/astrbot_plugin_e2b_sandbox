@@ -22,8 +22,16 @@
 
     function closeDrawer() {
       if (!dialog?.open) return;
-      if (typeof closeDialog === 'function') closeDialog(dialog);
-      else dialog.close();
+      if (typeof closeDialog === 'function') return closeDialog(dialog);
+      dialog.close();
+    }
+
+    async function confirmFromDrawer(action) {
+      if (!current || isActionBusy() || !dialog?.open) return;
+      const session = current;
+      // 等待抽屉退出顶层，再打开确认框。关闭事件会清空 current。
+      await closeDrawer();
+      openConfirmation(session, action);
     }
 
     function providerName(session) {
@@ -118,11 +126,15 @@
       return list;
     }
 
+    function inactiveSince(session) {
+      return session.status === 'idle' ? session.idle_at : session.paused_at;
+    }
+
     function tick() {
       if (!dialog?.open || !current) return;
       const expiry = $('session-detail-expiry');
       if (!expiry) return;
-      const elapsedSeconds = Math.max(0, Date.now() / 1000 - current.paused_at);
+      const elapsedSeconds = Math.max(0, Date.now() / 1000 - inactiveSince(current));
       const remain = Math.max(0, retentionSeconds - elapsedSeconds);
       text(expiry, remain > 0 ? formatDuration(remain) : '待回收');
     }
@@ -138,13 +150,14 @@
       const parsed = parseSessionIdentity(session.session_label);
       text($('session-detail-title'), session.sandbox_id || '实例 ID 待确认');
       $('session-detail-status').replaceChildren(statusBadge(session));
-      const hasRetention = session.status === 'paused'
-        && Number.isFinite(session.paused_at) && session.paused_at > 0 && retentionSeconds > 0;
+      const since = inactiveSince(session);
+      const hasRetention = (session.status === 'paused' || session.status === 'idle')
+        && Number.isFinite(since) && since > 0 && retentionSeconds > 0;
       const lifecycle = makeDetails([
         ['最近活跃', formatLocalTime(session.last_active), 'mono'],
         ['创建时间', formatLocalTime(session.created_at), 'mono'],
-        ['休眠时间', formatLocalTime(session.paused_at), 'mono'],
-        ['近 7 天计费', runtimeLabel(session), 'mono'],
+        [session.status === 'idle' ? '空闲起始' : '休眠时间', formatLocalTime(since), 'mono'],
+        [session.automatic_standby ? '近 7 天占用' : '近 7 天计费', runtimeLabel(session), 'mono'],
       ]);
       if (hasRetention) {
         const field = element('div', 'instance-detail-field');
@@ -166,6 +179,7 @@
         ['生成产物', displayNumber(session.generated_files), 'mono'],
       ]));
       $('session-detail-copy').disabled = !session.sandbox_id;
+      text($('session-detail-pause'), session.automatic_standby ? '释放名额' : '休眠');
       $('session-detail-pause').disabled = isActionBusy() || session.can_pause !== true || session.owner_known === false;
       $('session-detail-kill').disabled = isActionBusy() || session.can_kill !== true || session.owner_known === false;
       const reason = blockedReason(session);
@@ -272,8 +286,8 @@
 
     $('session-detail-close')?.addEventListener('click', destroy);
     $('session-detail-copy')?.addEventListener('click', () => current && copySandboxId(current.sandbox_id));
-    $('session-detail-pause')?.addEventListener('click', () => current && openConfirmation(current, 'pause'));
-    $('session-detail-kill')?.addEventListener('click', () => current && openConfirmation(current, 'kill'));
+    $('session-detail-pause')?.addEventListener('click', () => { void confirmFromDrawer('pause'); });
+    $('session-detail-kill')?.addEventListener('click', () => { void confirmFromDrawer('kill'); });
     $('session-detail-history-prev')?.addEventListener('click', () => { void loadHistory(Math.max(historyPage - 1, 0)); });
     $('session-detail-history-next')?.addEventListener('click', () => { void loadHistory(historyPage + 1); });
     $('session-detail-history-retry')?.addEventListener('click', () => { void loadHistory(historyPage); });

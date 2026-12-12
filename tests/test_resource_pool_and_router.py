@@ -9,7 +9,7 @@ import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from helpers import Event, FakeSDK, Query, State, TestDirectory, load_main
 
@@ -406,6 +406,167 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(field, status)
             self.assertNotIn("fake_fs", status)
 
+    def _blaxel_fixture(self):
+        plugin = self.plugin
+        plugin._start_maintenance = lambda: None
+        account = plugin._resource_pool.save_account(
+            provider_id="blaxel", alias="Test", options={"workspace": "demo"}, api_key="fake_blaxel",
+        )
+        boxes = {}
+
+        async def request(method, path, **kwargs):
+            if (method, path) == ("POST", "/process"):
+                return {"exitCode": 0}
+            if path == "/sandboxes":
+                if method == "GET":
+                    return list(boxes.values())
+                meta = kwargs["body"]["metadata"]
+                boxes[meta["name"]] = {"metadata": meta, "status": "DEPLOYED"}
+                return boxes[meta["name"]]
+            return boxes[path.split("/")[-1]]
+
+        provider = plugin._get_provider("blaxel")
+        provider._request_json = AsyncMock(side_effect=request)
+        provider._request_bytes = AsyncMock(return_value=b"")
+        return account, boxes, provider
+
+    async def test_blaxel_releases_three_stale_slots_and_wakes_waiting_e2b_session(self):
+        plugin = self.plugin
+        account, boxes, provider = self._blaxel_fixture()
+        plugin.config["queue_wait_timeout"] = 2
+        for i in range(3):
+            sid, vm = f"test:friend:stale{i}", f"bx-{i}"
+            boxes[vm] = {"metadata": {"name": vm}, "status": "DEPLOYED"}
+            plugin._update_sandbox_session(
+                sid, vm, provider_id="blaxel", account_id=account["account_id"],
+                key_id=account["credentials"][0]["fingerprint"], status="unknown",
+            )
+            await plugin._capacity.acquire(sid)
+        self.assertEqual(len(plugin._capacity.occupied), 3)
+        task = asyncio.create_task(plugin.create_session_sandbox(Event("next")))
+        for _ in range(100):
+            if plugin._capacity.waiting:
+                break
+            await asyncio.sleep(0.001)
+        self.assertEqual(plugin._capacity.waiting, 1)
+        await plugin._maintain_sessions()
+        self.assertIn("Created sandbox", await task)
+        self.assertEqual(FakeSDK.create_count, 1)
+        self.assertEqual(plugin._capacity.occupied, {"test:friend:next"})
+        for _ in range(2):
+            await plugin._maintain_sessions()
+        self.assertEqual(provider._request_json.await_count, 3)
+        snapshot = plugin._web_panel.snapshot()
+        self.assertEqual(snapshot["counts"]["idle"], 3)
+        self.assertEqual(snapshot["counts"]["unknown"], 0)
+        self.assertEqual(snapshot["counts"]["paused"], 0)
+        bx = next(p for p in snapshot["providers"] if p["provider_id"] == "blaxel")
+        self.assertEqual((bx["active_sandboxes"], bx["idle_sandboxes"]), (0, 3))
+        acc = next(a for a in snapshot["accounts"] if a["account_id"] == account["account_id"])
+        self.assertEqual(acc["credentials"][0]["running_sessions"], 0)
+        self.assertEqual(acc["bound_sessions"], 3)
+        selected = plugin._router.simulate(
+            group_policy="account:" + account["account_id"], sandbox_sessions=plugin.sandbox_sessions,
+        )["selected"]
+        self.assertEqual(selected["active_load"], 0)
+
+    async def test_blaxel_idle_status_resume_and_manual_release(self):
+        plugin = self.plugin
+        _, boxes, provider = self._blaxel_fixture()
+        plugin.config.update(default_provider="blaxel", allow_keep_running=True)
+        event = Event("blaxel")
+        sid = plugin._get_session_id(event)
+        plugin._execute_python_code = AsyncMock(return_value=ExecutionResult(text="42"))
+        plugin._snapshot_sandbox_files = AsyncMock(return_value={})
+        plugin._handle_generated_files = AsyncMock(return_value=[])
+        msg = await plugin.run_python_code(event, "print(42)")
+        self.assertIn("Local slot released", msg)
+        self.assertNotIn("auto-paused", msg)
+        meta = plugin.sandbox_sessions[sid]
+        vm, since = meta["sandbox_id"], meta["idle_at"]
+        self.assertEqual(meta["status"], "idle")
+        self.assertNotIn("paused_at", meta)
+        self.assertFalse(plugin._capacity.occupied)
+        self.assertNotIn(sid, plugin._active_account_runs)
+        self.assertEqual(plugin._usage.db.execute("SELECT COUNT(*) FROM running").fetchone()[0], 0)
+        self.assertIn("Status: idle", await plugin.get_session_sandbox_status(event))
+        self.assertIn("Local slot released", await plugin.pause_session_sandbox(event))
+        self.assertEqual(meta["idle_at"], since)
+        self.assertFalse(plugin._capacity.occupied)
+        findings, *_ = await plugin._web_panel._cloud.scan()
+        self.assertFalse(findings)
+        self.assertEqual(len(boxes), 1)
+
+        self.assertIn("kept running", await plugin.run_python_code(event, "print(43)", auto_pause=False))
+        self.assertEqual(plugin.sandbox_sessions[sid]["sandbox_id"], vm)
+        self.assertIn("Status: running", await plugin.get_session_sandbox_status(event))
+        self.assertIn(sid, plugin._capacity.occupied)
+        self.assertIn(sid, plugin._active_account_runs)
+        self.assertNotIn("idle_at", plugin.sandbox_sessions[sid])
+        panel = plugin._web_panel
+        row = panel.snapshot()["sessions"][0]
+        self.assertTrue(row["automatic_standby"] and row["can_pause"])
+        result = await panel._perform(sid, {
+            "action": "pause", "session_ref": row["session_ref"], "expected_sandbox_id": vm,
+            "expected_version": row["version"], "confirm": True,
+        })
+        self.assertEqual(result["outcome"], "idle")
+        self.assertFalse(panel.snapshot()["sessions"][0]["can_pause"])
+        self.assertFalse(plugin._capacity.occupied)
+        self.assertIn("Connected to existing sandbox", await plugin.resume_session_sandbox(event))
+        self.assertIn(sid, plugin._capacity.occupied)
+        plugin.sandbox_sessions[sid]["last_active"] -= 120
+        await plugin._maintain_sessions()
+        self.assertFalse(plugin._capacity.occupied)
+        provider._request_bytes.assert_not_awaited()
+
+    async def test_blaxel_inventory_recovers_deployed_instance_without_leaking_slot(self):
+        plugin = self.plugin
+        self._blaxel_fixture()
+        plugin.config["default_provider"] = "blaxel"
+        event = Event("recovery")
+        sid = plugin._get_session_id(event)
+        await plugin.create_session_sandbox(event)
+        meta = plugin.sandbox_sessions[sid]
+        vm = meta["sandbox_id"]
+        meta.update(sandbox_id="", status="unknown")
+        cloud = plugin._web_panel._cloud
+        findings, *_ = await cloud.scan()
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0][0], "unconfirmed")
+        self.assertEqual(findings[0][3:5], (vm, "deployed"))
+        await cloud.repair(findings[0])
+        self.assertEqual((meta["sandbox_id"], meta["status"]), (vm, "idle"))
+        self.assertFalse(plugin._capacity.occupied)
+
+    async def test_blaxel_idle_survives_reload_and_expires_once(self):
+        plugin = self.plugin
+        _, _, provider = self._blaxel_fixture()
+        plugin.config["default_provider"] = "blaxel"
+        event = Event("retention")
+        sid = plugin._get_session_id(event)
+        await plugin.create_session_sandbox(event)
+        await plugin.pause_session_sandbox(event)
+        meta = plugin.sandbox_sessions[sid]
+        since = meta["idle_at"] = time.time() - 13 * 3600
+        plugin._save_sandbox_sessions()
+        await plugin.terminate()
+        self.plugin = main.Main(plugin.context, plugin.config)
+        reloaded = self.plugin
+        reloaded._providers.register(provider)
+        reloaded._start_maintenance = lambda: None
+        self.assertFalse(reloaded._capacity.occupied)
+        self.assertEqual(reloaded.sandbox_sessions[sid]["idle_at"], since)
+        paused = CloudSandboxInfo(sandbox_id=meta["sandbox_id"], provider_id="blaxel", state="paused")
+        await reloaded._apply_cloud_state(sid, paused)
+        self.assertEqual(reloaded.sandbox_sessions[sid]["paused_at"], since)
+        await reloaded._refresh_session_state(sid)
+        self.assertEqual(reloaded.sandbox_sessions[sid]["idle_at"], since)
+        await reloaded._maintain_sessions()
+        self.assertNotIn(sid, reloaded.sandbox_sessions)
+        provider._request_bytes.assert_awaited_once()
+        self.assertEqual(provider._request_bytes.await_args.args[0], "DELETE")
+
     async def test_blaxel_pending_scale_to_zero_retains_slot_until_confirmed(self):
         plugin = self.plugin
         acc = plugin._resource_pool.save_account(provider_id="blaxel", alias="test", api_key="fake_bx")
@@ -416,6 +577,10 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
         )
         await plugin._capacity.acquire(sid)
         provider = plugin._get_provider("blaxel")
+        with patch.object(provider, "get_info", side_effect=TimeoutError), patch.object(plugin, "_stop_runtime") as stop:
+            self.assertFalse(await plugin._pause_session_safely(sid))
+            self.assertIn(sid, plugin._capacity.occupied)
+            stop.assert_not_called()
         info = CloudSandboxInfo(sandbox_id="bx-1", provider_id="blaxel", state="running")
         with patch.object(provider, "get_info", return_value=info), patch.object(plugin, "_stop_runtime") as stop:
             self.assertFalse(await plugin._pause_session_safely(sid))

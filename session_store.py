@@ -51,7 +51,7 @@ class SessionStoreMixin:
                         raise ValueError("Invalid session identity or status.")
                 if not (meta.get("sandbox_id") or meta.get("request_id")):
                     raise ValueError("Session has no recoverable identity.")
-                for name in ("last_active", "paused_at", "created_at"):
+                for name in ("last_active", "paused_at", "idle_at", "created_at"):
                     value = meta.get(name)
                     if name in meta and (isinstance(value, bool)
                             or not isinstance(value, (int, float))

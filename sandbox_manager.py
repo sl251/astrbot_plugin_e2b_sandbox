@@ -22,6 +22,7 @@ from .constants import (
     DEFAULT_QUEUE_WAIT_TIMEOUT,
     DEFAULT_SANDBOX_TIMEOUT,
     DEFAULT_SESSION_RETENTION_HOURS,
+    INACTIVE_SESSION_STATES,
     PLUGIN_NAME,
     SANDBOX_API_TIMEOUT,
 )
@@ -161,7 +162,7 @@ class SandboxManagerMixin:
             limited = set()
             logger.warning("[E2B] Could not check running sandbox limits.")
         for session_id, meta in sessions:
-            if meta.get("status") == "paused":
+            if meta.get("status") in INACTIVE_SESSION_STATES:
                 continue
             lock = self._get_session_lock(session_id)
             if lock.locked() or self._has_pending_cleanup(session_id):
@@ -218,12 +219,18 @@ class SandboxManagerMixin:
     def _api_error_status(self, exc, provider_id=None):
         return self._get_provider(provider_id).api_error_status(exc)
 
+    @staticmethod
+    def _inactive_since(meta):
+        field = "idle_at" if meta.get("status") == "idle" else "paused_at"
+        return meta.get(field, meta.get("last_active", 0))
+
     async def _pause_session_safely(self, session_id, sandbox=None):
+        """成功表示名额已释放。自动待机实例的 idle 不能当作云端已暂停。"""
         meta = self.sandbox_sessions.get(session_id)
         if not meta:
             return True
-        if meta.get("status") == "paused":
-            self._stop_runtime(session_id, meta.get("paused_at"))
+        if meta.get("status") in INACTIVE_SESSION_STATES:
+            self._stop_runtime(session_id, self._inactive_since(meta) or None)
             await self._capacity.release(session_id)
             return True
         provider = self._get_provider(self._session_provider_id(meta))
@@ -237,7 +244,7 @@ class SandboxManagerMixin:
                 provider = self._get_provider(self._session_provider_id(meta))
             if sandbox is None:
                 opts = self._sdk_options(session_id=session_id)
-                await invoke_provider_method(
+                result = await invoke_provider_method(
                     provider.pause_by_id,
                     api_key=opts["api_key"],
                     sandbox_id=meta["sandbox_id"],
@@ -245,10 +252,19 @@ class SandboxManagerMixin:
                     options=opts.get("options") or {},
                 )
             else:
-                await asyncio.wait_for(self._pause_sandbox(sandbox, provider_id=provider.provider_id), SANDBOX_API_TIMEOUT)
-            meta["status"] = "paused"
-            meta["paused_at"] = time.time()
-            self._stop_runtime(session_id, meta["paused_at"])
+                result = await asyncio.wait_for(
+                    self._pause_sandbox(sandbox, provider_id=provider.provider_id), SANDBOX_API_TIMEOUT,
+                )
+            state = "paused"
+            if getattr(provider, "automatic_standby", False):
+                state = result.get("state") if isinstance(result, dict) else None
+                if state not in INACTIVE_SESSION_STATES:
+                    raise RuntimeError("Provider did not confirm release of the local slot.")
+            now = time.time()
+            meta["status"] = state
+            meta.pop("paused_at" if state == "idle" else "idle_at", None)
+            meta[f"{state}_at"] = now
+            self._stop_runtime(session_id, now)
             self._save_sandbox_sessions()
             await self._capacity.release(session_id)
             limit = int(FREE_TIER_PRESETS.get(provider.provider_id, {}).get("saved_vm_limit") or 0)
@@ -408,18 +424,25 @@ class SandboxManagerMixin:
         if not meta.get("sandbox_id"):
             meta["sandbox_id"] = str(info.sandbox_id)
         state = getattr(info.state, "value", info.state)
-        meta["status"] = state if state in ("running", "paused") else "unknown"
-        if state == "paused":
-            meta.setdefault("paused_at", time.time())
-        else:
-            meta.pop("paused_at", None)
+        provider = self._get_provider(self._session_provider_id(meta))
+        if state == "deployed" and getattr(provider, "automatic_standby", False):
+            # 单纯查询状态不能唤醒已释放的会话，也不能提前释放刻意保持运行的会话。
+            state = "running" if meta.get("status") == "running" else "idle"
+        elif state not in ("running", "paused"):
+            state = "unknown"
+        meta["status"] = state
+        # 状态核对可能让「本地空闲」和「已休眠」互转，保留期只计算一次。
+        since = meta.pop("idle_at", None) or meta.get("paused_at")
+        meta.pop("paused_at", None)
+        if state in INACTIVE_SESSION_STATES:
+            meta[f"{state}_at"] = since or time.time()
         if self._save_sandbox_sessions() is False and require_persist:
             meta.clear()
             meta.update(previous)
             raise RuntimeError("Cannot persist reconciled sandbox state.")
 
-        if state == "paused":
-            self._stop_runtime(session_id, meta["paused_at"])
+        if state in INACTIVE_SESSION_STATES:
+            self._stop_runtime(session_id, self._inactive_since(meta))
             await self._capacity.release(session_id)
             return
         # 未识别的云端状态继续保留运行名额。
@@ -448,10 +471,8 @@ class SandboxManagerMixin:
                 session_id not in self.sandbox_sessions
                 and self.session_last_access.get(session_id, 0) < cutoff
             ) or (
-                self.sandbox_sessions.get(session_id, {}).get("status") == "paused"
-                and self.sandbox_sessions[session_id].get(
-                    "paused_at", self.sandbox_sessions[session_id].get("last_active", 0)
-                ) < paused_cutoff
+                self.sandbox_sessions.get(session_id, {}).get("status") in INACTIVE_SESSION_STATES
+                and self._inactive_since(self.sandbox_sessions[session_id]) < paused_cutoff
             )
         }
 
@@ -576,7 +597,7 @@ class SandboxManagerMixin:
                 if self.sandbox_sessions.get(session_id) is not sandbox_meta:
                     self.sandbox_sessions[session_id] = sandbox_meta
                     self._save_sandbox_sessions()
-                if sandbox_meta.get("status") == "paused":
+                if sandbox_meta.get("status") in INACTIVE_SESSION_STATES:
                     await self._capacity.release(session_id)
                 raise
             sandbox = None
@@ -603,7 +624,7 @@ class SandboxManagerMixin:
                 if self._is_sandbox_not_found(exc, provider_id=provider_id):
                     self._delete_sandbox_session(session_id)
                     await self._capacity.release(session_id)
-                elif sandbox is None and sandbox_meta.get("status") == "paused" and self._is_activation_rejected(exc, provider_id=provider_id):
+                elif sandbox is None and sandbox_meta.get("status") in INACTIVE_SESSION_STATES and self._is_activation_rejected(exc, provider_id=provider_id):
                     # 云端明确拒绝重连并未唤醒已暂停虚拟机，恢复原有暂停记录并释放槽位
                     self.sandbox_sessions[session_id] = sandbox_meta
                     self._save_sandbox_sessions()

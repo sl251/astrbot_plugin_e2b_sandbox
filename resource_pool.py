@@ -10,6 +10,7 @@ import time
 import uuid
 
 from .api_keys import ApiKeyPool, KeyInCooldownError, _parse_key_entry
+from .constants import INACTIVE_SESSION_STATES
 from .utils import config_get, resolve_billing_rate
 
 LEGACY_E2B_ACCOUNT_ID = "e2b_legacy"
@@ -377,7 +378,7 @@ class ResourcePool:
         for meta in sandbox_sessions.values():
             if not isinstance(meta, dict):
                 continue
-            if meta.get("status") == "paused":
+            if meta.get("status") in INACTIVE_SESSION_STATES:
                 acc_id = str(meta.get("account_id") or "")
                 pid = str(meta.get("provider_id") or "e2b")
                 key = acc_id or f"provider:{pid}"
@@ -550,7 +551,7 @@ class ResourcePool:
                 if kid:
                     ckey = f"{acc_id}:{kid}" if acc_id else kid
                     bound_by_cred[ckey] = bound_by_cred.get(ckey, 0) + 1
-                    if meta.get("status") != "paused":
+                    if meta.get("status") not in INACTIVE_SESSION_STATES:
                         running_by_cred[ckey] = running_by_cred.get(ckey, 0) + 1
 
         items = []
@@ -621,13 +622,16 @@ class ResourcePool:
             by_provider.setdefault(acc["provider_id"], []).append(acc)
 
         running_counts: dict[str, int] = {}
+        idle_counts: dict[str, int] = {}
         paused_counts: dict[str, int] = {}
         if isinstance(sandbox_sessions, dict):
             for meta in sandbox_sessions.values():
                 if not isinstance(meta, dict):
                     continue
                 pid = str(meta.get("provider_id") or "e2b")
-                if meta.get("status") == "paused":
+                if meta.get("status") == "idle":
+                    idle_counts[pid] = idle_counts.get(pid, 0) + 1
+                elif meta.get("status") == "paused":
                     paused_counts[pid] = paused_counts.get(pid, 0) + 1
                 else:
                     running_counts[pid] = running_counts.get(pid, 0) + 1
@@ -646,6 +650,7 @@ class ResourcePool:
                         1 for a in accs if a["effective_status"] == "enabled"
                     ),
                     "active_sandboxes": running_counts.get(pid, 0),
+                    "idle_sandboxes": idle_counts.get(pid, 0),
                     "paused_sandboxes": paused_counts.get(pid, 0),
                     "saved_vm_limit": int(preset.get("saved_vm_limit") or 0),
                     "free_tier_hint": preset.get("label") or desc.get("free_tier_summary") or "",

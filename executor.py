@@ -279,11 +279,13 @@ class ExecutorMixin:
                 if handle.capabilities.pause_mode == PauseMode.NONE:
                     pause_summary = "Provider does not support pause; sandbox kept running until idle cleanup or kill."
                 elif auto_pause:
-                    paused = await self._finish_pause(session_id, sandbox)
-                    pause_summary = (
-                        "Sandbox auto-paused."
-                        if paused else "Pause unconfirmed; the running slot is retained and cleanup will retry."
-                    )
+                    released = await self._finish_pause(session_id, sandbox)
+                    if not released:
+                        pause_summary = "Pause unconfirmed; the running slot is retained and cleanup will retry."
+                    elif self.sandbox_sessions.get(session_id, {}).get("status") == "idle":
+                        pause_summary = "Local slot released. The provider manages standby. Cloud activity is unconfirmed."
+                    else:
+                        pause_summary = "Sandbox auto-paused."
 
                 result_text = "\n\n".join(part for part in llm_feedback if part).strip()
                 if not result_text:

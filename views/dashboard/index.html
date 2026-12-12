@@ -272,12 +272,14 @@
           <div class="seg-group" id="status-pills" role="group" aria-label="按状态筛选">
             <button class="seg-btn is-active" type="button" data-filter="all" aria-pressed="true">全部</button>
             <button class="seg-btn" type="button" data-filter="running" aria-pressed="false">运行中</button>
+            <button class="seg-btn" type="button" data-filter="idle" aria-pressed="false">空闲</button>
             <button class="seg-btn" type="button" data-filter="paused" aria-pressed="false">已休眠</button>
             <button class="seg-btn" type="button" data-filter="pending" aria-pressed="false">待确认</button>
           </div>
           <select id="status-filter" class="sr-only" aria-label="按状态筛选">
             <option value="all">全部</option>
             <option value="running">运行中</option>
+            <option value="idle">本地空闲</option>
             <option value="paused">已休眠</option>
             <option value="starting">唤醒中</option>
             <option value="unknown">待确认</option>
@@ -555,7 +557,7 @@
 
       <label class="dialog-check" id="pause-ack-label" for="pause-ack">
         <input id="pause-ack" type="checkbox">
-        <span>确认休眠</span>
+        <span id="pause-ack-text">确认休眠</span>
       </label>
 
       <div class="dialog-field" id="kill-input-label" hidden>

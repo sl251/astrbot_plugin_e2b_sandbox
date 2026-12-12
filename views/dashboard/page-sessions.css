@@ -63,6 +63,7 @@
 .instance-status-text { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12.5px; }
 .instance-status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--unknown); flex: 0 0 7px; }
 .instance-status-dot[data-state="running"] { background: var(--running); animation: pulse-dot 2.2s ease-in-out infinite; }
+.instance-status-dot[data-state="idle"] { background: var(--primary); }
 .instance-status-dot[data-state="paused"] { background: var(--paused); }
 .instance-status-dot[data-state="starting"] { background: var(--primary); animation: pulse-dot 1.5s ease-in-out infinite; }
 .instance-status-dot[data-state="unknown"] { background: var(--unknown); }
@@ -163,6 +164,7 @@ dialog.instance-detail {
 }
 @media (max-width: 520px) {
   dialog.instance-detail { width: 100vw; border-radius: 0; border-inline-start: 0; }
+  .instances-toolbar .seg-btn { padding-inline: 6px; }
   .instances-toolbar .search-field { flex-basis: 100%; }
   .instances-toolbar .select { flex: 1 1 92px; max-width: none; }
 }

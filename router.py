@@ -3,6 +3,7 @@
 import copy
 import time
 
+from .constants import INACTIVE_SESSION_STATES
 from .utils import config_get
 
 ROUTING_STRATEGIES = ("free_first", "priority", "round_robin", "least_loaded")
@@ -64,7 +65,7 @@ class SandboxRouter:
         for meta in sandbox_sessions.values():
             if not isinstance(meta, dict):
                 continue
-            if meta.get("status") != "paused":
+            if meta.get("status") not in INACTIVE_SESSION_STATES:
                 acc_id = str(meta.get("account_id") or "")
                 if not acc_id and meta.get("provider_id") in (None, "", "e2b"):
                     acc_id = "e2b_legacy"

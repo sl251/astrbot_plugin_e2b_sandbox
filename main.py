@@ -15,6 +15,7 @@ from .constants import (
     DEFAULT_SANDBOX_TIMEOUT,
     DEFAULT_UPLOAD_DIR,
     DEFAULT_WORK_DIR,
+    INACTIVE_SESSION_STATES,
     MAX_SESSION_FILE_COUNT,
     PLUGIN_NAME as PLUGIN_NAME,
 )
@@ -122,7 +123,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             self._capacity = RuntimeCapacity(
                 occupied=(
                     session_id for session_id, meta in self.sandbox_sessions.items()
-                    if meta.get("status") != "paused"
+                    if meta.get("status") not in INACTIVE_SESSION_STATES
                 )
             )
             self._creation_lock = asyncio.Lock()
@@ -422,6 +423,11 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 return "Error: Pause could not be confirmed. The slot is retained and cleanup will retry."
             if session_id not in self.sandbox_sessions:
                 return "Sandbox no longer exists; its local record was removed."
+            if sandbox_meta.get("status") == "idle":
+                return (
+                    f"Sandbox ID: {sandbox_meta['sandbox_id']}\n"
+                    "Local slot released. The provider manages standby. Cloud pause and billing are unconfirmed."
+                )
             mode = self._session_pause_mode(sandbox_meta, provider=provider)
             detail = (
                 "Disk is preserved. In-memory variables may be lost."
@@ -465,6 +471,9 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
 
         work_dir, upload_dir = self._session_work_dirs(session_id)
         pause_mode = self._session_pause_mode(sandbox_meta)
+        status = sandbox_meta.get("status", "unknown")
+        if status == "idle":
+            status = "idle (local slot released, provider-managed standby, cloud activity unconfirmed)"
         last_active = sandbox_meta.get("last_active", 0)
         last_active_text = (
             time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_active))
@@ -476,7 +485,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
             f"Provider: {self._session_provider_id(sandbox_meta)}\n"
             f"Work directory: {work_dir}\nUpload directory: {upload_dir}\n"
             f"Pause mode: {pause_mode.value}\n"
-            f"Status: {sandbox_meta.get('status', 'unknown')}\n"
+            f"Status: {status}\n"
             f"Template: {sandbox_meta.get('template') or '(default)'}\n"
             f"Last active: {last_active_text}"
         )

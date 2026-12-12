@@ -179,6 +179,7 @@ class BlaxelProvider(SandboxProvider):
     api_version = "1"
     work_dir = DEFAULT_BLAXEL_WORK_DIR
     upload_dir = DEFAULT_BLAXEL_UPLOAD_DIR
+    automatic_standby = True
     min_create_interval_seconds = 0.0
     free_tier_summary = "$200 免费赠金免绑卡 · 自动缩容零费用待机（25ms 恢复）"
     default_lane = "one_time_credit"
@@ -402,7 +403,10 @@ class BlaxelProvider(SandboxProvider):
     @staticmethod
     def _map_state(raw_status: str) -> str:
         status = str(raw_status or "").strip().upper()
-        if status in ("DEPLOYING", "DEPLOYED", "RUNNING", "ACTIVE"):
+        # Blaxel 控制面在运行和自动待机时均返回 DEPLOYED，不能据此推断计费状态。
+        if status == "DEPLOYED":
+            return "deployed"
+        if status in ("DEPLOYING", "RUNNING", "ACTIVE"):
             return "running"
         if status in ("ARCHIVED", "PAUSED", "SLEEPING", "STANDBY", "STOPPED"):
             return "paused"
@@ -525,12 +529,14 @@ class BlaxelProvider(SandboxProvider):
         proxy: str = "",
         options: dict | None = None,
     ):
-        # 自动缩容没有同步暂停确认。仅当控制面确认休眠后才允许释放运行名额。
+        # 仅在本地操作结束后调用。核实实例仍在，待机由 Blaxel 自行管理。
         info = await self.get_info(
             api_key=api_key, sandbox_id=sandbox_id, proxy=proxy, options=options,
         )
         if info is None:
             raise BlaxelAPIError(404, f"404: Sandbox {sandbox_id} not found")
+        if info.state == "deployed":
+            return {"sandbox_id": sandbox_id, "state": "idle", "mode": "scale_to_zero"}
         if info.state != "paused":
             raise RuntimeError("Blaxel scale-to-zero has not been confirmed yet.")
         return {"sandbox_id": sandbox_id, "state": "paused", "mode": "scale_to_zero"}

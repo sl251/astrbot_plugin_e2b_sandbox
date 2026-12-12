@@ -55,8 +55,10 @@ class CloudCheck:
                 and _REQUEST_ID.fullmatch(request_id) is not None)
 
     @staticmethod
-    def _state(info):
+    def _state(info, provider):
         value = getattr(info.state, "value", info.state)
+        if value == "deployed" and getattr(provider, "automatic_standby", False):
+            return value
         return value if value in ("running", "paused") else "unknown"
 
     def _matches(self, info, meta, provider_id=None):
@@ -171,9 +173,9 @@ class CloudCheck:
                 boxes, complete = pair_entry
                 matching = [box for box in boxes.values() if self._matches(box, meta, provider_id=provider_id)]
                 if (complete and len(matching) == 1 and matching[0].sandbox_id not in bound_ids
-                        and self._state(matching[0]) in ("paused", "running")):
+                        and self._state(matching[0], provider) != "unknown"):
                     box = matching[0]
-                    return ("unconfirmed", session, key, box.sandbox_id, self._state(box), meta)
+                    return ("unconfirmed", session, key, box.sandbox_id, self._state(box, provider), meta)
                 created_at = meta.get("created_at", 0)
                 if (complete and not matching and meta.get("request_id")
                         and isinstance(created_at, (int, float)) and created_at > 0
@@ -204,9 +206,12 @@ class CloudCheck:
                 return ("expired", session, key, sandbox_id, "", meta)
             if meta.get("request_id") and not self._matches(info, meta, provider_id=provider_id):
                 return ("unverified", session, key, sandbox_id, "", None)
-            state = self._state(info)
+            state = self._state(info, provider)
             if state == "unknown":
                 return ("unverified", session, key, sandbox_id, state, None)
+            # DEPLOYED 只能核实实例仍存在，不能与本地执行或空闲状态作比较。
+            if state == "deployed":
+                return None
             if state != meta.get("status"):
                 return ("mismatch", session, key, sandbox_id, state, meta)
             return None
@@ -218,7 +223,7 @@ class CloudCheck:
         for pid, acc_id, key, boxes, _, _ in inventories:
             provider = plugin._get_provider(pid)
             for sandbox_id, info in boxes.items():
-                if sandbox_id in bound_ids or (pid, sandbox_id) in seen or not self._owned(info, provider_id=pid) or self._state(info) == "unknown":
+                if sandbox_id in bound_ids or (pid, sandbox_id) in seen or not self._owned(info, provider_id=pid) or self._state(info, provider) == "unknown":
                     continue
                 norm_meta = provider.normalize_metadata(getattr(info, "metadata", None))
                 request = norm_meta.get("request_id", "")
@@ -228,7 +233,7 @@ class CloudCheck:
                 eff_pid = getattr(info, "provider_id", pid) or pid
                 self._orphan_providers[(key, sandbox_id)] = eff_pid
                 self._orphan_accounts[(key, sandbox_id)] = acc_id
-                findings.append(("orphan", "", key, sandbox_id, self._state(info), request))
+                findings.append(("orphan", "", key, sandbox_id, self._state(info, provider), request))
         return (
             [row for row in findings if row is not None],
             [key for _, _, key, _, complete, reason in inventories if not complete and reason != "provider_unsupported"],
@@ -246,7 +251,7 @@ class CloudCheck:
             norm_meta = provider.normalize_metadata(getattr(info, "metadata", None)) if info is not None else {}
             if (info is None or not self._owned(info, provider_id=provider.provider_id)
                     or norm_meta.get("request_id") != provider.normalize_metadata({"request_id": target}).get("request_id")
-                    or self._state(info) != expected_state or self._is_bound(sandbox_id, target)):
+                    or self._state(info, provider) != expected_state or self._is_bound(sandbox_id, target)):
                 raise CloudTargetChanged
             opts = self.plugin._sdk_options(key_id=key, account_id=orphan_account_id, provider_id=provider.provider_id)
             await invoke_provider_method(
@@ -287,7 +292,8 @@ class CloudCheck:
                 plugin._evict_session_memory_cache(session)
                 await plugin._capacity.release(session)
                 return
-            if (info is None or self._state(info) != expected_state or expected_state not in ("running", "paused")
+            provider = plugin._get_provider(provider_id)
+            if (info is None or self._state(info, provider) != expected_state or expected_state == "unknown"
                     or (meta.get("request_id") and not self._matches(info, meta, provider_id=provider_id))):
                 raise CloudTargetChanged
             await plugin._apply_cloud_state(session, info, require_persist=True)

@@ -101,7 +101,9 @@ pip install 'e2b-code-interpreter>=2.3.0,<3.0.0'
 | `e2b`（默认） | 原生 Code Interpreter | 随 SDK 能力提供 |
 | `freestyle` | MicroVM 内的常驻 Python Worker | 支持，已保存实例可按上限清理 |
 | `e2b_compatible` | 原生 Code Interpreter 或常驻 Python Worker | 按端点与账号能力配置，包含 Novita 预设和自定义端点 |
-| `blaxel` | MicroVM 内的常驻 Python Worker | 等待自动缩容确认，未确认时保留运行名额 |
+| `blaxel` | MicroVM 内的常驻 Python Worker | 由云端自动待机，任务结束后释放插件名额 |
+
+Blaxel 的[控制面状态](https://docs.blaxel.ai/knowledge-base/configuration-and-operation/understanding-sandbox-active-vs-standby-states-and-billing)在运行和待机时均为 `DEPLOYED`。面板中的「本地空闲」表示插件已释放并发名额，云端活动和费用请以 Blaxel 控制台为准。再次执行时会重新申请名额并复用原实例。
 
 - 新会话可按免费优先、固定优先级、轮询或最少负载调度。付费账号自动回退默认关闭
 - 在「访问控制」为群聊指定供应商或账号，在「云服务」试算新会话分配结果。直接指定付费账号时，即使关闭付费回退也可能使用该账号
@@ -135,7 +137,7 @@ pip install 'e2b-code-interpreter>=2.3.0,<3.0.0'
 ## 使用须知
 
 - 默认群聊使用共享沙箱（`session`），群成员之间没有文件隔离。处理个人文件时建议切换为成员独立模式（`group_member`），并注意文件会上传至实际选中的供应商
-- 默认在执行结束后请求暂停。未确认暂停时仍保留运行名额，不支持暂停的沙箱会在空闲清理时销毁。已暂停的沙箱默认保留 12 小时，请及时保存重要文件
+- 默认在执行结束后请求暂停。暂停失败时保留运行名额，不支持暂停的沙箱会在空闲清理时销毁。已休眠或本地空闲的沙箱默认保留 12 小时，请及时保存重要文件
 - 默认同时运行 3 台沙箱，单个附件上传上限 20 MB，单个回传文件上限 5 MB，可在设置中调整
 - 支持关联同一聊天中 30 分钟内发送的附件，首次测试建议使用不含隐私的数据
 - 插件对宿主机附件下载和本地文件访问设有安全限制；建议保留白名单及 AstrBot 本机执行权限限制

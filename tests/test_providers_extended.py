@@ -249,6 +249,11 @@ class BlaxelProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await handle.read_bytes("/blaxel/test.png"), sample)
 
         # pause / list_instances / get_info / kill
+        # 真实控制面无法从 DEPLOYED 区分活动和自动待机。
+        self.assertEqual((await handle.pause())["state"], "idle")
+        listed, _ = await self.provider.list_instances(api_key="my-ws:bl_secret")
+        self.assertEqual(listed[0].state, "deployed")
+        self.state["sandboxes"][handle.sandbox_id]["status"] = "RUNNING"
         with self.assertRaisesRegex(RuntimeError, "not been confirmed"):
             await handle.pause()
         self.state["sandboxes"][handle.sandbox_id]["status"] = "STANDBY"

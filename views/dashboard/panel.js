@@ -23,6 +23,8 @@
   });
   const STATUS_LABELS = Object.freeze({
     running: '运行中',
+    idle: '本地空闲',
+    deployed: '已部署',
     paused: '已休眠',
     starting: '唤醒中',
     unknown: '待确认',
@@ -2185,9 +2187,9 @@
     const haystack = `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}\n${provText}`.toLocaleLowerCase('zh-CN');
     if (query && !haystack.includes(query)) return false;
     if (filter === 'busy') return session.busy === true;
-    if (filter === 'pending') return session.status !== 'running' && session.status !== 'paused';
+    if (filter === 'pending') return !['running', 'paused', 'idle'].includes(session.status);
     if (filter === 'starting') return session.status === 'starting';
-    if (filter === 'unknown') return session.status !== 'running' && session.status !== 'paused' && session.status !== 'starting';
+    if (filter === 'unknown') return !['running', 'paused', 'idle'].includes(session.status) && session.status !== 'starting';
     return filter === 'all' || session.status === filter;
   }
 
@@ -2389,7 +2391,8 @@
     const createdNode = element('span', 'cell-secondary mono', `创建 ${formatCompactTime(session.created_at, nowMs)}`);
     timeStack.appendChild(createdNode);
 
-    if (status === 'paused' && isFiniteNum(session.paused_at) && session.paused_at > 0 && retentionSeconds > 0) {
+    const since = status === 'idle' ? session.idle_at : session.paused_at;
+    if ((status === 'paused' || status === 'idle') && isFiniteNum(since) && since > 0 && retentionSeconds > 0) {
       const lifeBox = element('div', 'lifespan-box');
       const lifeLabel = element('span', 'lifespan-label mono');
       const lifeTrack = element('div', 'lifespan-track');
@@ -2397,7 +2400,7 @@
       lifeTrack.appendChild(lifeFill);
       lifeBox.appendChild(lifeLabel);
       lifeBox.appendChild(lifeTrack);
-      lifespanNodes.push({label: lifeLabel, fill: lifeFill, pausedAt: session.paused_at, retentionSeconds});
+      lifespanNodes.push({label: lifeLabel, fill: lifeFill, pausedAt: since, retentionSeconds});
       timeStack.appendChild(lifeBox);
     }
     tdTime.appendChild(timeStack);
@@ -2431,7 +2434,7 @@
     const canPause = session.can_pause === true && !ownerMissing;
     const canKill = session.can_kill === true && !ownerMissing;
 
-    const pauseBtn = element('button', 'btn btn--tonal btn--sm', '休眠');
+    const pauseBtn = element('button', 'btn btn--tonal btn--sm', session.automatic_standby ? '释放名额' : '休眠');
     pauseBtn.type = 'button';
     pauseBtn.disabled = !canPause || actionBusy;
     pauseBtn.addEventListener('click', () => openConfirmation(session, 'pause'));
@@ -2657,6 +2660,11 @@
   }
 
   /* ==================== 休眠 / 销毁二次确认 ==================== */
+  function confirmationLabel(session, action) {
+    if (action === 'kill') return '永久销毁';
+    return session.automatic_standby ? '确认释放' : '确认休眠';
+  }
+
   function openConfirmation(session, action) {
     if (disposed || actionBusy || isAnyDialogOpen()) return;
     if (!session || session.owner_known === false) return;
@@ -2679,10 +2687,13 @@
     const parsed = parseSessionIdentity(session.session_label);
     const displayOrigin = parsed.platform ? `${parsed.title}（${parsed.platform}）` : parsed.title;
 
-    text($('confirm-title'), action === 'kill' ? '永久销毁云沙箱？' : '休眠云沙箱？');
+    const managed = session.automatic_standby === true;
+    text($('confirm-title'), action === 'kill' ? '永久销毁云沙箱？' : managed ? '释放本地名额？' : '休眠云沙箱？');
+    text($('pause-ack-text'), managed ? '确认释放' : '确认休眠');
     text($('confirm-description'), action === 'kill'
       ? '销毁后不可恢复，沙箱内文件与变量将清除。'
-      : '暂停后停止计费并释放槽位，状态保留至到期。');
+      : managed ? '释放插件的并发名额。云端自动待机，实际计费以供应商为准。'
+        : '暂停后释放名额，状态保留至到期。');
     text($('confirm-session'), displayOrigin);
     text($('confirm-sandbox'), safeLabel(session.sandbox_id));
     text($('confirm-key'), formatKeyDisplay(session.key_label, session.key_alias));
@@ -2694,7 +2705,7 @@
     if (dom.feedback) dom.feedback.textContent = '';
 
     dom.confirm.className = action === 'kill' ? 'btn btn--flat-danger btn--pill' : 'btn btn--flat btn--pill';
-    text(dom.confirm, action === 'kill' ? '永久销毁' : '确认休眠');
+    text(dom.confirm, confirmationLabel(session, action));
     dom.confirm.disabled = true;
     dom.cancel.disabled = false;
     updateConfirmation();
@@ -2775,11 +2786,12 @@
         confirm: true,
       });
       if (!result || result.action !== action || result.sandbox_id !== session.sandbox_id
-          || !['paused', 'already_missing', 'killed'].includes(result.outcome)) {
+          || !['paused', 'idle', 'already_missing', 'killed'].includes(result.outcome)) {
         throw new Error('invalid result');
       }
       success = true;
       message = result.outcome === 'killed' ? '云沙箱已销毁'
+        : result.outcome === 'idle' ? '已释放本地名额'
         : result.outcome === 'paused' ? '云沙箱已休眠' : '记录已清理';
     } catch (error) {
       message = safeFailure(error);
@@ -2791,7 +2803,7 @@
       if (dom.pauseAck) dom.pauseAck.disabled = false;
       dom.cancel.disabled = false;
       if (dom.refresh) dom.refresh.disabled = false;
-      text(dom.confirm, action === 'kill' ? '永久销毁' : '确认休眠');
+      text(dom.confirm, confirmationLabel(session, action));
       if (dom.dialog && dom.dialog.open && typeof dom.dialog.close === 'function') {
         dom.dialog.close();
         dom.dialog.returnValue = '';
