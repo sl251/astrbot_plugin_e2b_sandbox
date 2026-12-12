@@ -1,0 +1,138 @@
+/* 统一卡片网格布局 — 覆盖访问控制、设置与原生配置弹窗 */
+.native-panel {
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 16px 20px;
+  align-self: start;
+}
+.native-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-block-end: 12px;
+}
+.native-panel-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.console-list { max-width: 100%; margin: 0; }
+.console-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  min-width: 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+.console-list > div:last-child { border-bottom: 0; padding-bottom: 0; }
+.console-list > div:first-child { padding-top: 0; }
+.console-list dt { color: var(--muted); flex-shrink: 0; }
+.console-list dd { text-align: end; font-weight: 500; overflow-wrap: anywhere; }
+.console-list dd.is-unset { color: var(--subtle); font-weight: 400; }
+.console-warning { color: var(--paused); font-size: 12.5px; margin-block: 10px 0 0; }
+
+/* 设置页对称 2×2 卡片网格 */
+.native-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+.native-settings-grid > .native-panel { align-self: stretch; }
+.native-settings-ext { margin-top: 14px; }
+
+/* 访问控制页两栏平铺默认策略（使用 grid 保证卡片水平 100% 撑满容器） */
+.access-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+.access-columns {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 28px;
+}
+.access-col + .access-col {
+  padding-inline-start: 28px;
+  border-inline-start: 1px solid var(--border);
+}
+
+#group-rules .rule-detail { color: var(--subtle); font-size: 12px; }
+#group-rules .rule-badges { display: inline-flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+/* 扩展管理行 */
+.ext-list { display: flex; flex-direction: column; }
+.ext-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border);
+}
+.ext-row:first-child { border-top: 0; padding-top: 0; }
+.ext-row:last-child { padding-bottom: 0; }
+.ext-info { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-size: 13px; }
+
+/* 配置编辑弹窗 */
+.native-config-dialog { width: min(560px, calc(100vw - 24px)); }
+.native-config-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.native-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.native-field--wide { grid-column: 1 / -1; }
+.native-field-label { color: var(--muted); font-weight: 500; font-size: 12px; }
+.native-field .text-input, .native-field .select { width: 100%; min-width: 0; }
+.native-field--switch {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.native-field--switch .native-field-label { color: var(--text); font-size: 13px; font-weight: 550; }
+.native-config-risk {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: var(--radius-ctrl);
+  background: var(--paused-soft);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.native-config-risk input { margin-top: 3px; flex-shrink: 0; }
+.native-error { color: var(--danger); font-size: 12.5px; }
+
+@media (max-width: 760px) {
+  .native-settings-grid,
+  .access-columns { grid-template-columns: minmax(0, 1fr); }
+  .access-col + .access-col {
+    padding-inline-start: 0;
+    border-inline-start: 0;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .native-panel { padding: 14px 15px; }
+}
+@media (max-width: 520px) {
+  .native-config-fields { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 360px) {
+  .nav-tab { padding-inline: 10px; font-size: 13px; }
+  .nav-tab .tab-count { display: none; }
+}

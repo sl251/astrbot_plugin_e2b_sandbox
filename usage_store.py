@@ -1,7 +1,9 @@
 """本地执行历史、运行与空载时长统计与用量管控；绝不保存原始代码与聊天内容。"""
 
+import base64
 import hashlib
 import hmac
+import json
 import math
 import secrets
 import sqlite3
@@ -93,14 +95,64 @@ class UsageStore:
                 CREATE TABLE IF NOT EXISTS lifetime (
                     id INTEGER PRIMARY KEY CHECK (id = 1), seconds REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS provider_states (
+                    provider_id TEXT PRIMARY KEY,
+                    state TEXT NOT NULL DEFAULT 'enabled',
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS provider_accounts (
+                    account_id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL DEFAULT 'enabled',
+                    priority INTEGER NOT NULL DEFAULT 100,
+                    lane TEXT NOT NULL DEFAULT 'free',
+                    options_json TEXT NOT NULL DEFAULT '{}',
+                    billing_mode TEXT NOT NULL DEFAULT 'free_tier',
+                    manual_remaining_usd REAL,
+                    manual_calibrated_at REAL,
+                    last_checked_at REAL,
+                    last_check_ok INTEGER,
+                    last_check_error TEXT NOT NULL DEFAULT '',
+                    last_quota_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS account_credentials (
+                    cred_id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL,
+                    secret_enc TEXT NOT NULL DEFAULT '',
+                    fingerprint TEXT NOT NULL,
+                    alias TEXT NOT NULL DEFAULT '',
+                    retired INTEGER NOT NULL DEFAULT 0,
+                    cooldown_until REAL NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS account_credentials_account ON account_credentials(account_id);
+                CREATE TABLE IF NOT EXISTS account_usage_monthly (
+                    month TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    calls INTEGER NOT NULL DEFAULT 0,
+                    runtime_seconds REAL NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                    PRIMARY KEY (month, account_id)
+                );
                 INSERT OR IGNORE INTO lifetime VALUES (1, 0);
             """)
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
                 columns = {row[1] for row in self.db.execute("PRAGMA table_info(history)")}
-                for column in ("code_started", "code_duration"):
+                for column, col_type in (
+                    ("code_started", "REAL"),
+                    ("code_duration", "REAL"),
+                    ("provider_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("account_id", "TEXT NOT NULL DEFAULT ''"),
+                ):
                     if column not in columns:
-                        self.db.execute(f"ALTER TABLE history ADD COLUMN {column} REAL")
+                        self.db.execute(f"ALTER TABLE history ADD COLUMN {column} {col_type}")
+                group_columns = {row[1] for row in self.db.execute("PRAGMA table_info(groups)")}
+                if "provider_policy" not in group_columns:
+                    self.db.execute("ALTER TABLE groups ADD COLUMN provider_policy TEXT NOT NULL DEFAULT ''")
                 self.db.execute("CREATE INDEX IF NOT EXISTS history_code_end ON history(code_started + code_duration)")
                 self.db.execute("INSERT OR IGNORE INTO settings VALUES ('salt', ?)", (secrets.token_hex(32),))
             self.salt = bytes.fromhex(self.setting("salt"))
@@ -145,7 +197,9 @@ class UsageStore:
             self.set_setting("default_scope", default_scope)
         return {
             group: (scope, admission, epoch)
-            for group, scope, admission, epoch in self.db.execute("SELECT * FROM groups")
+            for group, scope, admission, epoch in self.db.execute(
+                "SELECT id, scope, admission, epoch FROM groups"
+            )
         }, int(self.setting("default_epoch", "0"))
 
     def next_epoch(self):
@@ -157,9 +211,39 @@ class UsageStore:
         with self.db:
             if changed_scope:
                 epoch = self.next_epoch()
-            self.db.execute("INSERT OR REPLACE INTO groups VALUES (?, ?, ?, ?)",
-                            (group, scope, admission, epoch))
+            self.db.execute(
+                """
+                INSERT INTO groups (id, scope, admission, epoch) VALUES (?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    scope = excluded.scope,
+                    admission = excluded.admission,
+                    epoch = excluded.epoch
+                """,
+                (group, scope, admission, epoch),
+            )
         return epoch
+
+    def load_group_policies(self):
+        return {
+            group: policy
+            for group, policy in self.db.execute(
+                "SELECT id, provider_policy FROM groups WHERE provider_policy != ''"
+            )
+        }
+
+    def set_group_policy(self, group, provider_policy):
+        policy = str(provider_policy or "").strip()
+        with self.db:
+            updated = self.db.execute(
+                "UPDATE groups SET provider_policy = ? WHERE id = ?",
+                (policy, group),
+            )
+            if not updated.rowcount:
+                self.db.execute(
+                    "INSERT INTO groups (id, scope, admission, epoch, provider_policy) VALUES (?, 'inherit', 'inherit', 0, ?)",
+                    (group, policy),
+                )
+        return policy
 
     def load_known_groups(self, limit=200):
         rows = self.db.execute(
@@ -230,6 +314,41 @@ class UsageStore:
                 self.db.execute("DELETE FROM running WHERE session = ?", (ref,))
             elif end > start:
                 self.db.execute("UPDATE running SET started = ? WHERE session = ?", (end, ref))
+
+    def instance_billed_seconds(self, session_creation, now=None):
+        """Return rolling seven-day local billing time for each tracked instance.
+
+        Runtime intervals are keyed by session, not provider instance. Clip
+        intervals to creation so a previous sandbox in the same session doesn't
+        contribute. Missing records aren't proof of zero usage.
+        """
+        now = time.time() if now is None else now
+        window_start = now - 7 * DAY
+        refs = {self.ref("session", session): (session, max(window_start, created))
+                for session, created in session_creation.items()
+                if isinstance(created, (int, float)) and 0 < created <= now}
+        totals = {}
+        ref_keys = tuple(refs)
+        # Bound SQLite bind count and use the existing session/runtime indexes.
+        for start in range(0, len(ref_keys), 400):
+            batch = ref_keys[start:start + 400]
+            params = ",".join("?" for _ in batch)
+            stored = self.db.execute(
+                f"SELECT session, started, ended FROM runtime_spans "
+                f"WHERE session IN ({params}) AND ended > ?",
+                (*batch, window_start),
+            )
+            live = self.db.execute(
+                f"SELECT session, started, deadline FROM running WHERE session IN ({params})",
+                batch,
+            )
+            for rows in (stored, live):
+                for ref, start_at, end_at in rows:
+                    session, lower = refs[ref]
+                    seconds = min(now, end_at) - max(lower, start_at)
+                    if seconds > 0:
+                        totals[session] = totals.get(session, 0.0) + seconds
+        return {session: round(seconds, 2) for session, seconds in totals.items()}
 
     def begin_runtime(self, session, user, group, deadline, now=None, *, keep_longer_deadline=False):
         now = time.time() if now is None else now
@@ -408,12 +527,38 @@ class UsageStore:
                     return 0, message
         return timeout, ""
 
-    def record(self, started, session, key_id, result, duration, reused, code_started=None, code_duration=None):
+    def record(
+        self,
+        started,
+        session,
+        key_id,
+        result,
+        duration,
+        reused,
+        code_started=None,
+        code_duration=None,
+        *,
+        provider_id="",
+        account_id="",
+    ):
         with self.db:
-            self.db.execute("INSERT INTO history (started, session, key, result, duration, reused, code_started, code_duration) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                            (started, self.ref("history", session)[:24], self.ref("key", key_id),
-                             result, max(0, duration), reused, code_started, code_duration))
+            self.db.execute(
+                "INSERT INTO history "
+                "(started, session, key, result, duration, reused, code_started, code_duration, provider_id, account_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    started,
+                    self.ref("history", session)[:24],
+                    self.ref("key", key_id),
+                    result,
+                    max(0, duration),
+                    reused,
+                    code_started,
+                    code_duration,
+                    str(provider_id or ""),
+                    str(account_id or ""),
+                ),
+            )
 
     @staticmethod
     def _bucket_seconds(spans, start, now, bucket_size):
@@ -587,3 +732,386 @@ class UsageStore:
         keys = self.db.execute("SELECT DISTINCT key FROM history WHERE started >= ? AND key != '' ORDER BY key",
                                (params[0],)).fetchall()
         return rows[:20], len(rows) > 20, [key for key, in keys]
+
+    def history_extended(self, session="", key="", result="", page=0, provider_id=""):
+        """返回包含 provider_id 与 account_id 的分页执行历史，兼容多云筛选。"""
+        conditions = ["started >= ?"]
+        params = [time.time() - DAY * self.history_retention_days]
+        for column, value in (
+            ("session", session),
+            ("key", key),
+            ("result", result),
+            ("provider_id", provider_id),
+        ):
+            if value:
+                conditions.append(f"{column} = ?")
+                params.append(value)
+        where = " AND ".join(conditions)
+        rows = self.db.execute(
+            "SELECT started, session, key, result, duration, reused, provider_id, account_id FROM history "
+            f"WHERE {where} ORDER BY started DESC, id DESC LIMIT 21 OFFSET ?",
+            (*params, page * 20),
+        ).fetchall()
+        keys = self.db.execute(
+            "SELECT DISTINCT key FROM history WHERE started >= ? AND key != '' ORDER BY key",
+            (params[0],),
+        ).fetchall()
+        return rows[:20], len(rows) > 20, [k for k, in keys]
+
+    # ------------------------------------------------------------------
+    # 多云供应商状态、凭据加密封装、账号档案与月度用量账本
+    # ------------------------------------------------------------------
+
+    def _seal_secret(self, plaintext: str) -> str:
+        """使用安装唯一 salt 对凭据做认证流加密后再落库，避免 SQLite 出现明文密钥。"""
+        raw = str(plaintext or "").encode("utf-8")
+        if not raw:
+            return ""
+        nonce = secrets.token_bytes(16)
+        enc_key = hmac.new(self.salt, b"cred-enc-v1", hashlib.sha256).digest()
+        mac_key = hmac.new(self.salt, b"cred-mac-v1", hashlib.sha256).digest()
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(raw):
+            block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+            stream.extend(block)
+            counter += 1
+        ciphertext = bytes(b ^ s for b, s in zip(raw, stream))
+        tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+        return "v1:" + base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii")
+
+    def _open_secret(self, token: str) -> str:
+        text = str(token or "")
+        if not text:
+            return ""
+        if not text.startswith("v1:"):
+            return ""
+        try:
+            blob = base64.urlsafe_b64decode(text[3:].encode("ascii"))
+        except Exception:
+            return ""
+        if len(blob) < 48:
+            return ""
+        nonce, tag, ciphertext = blob[:16], blob[16:48], blob[48:]
+        enc_key = hmac.new(self.salt, b"cred-enc-v1", hashlib.sha256).digest()
+        mac_key = hmac.new(self.salt, b"cred-mac-v1", hashlib.sha256).digest()
+        expected = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+        if not hmac.compare_digest(tag, expected):
+            return ""
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(ciphertext):
+            block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+            stream.extend(block)
+            counter += 1
+        raw = bytes(b ^ s for b, s in zip(ciphertext, stream))
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+
+    @staticmethod
+    def month_key(now=None) -> str:
+        ts = time.time() if now is None else now
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m")
+
+    def get_provider_states(self) -> dict[str, str]:
+        rows = self.db.execute("SELECT provider_id, state FROM provider_states").fetchall()
+        return {pid: state for pid, state in rows}
+
+    def set_provider_state(self, provider_id: str, state: str, now=None):
+        now = time.time() if now is None else now
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO provider_states (provider_id, state, updated_at) VALUES (?, ?, ?)",
+                (str(provider_id), str(state), float(now)),
+            )
+
+    def list_provider_accounts(self) -> list[dict]:
+        rows = self.db.execute(
+            """
+            SELECT account_id, provider_id, alias, state, priority, lane, options_json,
+                   billing_mode, manual_remaining_usd, manual_calibrated_at,
+                   last_checked_at, last_check_ok, last_check_error, last_quota_json,
+                   created_at, updated_at
+            FROM provider_accounts
+            ORDER BY priority ASC, created_at ASC, account_id ASC
+            """
+        ).fetchall()
+        accounts = []
+        for row in rows:
+            try:
+                options = json.loads(row[6] or "{}")
+            except Exception:
+                options = {}
+            if not isinstance(options, dict):
+                options = {}
+            try:
+                quota_payload = json.loads(row[13] or "{}")
+            except Exception:
+                quota_payload = {}
+            if not isinstance(quota_payload, dict):
+                quota_payload = {}
+            accounts.append(
+                {
+                    "account_id": row[0],
+                    "provider_id": row[1],
+                    "alias": row[2],
+                    "state": row[3],
+                    "priority": int(row[4]),
+                    "lane": row[5] or "free",
+                    "options": options,
+                    "billing_mode": row[7] or "free_tier",
+                    "manual_remaining_usd": row[8],
+                    "manual_calibrated_at": row[9],
+                    "last_checked_at": row[10],
+                    "last_check_ok": None if row[11] is None else bool(row[11]),
+                    "last_check_error": row[12] or "",
+                    "last_quota": quota_payload,
+                    "created_at": float(row[14] or 0),
+                    "updated_at": float(row[15] or 0),
+                }
+            )
+        return accounts
+
+    def upsert_provider_account(
+        self,
+        *,
+        account_id: str,
+        provider_id: str,
+        alias: str = "",
+        state: str = "enabled",
+        priority: int = 100,
+        lane: str = "free",
+        options: dict = None,
+        billing_mode: str = "free_tier",
+        now=None,
+    ):
+        now = time.time() if now is None else now
+        opts_json = json.dumps(options or {}, ensure_ascii=False, sort_keys=True)
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO provider_accounts (
+                    account_id, provider_id, alias, state, priority, lane,
+                    options_json, billing_mode, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    provider_id = excluded.provider_id,
+                    alias = excluded.alias,
+                    state = excluded.state,
+                    priority = excluded.priority,
+                    lane = excluded.lane,
+                    options_json = excluded.options_json,
+                    billing_mode = excluded.billing_mode,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(account_id),
+                    str(provider_id),
+                    str(alias or ""),
+                    str(state or "enabled"),
+                    int(priority),
+                    str(lane or "free"),
+                    opts_json,
+                    str(billing_mode or "free_tier"),
+                    float(now),
+                    float(now),
+                ),
+            )
+
+    def delete_provider_account(self, account_id: str):
+        with self.db:
+            self.db.execute("DELETE FROM account_credentials WHERE account_id = ?", (str(account_id),))
+            self.db.execute("DELETE FROM provider_accounts WHERE account_id = ?", (str(account_id),))
+
+    def set_provider_account_state(self, account_id: str, state: str, now=None):
+        now = time.time() if now is None else now
+        with self.db:
+            self.db.execute(
+                "UPDATE provider_accounts SET state = ?, updated_at = ? WHERE account_id = ?",
+                (str(state), float(now), str(account_id)),
+            )
+
+    def calibrate_account_quota(self, account_id: str, remaining_usd, now=None):
+        now = time.time() if now is None else now
+        value = None if remaining_usd is None else float(remaining_usd)
+        calibrated_at = float(now) if value is not None else None
+        with self.db:
+            self.db.execute(
+                """
+                UPDATE provider_accounts
+                SET manual_remaining_usd = ?, manual_calibrated_at = ?, updated_at = ?
+                WHERE account_id = ?
+                """,
+                (value, calibrated_at, float(now), str(account_id)),
+            )
+
+    def update_account_health(
+        self,
+        account_id: str,
+        *,
+        ok: bool,
+        error: str = "",
+        quota_payload: dict = None,
+        now=None,
+    ):
+        now = time.time() if now is None else now
+        quota_json = json.dumps(quota_payload or {}, ensure_ascii=False, sort_keys=True)
+        with self.db:
+            self.db.execute(
+                """
+                UPDATE provider_accounts
+                SET last_checked_at = ?, last_check_ok = ?, last_check_error = ?,
+                    last_quota_json = ?, updated_at = ?
+                WHERE account_id = ?
+                """,
+                (float(now), 1 if ok else 0, str(error or "")[:240], quota_json, float(now), str(account_id)),
+            )
+
+    def list_account_credentials(self, account_id: str = "") -> list[dict]:
+        query = (
+            "SELECT cred_id, account_id, secret_enc, fingerprint, alias, retired, cooldown_until, created_at "
+            "FROM account_credentials"
+        )
+        params = ()
+        if account_id:
+            query += " WHERE account_id = ?"
+            params = (str(account_id),)
+        query += " ORDER BY created_at ASC, cred_id ASC"
+        rows = self.db.execute(query, params).fetchall()
+        items = []
+        for row in rows:
+            items.append(
+                {
+                    "cred_id": row[0],
+                    "account_id": row[1],
+                    "secret": self._open_secret(row[2]),
+                    "fingerprint": row[3],
+                    "alias": row[4] or "",
+                    "retired": bool(row[5]),
+                    "cooldown_until": float(row[6] or 0),
+                    "created_at": float(row[7] or 0),
+                }
+            )
+        return items
+
+    def add_account_credential(
+        self,
+        *,
+        cred_id: str,
+        account_id: str,
+        secret: str,
+        fingerprint: str,
+        alias: str = "",
+        now=None,
+    ):
+        now = time.time() if now is None else now
+        sealed = self._seal_secret(secret)
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO account_credentials (
+                    cred_id, account_id, secret_enc, fingerprint, alias, retired, cooldown_until, created_at
+                ) VALUES (?, ?, ?, ?, ?, 0, 0, ?)
+                ON CONFLICT(cred_id) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    secret_enc = excluded.secret_enc,
+                    fingerprint = excluded.fingerprint,
+                    alias = excluded.alias
+                """,
+                (str(cred_id), str(account_id), sealed, str(fingerprint), str(alias or ""), float(now)),
+            )
+
+    def remove_account_credential(self, account_id: str, cred_id: str):
+        with self.db:
+            result = self.db.execute(
+                "DELETE FROM account_credentials WHERE account_id = ? AND cred_id = ?",
+                (str(account_id), str(cred_id)),
+            )
+            if not result.rowcount:
+                raise KeyError("未找到对应账号的凭据。")
+
+    def set_credential_retired(self, cred_id: str, retired: bool):
+        with self.db:
+            self.db.execute(
+                "UPDATE account_credentials SET retired = ? WHERE cred_id = ?",
+                (1 if retired else 0, str(cred_id)),
+            )
+
+    def rename_account_credential(self, cred_id: str, alias: str):
+        with self.db:
+            self.db.execute(
+                "UPDATE account_credentials SET alias = ? WHERE cred_id = ?",
+                (str(alias or ""), str(cred_id)),
+            )
+
+    def record_account_usage(
+        self,
+        account_id: str,
+        *,
+        calls: int = 0,
+        runtime_seconds: float = 0.0,
+        estimated_cost_usd: float = 0.0,
+        now=None,
+    ):
+        if not account_id:
+            return
+        month = self.month_key(now)
+        with self.db:
+            self.db.execute(
+                """
+                INSERT INTO account_usage_monthly (month, account_id, calls, runtime_seconds, estimated_cost_usd)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(month, account_id) DO UPDATE SET
+                    calls = account_usage_monthly.calls + excluded.calls,
+                    runtime_seconds = account_usage_monthly.runtime_seconds + excluded.runtime_seconds,
+                    estimated_cost_usd = account_usage_monthly.estimated_cost_usd + excluded.estimated_cost_usd
+                """,
+                (
+                    month,
+                    str(account_id),
+                    max(0, int(calls)),
+                    max(0.0, float(runtime_seconds)),
+                    max(0.0, float(estimated_cost_usd)),
+                ),
+            )
+
+    def get_account_monthly_usage(self, account_id: str = "", now=None) -> dict[str, dict]:
+        month = self.month_key(now)
+        if account_id:
+            rows = self.db.execute(
+                "SELECT account_id, calls, runtime_seconds, estimated_cost_usd "
+                "FROM account_usage_monthly WHERE month = ? AND account_id = ?",
+                (month, str(account_id)),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT account_id, calls, runtime_seconds, estimated_cost_usd "
+                "FROM account_usage_monthly WHERE month = ?",
+                (month,),
+            ).fetchall()
+        return {
+            row[0]: {
+                "month": month,
+                "calls": int(row[1] or 0),
+                "runtime_seconds": float(row[2] or 0.0),
+                "estimated_cost_usd": float(row[3] or 0.0),
+            }
+            for row in rows
+        }
+
+    def get_account_lifetime_cost(self, account_id: str = "") -> dict[str, float]:
+        """汇总每个账号在全部自然月累计产生的估算美元花费（防跨月校准回弹）。"""
+        if account_id:
+            rows = self.db.execute(
+                "SELECT account_id, COALESCE(SUM(estimated_cost_usd), 0) "
+                "FROM account_usage_monthly WHERE account_id = ? GROUP BY account_id",
+                (str(account_id),),
+            ).fetchall()
+        else:
+            rows = self.db.execute(
+                "SELECT account_id, COALESCE(SUM(estimated_cost_usd), 0) "
+                "FROM account_usage_monthly GROUP BY account_id"
+            ).fetchall()
+        return {row[0]: float(row[1] or 0.0) for row in rows}

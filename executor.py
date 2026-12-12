@@ -20,6 +20,9 @@ from .constants import (
     PLOT_IDENTIFIERS,
     PLOT_MODULES,
 )
+from .providers import PauseMode, ProviderErrorKind, ensure_sandbox_handle
+from .python_worker import ManagedPythonWorker
+from .resource_pool import LEGACY_E2B_ACCOUNT_ID
 from .runtime_capacity import SandboxBusyError
 from .sandbox_bootstrap import FONT_SETUP_CODE
 from .tools import sandbox_action
@@ -40,14 +43,14 @@ class ExecutorMixin:
         template: str = "",
         auto_pause: bool = True,
     ):
-        """在 E2B 云沙箱中执行 Python 代码。
+        """在当前会话的云沙箱中执行 Python 代码。
 
         重要说明：
         1. 同一个会话复用持久沙箱，需要时才创建或恢复。
         2. 支持常见 Python 库与联网请求。
         3. 支持绘图，图片会自动发送给用户（单次最多自动发送多张图表）。
         4. 如果当前会话里有用户刚发送的文件，插件会自动上传到沙箱。
-        5. 需要处理附件时，请优先从 /home/user/uploads/ 读取文件。
+        5. 使用 Python 变量 SANDBOX_UPLOAD_DIR 获取实际的附件目录。
         6. 生成的文件会缓存，使用 list_files / send_file 选择并发送。
         7. 不要在顶层脚本里使用 return，直接 print 结果即可。
 
@@ -68,10 +71,23 @@ class ExecutorMixin:
         await self._cleanup_expired_sessions()
         self._mark_session_active(event)
 
-        if not self._key_pool.has_keys:
-            return "Error: E2B API Key is missing."
-        if self._sandbox_sdk is None:
-            return "Error: self._sandbox_sdk class not found."
+        pool = getattr(self, "_resource_pool", None)
+        has_creds = pool.has_any_configured_credentials() if pool is not None else self._key_pool.has_keys
+        if not has_creds:
+            return "Error: No cloud sandbox credentials are configured."
+        previous_meta = self.sandbox_sessions.get(session_id, {})
+        default_provider_id = self._default_provider_id() if hasattr(self, "_default_provider_id") else "e2b"
+        provider_id = self._session_provider_id(previous_meta) if previous_meta else default_provider_id
+        provider = self._get_provider(provider_id)
+        has_non_e2b = pool is not None and any(
+            a["provider_id"] != "e2b" and a["credential_count"] > 0
+            for a in pool.list_accounts(sandbox_sessions=self.sandbox_sessions)
+        )
+        if previous_meta or not has_non_e2b:
+            if not provider.is_available():
+                if provider_id == "e2b":
+                    return "Error: self._sandbox_sdk class not found."
+                return f"Error: {provider.display_name} SDK is missing."
 
         exec_timeout = self._safe_int(config_get(self.config, "timeout"), DEFAULT_EXEC_TIMEOUT, minimum=5)
         output_limit = self._safe_int(
@@ -137,12 +153,19 @@ class ExecutorMixin:
                     charge_call=True,
                 )
                 key_id = sandbox_meta.get("key_id", "")
+                provider = self._get_provider(self._session_provider_id(sandbox_meta))
+                handle = ensure_sandbox_handle(
+                    sandbox,
+                    provider_id=provider.provider_id,
+                    work_dir=provider.work_dir,
+                    upload_dir=provider.upload_dir,
+                )
                 reused = bool(previous and previous.get("sandbox_id") == sandbox_meta["sandbox_id"])
                 if sandbox_notice:
                     llm_feedback.append(f"[System Notification] {sandbox_notice}")
 
                 stage = "file upload"
-                uploaded_paths = await self._stage_pending_files(event, sandbox, pending_files)
+                uploaded_paths = await self._stage_pending_files(event, handle, pending_files)
                 if uploaded_paths:
                     llm_feedback.append(
                         "[System Notification] Uploaded files: " + ", ".join(uploaded_paths)
@@ -151,10 +174,10 @@ class ExecutorMixin:
                 stage = "dependency preparation"
                 packages = self._detect_packages(code_to_run)
                 if packages:
-                    await self._install_dependencies(sandbox, packages)
+                    await self._install_dependencies(handle, packages)
 
-                before_snapshot = await self._snapshot_sandbox_files(sandbox)
-                full_code = self._build_execution_code(code_to_run)
+                before_snapshot = await self._snapshot_sandbox_files(handle)
+                full_code = self._build_execution_code(code_to_run, upload_dir=handle.upload_dir)
 
                 stage = "code execution"
                 # 附件上传与依赖安装失败时尚未运行用户代码，应允许立即修正重试；
@@ -166,12 +189,13 @@ class ExecutorMixin:
                 code_timer = time.monotonic()
                 try:
                     execution = await asyncio.wait_for(
-                        sandbox.run_code(
+                        self._execute_python_code(
+                            handle,
                             full_code,
+                            timeout=exec_timeout,
                             on_stdout=lambda msg: streamed_stdout.append(self._stringify_output(msg)),
                             on_stderr=lambda msg: streamed_stderr.append(self._stringify_output(msg)),
                             on_result=lambda result: streamed_results.append(result),
-                            timeout=exec_timeout,
                         ),
                         timeout=exec_timeout + 5,
                     )
@@ -187,6 +211,16 @@ class ExecutorMixin:
                         stdout_text = "".join(execution.logs.stdout)
                     if not stderr_text and getattr(execution.logs, "stderr", None):
                         stderr_text = "".join(execution.logs.stderr)
+                if not stdout_text and getattr(execution, "stdout", None):
+                    stdout_text = str(execution.stdout)
+                if not stderr_text and getattr(execution, "stderr", None):
+                    stderr_text = str(execution.stderr)
+
+                if reused and getattr(execution, "variables_reset", False):
+                    llm_feedback.append(
+                        f"[System Notification] In-memory Python variables were reset after sandbox restart; "
+                        f"files under {handle.work_dir} remain available."
+                    )
 
                 if stdout_text:
                     llm_feedback.append(f"STDOUT:\n{stdout_text}")
@@ -218,7 +252,7 @@ class ExecutorMixin:
                 if not execution_error:
                     sent_files = await self._handle_generated_files(
                         event,
-                        sandbox,
+                        handle,
                         pending_files,
                         [
                             stdout_text,
@@ -242,12 +276,16 @@ class ExecutorMixin:
 
                 finished = time.monotonic()
                 pause_summary = "Sandbox kept running."
-                if auto_pause:
-                    paused = await self._finish_pause(session_id, sandbox)
-                    pause_summary = (
-                        "Sandbox auto-paused."
-                        if paused else "Pause unconfirmed; the running slot is retained and cleanup will retry."
-                    )
+                if handle.capabilities.pause_mode == PauseMode.NONE:
+                    pause_summary = "Provider does not support pause; sandbox kept running until idle cleanup or kill."
+                elif auto_pause:
+                    released = await self._finish_pause(session_id, sandbox)
+                    if not released:
+                        pause_summary = "Pause unconfirmed; the running slot is retained and cleanup will retry."
+                    elif self.sandbox_sessions.get(session_id, {}).get("status") == "idle":
+                        pause_summary = "Local slot released. The provider manages standby. Cloud activity is unconfirmed."
+                    else:
+                        pause_summary = "Sandbox auto-paused."
 
                 result_text = "\n\n".join(part for part in llm_feedback if part).strip()
                 if not result_text:
@@ -262,13 +300,10 @@ class ExecutorMixin:
                 if sent_images:
                     directives.append("Generated chart(s) have already been delivered to the user.")
                 if sent_files:
-                    directives.append(
-                        "Generated files are cached locally; call e2b_sandbox_list_files and "
-                        "e2b_sandbox_send_file to deliver the chosen file."
-                    )
+                    directives.append("Generated files are cached. Use only available plugin tools for delivery.")
                 directives.append(pause_summary)
                 directives.append(
-                    "DO NOT pass /home/user/... sandbox paths to send_message_to_user. "
+                    f"DO NOT pass {handle.work_dir}/... sandbox paths to send_message_to_user. "
                     "Explain the result to the user now.]"
                 )
                 return (
@@ -289,29 +324,82 @@ class ExecutorMixin:
                 outcome = "timeout"
                 if stage == "code execution":
                     return f"Error: Execution timed out (>{exec_timeout}s)."
-                return f"E2B {stage} timed out. Sandbox state will be reconciled before retry."
+                return f"Cloud sandbox {stage} timed out. Sandbox state will be reconciled before retry."
             except Exception as exc:
-                if type(exc).__name__ in ("TimeoutException", "SandboxTimeoutError"):
+                latest_meta = self.sandbox_sessions.get(session_id, {})
+                err_provider = (
+                    self._get_provider(self._session_provider_id(latest_meta))
+                    if latest_meta
+                    else provider
+                )
+                if err_provider.classify_error(exc) == ProviderErrorKind.TIMEOUT:
                     outcome = "timeout"
                     if stage == "code execution":
                         return f"Error: Execution timed out (>{exec_timeout}s)."
-                logger.error(f"[E2B] Execution Exception: {self._key_pool.redact(traceback.format_exc())}")
+                logger.error(f"[Cloud Sandbox] Execution Exception: {self._key_pool.redact(traceback.format_exc())}")
                 return f"Runtime Error: {self._key_pool.redact(exc)}"
             finally:
                 if history_started is not None:
                     try:
-                        key_id = self.sandbox_sessions.get(session_id, {}).get("key_id", key_id)
-                        self._usage.record(history_started, session_id, key_id, outcome,
-                                           (finished or time.monotonic()) - elapsed_from, reused,
-                                           code_started=code_started, code_duration=code_duration)
+                        latest_meta = self.sandbox_sessions.get(session_id, {})
+                        key_id = latest_meta.get("key_id", key_id)
+                        rec_pid = latest_meta.get("provider_id", provider_id) if latest_meta else provider_id
+                        rec_acc = latest_meta.get("account_id", "") if latest_meta else ""
+                        if not rec_acc and rec_pid == "e2b":
+                            rec_acc = LEGACY_E2B_ACCOUNT_ID
+                        self._usage.record(
+                            history_started, session_id, key_id, outcome,
+                            (finished or time.monotonic()) - elapsed_from, reused,
+                            code_started=code_started, code_duration=code_duration,
+                            provider_id=rec_pid, account_id=rec_acc,
+                        )
+                        if pool is not None and rec_acc:
+                            pool.record_call_usage(rec_acc)
                     except Exception:
                         logger.warning("[E2B] Could not record execution history.")
                 if sandbox is not None and not completed:
-                    await self._finish_pause(session_id, sandbox)
+                    if handle.capabilities.pause_mode != PauseMode.NONE:
+                        await self._finish_pause(session_id, sandbox)
+
+    async def _execute_python_code(
+        self, sandbox, full_code: str, *, timeout: int, on_stdout=None, on_stderr=None, on_result=None,
+    ):
+        """统一调度原生 Python 内核或托管 Python Worker 执行。"""
+        handle = ensure_sandbox_handle(sandbox)
+        if handle.capabilities.native_code_interpreter:
+            return await handle.run_python_native(
+                full_code,
+                timeout=timeout,
+                on_stdout=on_stdout,
+                on_stderr=on_stderr,
+                on_result=on_result,
+            )
+        worker = getattr(self, "_python_worker", None)
+        if worker is None:
+            worker = ManagedPythonWorker()
+            self._python_worker = worker
+        worker_pids = getattr(self, "_worker_pids", None)
+        if not isinstance(worker_pids, dict):
+            worker_pids = {}
+            self._worker_pids = worker_pids
+        known_pid = worker_pids.get(handle.sandbox_id)
+        result, new_pid = await worker.execute(
+            handle,
+            full_code,
+            timeout=timeout,
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            on_result=on_result,
+            known_pid=known_pid,
+        )
+        if new_pid is not None:
+            worker_pids[handle.sandbox_id] = new_pid
+        return result
 
     async def _install_dependencies(self, sandbox, packages):
         """先在沙箱内快速检查缺失模块，仅对未预装的包执行 pip 安装，并按沙箱 ID 缓存已验证结果。"""
-        sandbox_id = self._extract_sandbox_id(sandbox)
+        handle = ensure_sandbox_handle(sandbox)
+        sandbox_id = self._extract_sandbox_id(handle)
         verified_map = getattr(self, "_verified_sandbox_packages", None)
         verified = verified_map.setdefault(sandbox_id, set()) if (verified_map is not None and sandbox_id) else set()
         pending_packages = [pkg for pkg in packages if pkg not in verified]
@@ -328,9 +416,11 @@ class ExecutorMixin:
             "sys.exit(0 if not missing else subprocess.call("
             "[sys.executable, '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', *missing]))"
         )
-        install_cmd = f"python -c {shlex_quote(probe_py)}"
+        probe_command = 'py=$(command -v python3 || command -v python || echo python3); "$py" -c '
+        probe_command += shlex_quote(probe_py)
+        install_cmd = f"sh -c {shlex_quote(probe_command)}"
         logger.info(f"[E2B] Checking/installing dependencies: {pending_packages}")
-        install_result = await sandbox.commands.run(install_cmd, timeout=180)
+        install_result = await handle.run_command(install_cmd, timeout=180)
 
         exit_code = getattr(install_result, "exit_code", 0)
         if exit_code not in (0, None):
@@ -360,12 +450,28 @@ class ExecutorMixin:
                 return True
         return False
 
-    def _build_execution_code(self, code_to_run: str, include_font_setup=None) -> str:
-        """按需拼装中文字体与无头绘图展示引导代码。"""
-        should_inject = self._needs_plot_setup(code_to_run) if include_font_setup is None else bool(include_font_setup)
-        if not should_inject:
+    def _build_execution_code(self, code_to_run: str, include_font_setup=None, *, upload_dir=None) -> str:
+        """在实际路由完成后注入本次执行的附件目录，保留 future 导入的位置。"""
+        setup = []
+        if upload_dir is not None and "SANDBOX_UPLOAD_DIR" in code_to_run:
+            setup.append(f"SANDBOX_UPLOAD_DIR = {upload_dir!r}")
+        if include_font_setup is None:
+            include_font_setup = self._needs_plot_setup(code_to_run)
+        if include_font_setup:
+            setup.append(FONT_SETUP_CODE)
+        if not setup:
             return code_to_run
-        return FONT_SETUP_CODE + "\n" + code_to_run
+        after = 0
+        if "__future__" in code_to_run:
+            try:
+                for node in ast.parse(code_to_run).body:
+                    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                        after = node.end_lineno
+            except SyntaxError:
+                pass  # 交给选定的解释器报告原始错误
+        lines = code_to_run.splitlines(keepends=True)
+        lines.insert(after, "\n".join(setup) + "\n")
+        return "".join(lines)
 
     def _detect_packages(self, code: str):
         """基于 AST 提取顶层导入的第三方包，仅对真正的标识符引用 `plt` 补充 matplotlib。"""

@@ -22,7 +22,7 @@ class RuntimeCapacity:
         return len(self._waiters)
 
     async def acquire(self, session_id):
-        """在创建或重连前预留槽位；槽位一直保留至确认暂停、销毁或未发送激活请求。"""
+        """在创建或重连前预留槽位；云端暂停、托管待机会话转为空闲、销毁或取消激活后释放。"""
         async with self._condition:
             if session_id in self.occupied:
                 return

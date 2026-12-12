@@ -247,7 +247,7 @@
       "default_template": {
         "type": "string",
         "description": "默认模板 ID",
-        "hint": "留空使用 E2B 默认环境。",
+        "hint": "仅用于 E2B，账号模板优先。",
         "default": ""
       },
       "prefer_e2b_for_code": {
@@ -267,6 +267,45 @@
         "description": "旧版单 Key（迁移用）",
         "hint": "仅旧版升级迁移使用，新安装留空。",
         "default": ""
+      }
+    }
+  },
+  "provider_settings": {
+    "type": "object",
+    "description": "多云供应商与路由策略",
+    "hint": "配置多云供应商调度策略、付费保护开关与额外账号；亦可直接在 WebUI 控制台可视化管理。",
+    "collapsed": true,
+    "items": {
+      "routing_strategy": {
+        "type": "string",
+        "description": "默认调度策略",
+        "options": ["free_first", "priority", "round_robin", "least_loaded"],
+        "labels": ["免费优先（默认）", "固定优先级", "轮询均衡", "最少负载"],
+        "default": "free_first"
+      },
+      "allow_paid_fallback": {
+        "type": "bool",
+        "description": "允许自动回退到付费账号",
+        "hint": "默认关闭以防止免费额度耗尽后误触付费账单。",
+        "default": false
+      },
+      "default_provider": {
+        "type": "string",
+        "description": "默认供应商 ID（可选）",
+        "hint": "留空则交由多云路由器决定；可填 e2b / freestyle / e2b_compatible / blaxel。",
+        "default": ""
+      },
+      "provider_accounts": {
+        "type": "list",
+        "description": "声明式多云账号列表",
+        "hint": "每项填写 JSON 对象，含 provider_id / alias / api_key / lane / priority / options。",
+        "default": []
+      },
+      "approved_extensions": {
+        "type": "list",
+        "description": "已批准的第三方 Provider 扩展",
+        "hint": "格式为 package:entry_point，仅加载显式信任的外部扩展包。",
+        "default": []
       }
     }
   },

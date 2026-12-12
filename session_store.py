@@ -42,12 +42,16 @@ class SessionStoreMixin:
             for session_id, meta in loaded.items():
                 if not isinstance(session_id, str) or not isinstance(meta, dict):
                     raise ValueError("Invalid session record.")
-                for name in ("sandbox_id", "key_id", "request_id", "template", "status", "group_id", "usage_user"):
+                for name in (
+                    "sandbox_id", "key_id", "request_id", "template", "status",
+                    "group_id", "usage_user", "provider_id", "account_id",
+                    "work_dir", "upload_dir", "pause_mode",
+                ):
                     if name in meta and not isinstance(meta[name], str):
                         raise ValueError("Invalid session identity or status.")
                 if not (meta.get("sandbox_id") or meta.get("request_id")):
                     raise ValueError("Session has no recoverable identity.")
-                for name in ("last_active", "paused_at", "created_at"):
+                for name in ("last_active", "paused_at", "idle_at", "created_at"):
                     value = meta.get(name)
                     if name in meta and (isinstance(value, bool)
                             or not isinstance(value, (int, float))
@@ -58,7 +62,8 @@ class SessionStoreMixin:
             if self._key_pool.legacy_id:
                 changed = False
                 for meta in self.sandbox_sessions.values():
-                    if isinstance(meta, dict) and not meta.get("key_id"):
+                    if (self._session_provider_id(meta) == "e2b" and not meta.get("account_id")
+                            and not meta.get("key_id")):
                         meta["key_id"] = self._key_pool.legacy_id
                         changed = True
                 if changed:
@@ -141,8 +146,22 @@ class SessionStoreMixin:
         last_time = self.code_hash_timestamps.get(session_id, 0)
         return (time.time() - last_time) < DEFAULT_DUPLICATE_EXEC_WINDOW_SECONDS
 
-    def _effective_template(self, template: str = ""):
-        return str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
+    def _effective_template(self, template: str, provider_id: str, options: dict):
+        explicit = str(template or "").strip()
+        account_default = str(options.get("template") or "").strip()
+        if explicit or account_default:
+            return explicit or account_default
+        if provider_id == "e2b":
+            return str(config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
+        return ""
+
+    def _session_provider_id(self, meta=None) -> str:
+        """读取会话所属供应商 ID；历史旧记录缺省兼容回退为 e2b。"""
+        if isinstance(meta, dict):
+            value = str(meta.get("provider_id") or "").strip()
+            if value:
+                return value
+        return "e2b"
 
     def _extract_sandbox_id(self, sandbox):
         for attr in ("sandbox_id", "id"):
@@ -167,19 +186,36 @@ class SessionStoreMixin:
         require_persist: bool = False,
         group_id: str = "",
         usage_user: str = "",
+        provider_id: str = "",
+        account_id: str = "",
+        work_dir: str = "",
+        upload_dir: str = "",
+        pause_mode: str = "",
     ):
         previous = self.sandbox_sessions.get(session_id, {})
+        owner = key_id or previous.get("key_id", "")
+        if not owner and (provider_id or self._session_provider_id(previous)) == "e2b":
+            if not (account_id or previous.get("account_id")):
+                owner = self._key_pool.legacy_id
         self.sandbox_sessions[session_id] = {
             "sandbox_id": str(sandbox_id),
             "template": str(template or ""),
             "status": status,
             "last_active": time.time(),
             "request_id": request_id or previous.get("request_id", ""),
-            "key_id": key_id or previous.get("key_id", "") or self._key_pool.legacy_id,
+            "key_id": owner,
             # 旧版记录未保存创建时间；恢复重连不是新建，保持为 0（未知）而不伪造最近时间
             "created_at": previous.get("created_at", 0) if previous else time.time(),
         }
-        for name, value in (("group_id", group_id), ("usage_user", usage_user)):
+        for name, value in (
+            ("group_id", group_id),
+            ("usage_user", usage_user),
+            ("provider_id", provider_id),
+            ("account_id", account_id),
+            ("work_dir", work_dir),
+            ("upload_dir", upload_dir),
+            ("pause_mode", pause_mode),
+        ):
             if value or previous.get(name):
                 self.sandbox_sessions[session_id][name] = value or previous[name]
         if self._save_sandbox_sessions() is False and require_persist:
@@ -188,7 +224,7 @@ class SessionStoreMixin:
                 self.sandbox_sessions[session_id] = previous
             else:
                 self.sandbox_sessions.pop(session_id, None)
-            raise RuntimeError("Cannot persist E2B activation intent; activation was not sent.")
+            raise RuntimeError("Cannot persist sandbox activation intent; activation was not sent.")
 
     def _delete_sandbox_session(self, session_id: str, *, require_persist=False):
         removed = self.sandbox_sessions.pop(session_id, None)
@@ -199,9 +235,16 @@ class SessionStoreMixin:
         if removed:
             self._stop_runtime(session_id)
         if isinstance(removed, dict) and removed.get("sandbox_id"):
+            removed_sandbox_id = removed["sandbox_id"]
             verified = getattr(self, "_verified_sandbox_packages", None)
             if isinstance(verified, dict):
-                verified.pop(removed["sandbox_id"], None)
+                verified.pop(removed_sandbox_id, None)
+            worker_pids = getattr(self, "_worker_pids", None)
+            if isinstance(worker_pids, dict):
+                worker_pids.pop(removed_sandbox_id, None)
+            python_worker = getattr(self, "_python_worker", None)
+            if python_worker is not None:
+                python_worker.invalidate(removed_sandbox_id)
         # 销毁后的新虚拟机不再包含旧虚拟机的变量、已上传文件或执行副作用
         self.code_hashes.pop(session_id, None)
         self.code_hash_timestamps.pop(session_id, None)
@@ -289,6 +332,31 @@ class SessionStoreMixin:
         changed_scope = (default if previous == "inherit" else previous) != (default if scope == "inherit" else scope)
         epoch = self._usage.set_group(group, scope, admission, epoch, changed_scope)
         self._group_rules[group] = (scope, admission, epoch)
+
+    def set_group_policy(self, group, provider_policy):
+        policy = self._usage.set_group_policy(group, provider_policy)
+        policies = getattr(self, "_group_policies", None)
+        if not isinstance(policies, dict):
+            policies = {}
+            self._group_policies = policies
+        if policy:
+            policies[group] = policy
+        else:
+            policies.pop(group, None)
+        return policy
+
+    def _group_provider_policy(self, event=None, group: str = "") -> str:
+        target_group = group or (self._group_identity(event) if event is not None else "")
+        policies = getattr(self, "_group_policies", None) or {}
+        policy = str(policies.get(target_group) or "").strip() if target_group else ""
+        if policy and policy not in ("inherit", "auto"):
+            return policy
+        configured = str(config_get(self.config, "default_provider", "") or "").strip()
+        if configured:
+            registry = getattr(self, "_providers", None)
+            if registry is None or registry.get(configured) is not None:
+                return f"provider:{configured}"
+        return ""
 
     def _effective_group_scope(self, group):
         """计算群聊当前生效的隔离策略与作用域代次。"""

@@ -2,6 +2,9 @@
 
 import re
 
+# paused 表示云端确认休眠，idle 只表示本地任务已结束、由供应商自动管理待机。
+INACTIVE_SESSION_STATES = frozenset(("paused", "idle"))
+
 DEFAULT_EXEC_TIMEOUT = 60
 DEFAULT_OUTPUT_LIMIT = 2000
 DEFAULT_PROXY = ""
@@ -69,6 +72,11 @@ CONFIG_GROUPS = {
     "prefer_e2b_for_code": "tool_settings",
     "hide_restricted_local_tools": "tool_settings",
     "e2b_api_key": "tool_settings",
+    "routing_strategy": "provider_settings",
+    "allow_paid_fallback": "provider_settings",
+    "default_provider": "provider_settings",
+    "provider_accounts": "provider_settings",
+    "approved_extensions": "provider_settings",
 }
 
 # 兼容此前开发版使用的 advanced_settings 分组名
@@ -103,6 +111,11 @@ CONFIG_GROUP_DEFAULTS = {
     "prefer_e2b_for_code": True,
     "hide_restricted_local_tools": True,
     "e2b_api_key": "",
+    "routing_strategy": "free_first",
+    "allow_paid_fallback": False,
+    "default_provider": "",
+    "provider_accounts": [],
+    "approved_extensions": [],
 }
 SANDBOX_PATH_PATTERN = re.compile(r"(/home/user(?:/[\w\-. \u4e00-\u9fff]+)+)")
 

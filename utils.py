@@ -1,6 +1,7 @@
 """通用轻量辅助函数与向后兼容配置读取。"""
 
 import copy
+import inspect
 import math
 
 from .constants import (
@@ -97,3 +98,19 @@ def resolve_billing_rate(config):
     if custom_rate > 0:
         return "custom", custom_rate
     return "off", 0.0
+
+
+async def invoke_provider_method(method, **kwargs):
+    """兼容调用供应商异步方法：若方法未声明 options 或 **kwargs，则自动过滤避免 TypeError。"""
+    if "options" in kwargs:
+        try:
+            params = inspect.signature(method).parameters
+            supports_options = (
+                "options" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            )
+        except (TypeError, ValueError):
+            supports_options = True
+        if not supports_options:
+            kwargs.pop("options", None)
+    return await method(**kwargs)

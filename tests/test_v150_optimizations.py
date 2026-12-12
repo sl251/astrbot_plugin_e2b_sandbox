@@ -156,13 +156,14 @@ class WorkflowAndPerformanceTests(unittest.IsolatedAsyncioTestCase):
         msg2.message_obj.message_id = "m-102"
         req2 = types.SimpleNamespace(
             func_tool=types.SimpleNamespace(
-                tools=[types.SimpleNamespace(name="e2b_sandbox_run_python_code", active=True)],
-                get_tool=lambda n: types.SimpleNamespace(name=n, active=True) if n == "e2b_sandbox_run_python_code" else None,
+                tools=[types.SimpleNamespace(name="cloud_sandbox_run_python_code", active=True)],
+                get_tool=lambda n: types.SimpleNamespace(name=n, active=True) if n == "cloud_sandbox_run_python_code" else None,
             ),
             system_prompt="",
         )
         await self.plugin.inject_file_hint(msg2, req2)
-        self.assertIn("/home/user/uploads/sales.csv", req2.system_prompt)
+        self.assertIn("os.path.join(SANDBOX_UPLOAD_DIR, 'sales.csv')", req2.system_prompt)
+        self.assertNotIn("/home/user", req2.system_prompt)
 
         written = []
         orig_create = FakeSDK.create

@@ -23,20 +23,35 @@
 
     const issues = [];
 
-    if (keys && keys.length === 0) {
+    const accounts = Array.isArray(snapshot.accounts)
+      ? snapshot.accounts.filter((item) => item && typeof item === 'object')
+      : null;
+    const hasConfiguredMultiCloud = Boolean(
+      accounts && accounts.some((acc) => Number(acc.credential_count || 0) > 0)
+    );
+    const hasActiveMultiCloud = Boolean(accounts?.some((acc) =>
+      (acc.effective_status || acc.state) === 'enabled' && Number(acc.active_credential_count || 0) > 0
+      && (!Array.isArray(snapshot.providers) || snapshot.providers.some(
+        (p) => p.provider_id === acc.provider_id && p.available !== false
+      ))
+    ));
+    const legacyAvailable = !accounts?.some((a) => a.source === 'legacy_e2b')
+      && keys?.some((key) => key.available !== false);
+
+    if (keys && keys.length === 0 && !hasConfiguredMultiCloud) {
       issues.push({
         level: 'error',
         id: 'no_keys',
-        title: '未配置 E2B API Key',
-        detail: '需先在插件配置中填写至少一把 E2B API Key，才能创建并运行云沙箱。',
-        field: 'E2B API Keys',
+        title: '未配置云沙箱凭据',
+        tab: 'keys',
       });
-    } else if (keys && keys.length > 0 && keys.every((item) => item.available === false)) {
+    } else if (
+      (keys?.length || hasConfiguredMultiCloud) && !legacyAvailable && !hasActiveMultiCloud
+    ) {
       issues.push({
         level: 'error',
         id: 'keys_unavailable',
-        title: '所有 Key 暂不可用（冷却或已退役）',
-        detail: '当前没有可用于新建沙箱的 Key，请前往 Key 池查看冷却倒计时或恢复轮询。',
+        title: '暂无可用的云账号',
         tab: 'keys',
       });
     }
@@ -63,7 +78,7 @@
           level: 'warn',
           id: 'budget_inactive',
           title: '已填写月预算但费用估算未开启',
-          detail: '当前费用规格为「不估算费用」，月预算已暂存但不会生效；如需限制支出请先选择费用规格。',
+          detail: '启用费用估算后，月预算才会生效。',
           field: '费用估算规格',
         });
       } else {
@@ -71,7 +86,7 @@
           level: 'error',
           id: 'budget_without_rate',
           title: '设置了月预算但未填有效费率',
-          detail: '当前未设定每小时费率，设置月预算时所有执行都会被拒绝。',
+          detail: '补全费率前，所有执行都会被拒绝。',
           field: '费用估算规格 / 自定义每小时费率',
         });
       }
@@ -105,8 +120,7 @@
         level: 'info',
         id: 'limit_pending',
         title: '并发上限修改待生效',
-        detail: '插件配置中的同时运行上限尚未同步到当前运行时，可在 Key 与配额页查看对比。',
-        tab: 'keys',
+        tab: 'settings',
       });
     }
 
@@ -116,7 +130,7 @@
         level: 'info',
         id: 'unknown_instances',
         title: `${unknownCount} 台实例状态待确认`,
-        detail: '建议前往沙箱实例页点击「核对云端」，清理过期记录或同步真实状态。',
+        detail: '在实例页核对云端状态。',
         tab: 'sessions',
       });
     }

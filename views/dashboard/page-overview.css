@@ -1,0 +1,139 @@
+/* 概览页 — 极简指标条 + 趋势与近期执行 + 侧边云商状态 */
+.overview-page:not([hidden]) {
+  display: grid;
+  align-items: start;
+  gap: 14px;
+  grid-template-columns: minmax(0, 2.25fr) minmax(240px, 1fr);
+}
+#main-content:has(#notice-bar.alert-banner--error:not([hidden])) .overview-page:not(.overview-ready) { display: none; }
+.overview-page:not(.overview-ready) :is(.overview-metric-note, .overview-providers, .overview-recent) { visibility: hidden; }
+.overview-metrics { grid-column: 1 / -1; }
+.overview-columns { display: contents; }
+.overview-main-stack { grid-area: 2 / 1; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.overview-aside { grid-area: 2 / 2; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+.overview-page .overview-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--radius-card);
+}
+.overview-metric { min-width: 0; padding: 15px 18px; }
+.overview-metric + .overview-metric { border-inline-start: 1px solid var(--border); }
+.overview-metric dt { font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.overview-metric dd {
+  margin: 4px 0 0;
+  font-size: clamp(20px, 2.2vw, 26px);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.overview-metric dd.overview-metric-note {
+  margin-top: 5px;
+  color: var(--subtle);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+
+.overview-section {
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+}
+.overview-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.overview-heading h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.overview-heading h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.overview-secondary { color: var(--muted); font-size: 12px; }
+.overview-chart-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-top: 10px;
+}
+.overview-page .overview-graph:not([hidden]) { display: grid; gap: 8px; margin-top: 10px; }
+.overview-page .overview-graph .chart-stage { min-height: 0; }
+.overview-page .overview-graph .chart-svg { width: 100%; height: auto; min-height: 68px; max-height: 124px; }
+.overview-page .overview-graph .chart-empty { min-height: 48px; justify-items: start; }
+.overview-page .overview-graph:has(.chart-empty) .chart-foot { display: none; }
+.overview-empty { margin: 0; padding: 12px 0; color: var(--subtle); font-size: 13px; }
+
+/* 右侧云商状态列表（对齐方案 A 徽章 + 状态点） */
+.overview-providers, .overview-recent { list-style: none; margin: 8px 0 0; padding: 0; }
+.overview-provider-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  min-width: 0;
+}
+.overview-provider-row + .overview-provider-row { border-block-start: 1px solid var(--border); }
+.overview-provider-label { min-width: 0; display: flex; align-items: center; gap: 9px; }
+.overview-provider-text { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.overview-provider-name { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; }
+.overview-provider-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+.overview-tone--warning { color: var(--paused); }
+.overview-tone--danger { color: var(--danger); }
+
+.overview-disclosure { border-top: 1px solid var(--border); margin-top: 12px; }
+.overview-disclosure summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--muted);
+  padding: 10px 0 0;
+  user-select: none;
+}
+.overview-disclosure summary:hover { color: var(--text); }
+.overview-breakdown, .overview-history-body { display: grid; gap: 10px; padding-top: 12px; min-width: 0; }
+.overview-breakdown .key-load-grid { display: grid; gap: 6px; grid-template-columns: 1fr; }
+
+/* 近期执行精简列表 */
+.overview-recent-row {
+  display: grid;
+  grid-template-columns: minmax(112px, 1fr) minmax(0, 1.8fr) auto auto;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 8px 0;
+  font-size: 12.5px;
+  border-bottom: 1px solid var(--border);
+}
+.overview-recent-row:last-child { border-bottom: 0; padding-bottom: 0; }
+.overview-recent-key { overflow-wrap: anywhere; color: var(--text); }
+.overview-recent-duration { justify-self: end; color: var(--muted); white-space: nowrap; }
+
+@media (max-width: 860px) {
+  .overview-page:not([hidden]) { grid-template-columns: minmax(0, 1fr); }
+  .overview-main-stack, .overview-aside { grid-area: auto; }
+}
+@media (max-width: 620px) {
+  .overview-page .overview-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .overview-metric { padding: 13px 14px; }
+  .overview-metric:nth-child(odd) { border-inline-start: 0; }
+  .overview-metric:nth-child(n+3) { border-block-start: 1px solid var(--border); }
+  .overview-section { padding: 14px 15px; }
+  .overview-recent-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 8px; }
+  .overview-recent-row time { grid-column: 1 / -1; font-size: 11.5px; }
+}
