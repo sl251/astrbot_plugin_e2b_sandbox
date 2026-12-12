@@ -62,7 +62,8 @@ class SessionStoreMixin:
             if self._key_pool.legacy_id:
                 changed = False
                 for meta in self.sandbox_sessions.values():
-                    if isinstance(meta, dict) and not meta.get("key_id"):
+                    if (self._session_provider_id(meta) == "e2b" and not meta.get("account_id")
+                            and not meta.get("key_id")):
                         meta["key_id"] = self._key_pool.legacy_id
                         changed = True
                 if changed:
@@ -145,8 +146,14 @@ class SessionStoreMixin:
         last_time = self.code_hash_timestamps.get(session_id, 0)
         return (time.time() - last_time) < DEFAULT_DUPLICATE_EXEC_WINDOW_SECONDS
 
-    def _effective_template(self, template: str = ""):
-        return str(template or config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
+    def _effective_template(self, template: str, provider_id: str, options: dict):
+        explicit = str(template or "").strip()
+        account_default = str(options.get("template") or "").strip()
+        if explicit or account_default:
+            return explicit or account_default
+        if provider_id == "e2b":
+            return str(config_get(self.config, "default_template", DEFAULT_TEMPLATE) or "").strip()
+        return ""
 
     def _session_provider_id(self, meta=None) -> str:
         """读取会话所属供应商 ID；历史旧记录缺省兼容回退为 e2b。"""
@@ -186,13 +193,17 @@ class SessionStoreMixin:
         pause_mode: str = "",
     ):
         previous = self.sandbox_sessions.get(session_id, {})
+        owner = key_id or previous.get("key_id", "")
+        if not owner and (provider_id or self._session_provider_id(previous)) == "e2b":
+            if not (account_id or previous.get("account_id")):
+                owner = self._key_pool.legacy_id
         self.sandbox_sessions[session_id] = {
             "sandbox_id": str(sandbox_id),
             "template": str(template or ""),
             "status": status,
             "last_active": time.time(),
             "request_id": request_id or previous.get("request_id", ""),
-            "key_id": key_id or previous.get("key_id", "") or self._key_pool.legacy_id,
+            "key_id": owner,
             # 旧版记录未保存创建时间；恢复重连不是新建，保持为 0（未知）而不伪造最近时间
             "created_at": previous.get("created_at", 0) if previous else time.time(),
         }
@@ -213,7 +224,7 @@ class SessionStoreMixin:
                 self.sandbox_sessions[session_id] = previous
             else:
                 self.sandbox_sessions.pop(session_id, None)
-            raise RuntimeError("Cannot persist E2B activation intent; activation was not sent.")
+            raise RuntimeError("Cannot persist sandbox activation intent; activation was not sent.")
 
     def _delete_sandbox_session(self, session_id: str, *, require_persist=False):
         removed = self.sandbox_sessions.pop(session_id, None)

@@ -87,6 +87,10 @@ def _normalize_options(raw) -> dict:
     return {}
 
 
+class ResourceInUseError(ValueError):
+    """删除会使已有会话或正在创建的实例失去管理凭据。"""
+
+
 class ResourcePool:
     """统一管理遗留 E2B 密钥池、配置声明账号与 SQLite 动态账号的多云凭据资源池。"""
 
@@ -397,7 +401,21 @@ class ResourcePool:
         options = account.get("options") or {}
         saved_limit = int(preset.get("saved_vm_limit") or 0)
 
-        # 1. 官方 API / Fleet 实测
+        # 实例数与美元余额独立。列表不完整时不能把未知的总数当作零。
+        fleet = last_quota.get("fleet_counts")
+        if not isinstance(fleet, dict) and last_quota.get("saved_count") is not None:
+            fleet = {
+                "total": last_quota["saved_count"],
+                "running": last_quota.get("running_count") or 0,
+                "paused": last_quota.get("paused_count") or 0,
+            }
+        if isinstance(fleet, dict) and fleet.get("total") is not None:
+            saved_vm_count = _safe_int(fleet["total"], saved_vm_count, minimum=0)
+            saved_limit = _safe_int(last_quota.get("saved_vm_limit"), saved_limit, minimum=0)
+        else:
+            fleet = None
+
+        # 1. 供应商返回的金额
         if last_quota.get("remaining_usd") is not None:
             rem = max(0.0, float(last_quota["remaining_usd"]))
             lim = _safe_float(last_quota.get("limit_usd"))
@@ -412,33 +430,6 @@ class ResourcePool:
                 "saved_vm_count": saved_vm_count,
                 "saved_vm_limit": saved_limit,
                 "exhausted": rem <= 0.001,
-            }
-
-        fleet = last_quota.get("fleet_counts")
-        if (not isinstance(fleet, dict) or not fleet) and (
-            last_quota.get("source") == "fleet_counts"
-            or any(k in last_quota for k in ("saved_count", "running_count", "paused_count"))
-        ):
-            fleet = {
-                "total": int(last_quota.get("saved_count") or 0),
-                "running": int(last_quota.get("running_count") or 0),
-                "paused": int(last_quota.get("paused_count") or 0),
-            }
-        if isinstance(fleet, dict) and fleet:
-            total_vms = int(fleet.get("total") or 0)
-            limit_vms = int(last_quota.get("saved_vm_limit") or saved_limit or 10)
-            return {
-                "quota_source": "fleet_counts",
-                "quota_confidence": "high",
-                "remaining_usd": None,
-                "limit_usd": None,
-                "used_usd": round(month_cost, 4),
-                "month_calls": month_calls,
-                "month_runtime_seconds": round(month_runtime, 1),
-                "saved_vm_count": total_vms,
-                "saved_vm_limit": limit_vms,
-                "fleet_counts": fleet,
-                "exhausted": False,
             }
 
         # 2. 手动校准账本（基于全历史累计花费差值，避免自然月切换时剩余额度回弹）
@@ -493,8 +484,9 @@ class ResourcePool:
 
         # 4. 未知额度（带保存计数展示）
         return {
-            "quota_source": "unknown",
-            "quota_confidence": "low",
+            "quota_source": "fleet_counts" if fleet and saved_limit else "unknown",
+            "quota_confidence": "high" if fleet and saved_limit else "low",
+            "fleet_counts": fleet,
             "remaining_usd": None,
             "limit_usd": None,
             "used_usd": round(month_cost, 4),
@@ -738,15 +730,15 @@ class ResourcePool:
             for c in usable
         ]
 
-    def ensure_credential_available(self, account_id: str, key_id: str):
+    def ensure_credential_available(self, account_id: str, key_id: str, *, provider_id: str):
         acc = self.get_internal_account(account_id)
+        if not acc or acc["provider_id"] != provider_id:
+            raise KeyInCooldownError("Account does not belong to the selected provider.")
+        if acc["state"] in ("disabled", "draining", "exhausted"):
+            raise KeyInCooldownError("Account stopped allocation while waiting.")
         if account_id == LEGACY_E2B_ACCOUNT_ID and key_id in self.key_pool._keys:
             self.key_pool.ensure_available(key_id)
-            if acc and acc["state"] in ("disabled", "draining", "exhausted"):
-                raise KeyInCooldownError("Account stopped allocation while waiting.")
             return
-        if not acc or acc["state"] in ("disabled", "draining", "exhausted"):
-            raise KeyInCooldownError("Account stopped allocation while waiting.")
         cred = next((c for c in acc.get("credentials", ()) if c["fingerprint"] == key_id), None)
         if not cred or cred.get("retired"):
             raise KeyInCooldownError("Credential stopped allocation while waiting.")
@@ -772,6 +764,8 @@ class ResourcePool:
 
         if account_id:
             if account_id == LEGACY_E2B_ACCOUNT_ID:
+                if pid != "e2b":
+                    raise RuntimeError("Sandbox provider and account do not match.")
                 overlay = accounts.get(LEGACY_E2B_ACCOUNT_ID, {})
                 return (
                     self.key_pool.resolve(key_id or None),
@@ -785,6 +779,8 @@ class ResourcePool:
                     "The account bound to this sandbox is no longer configured. "
                     "Restore the account or explicitly destroy the sandbox."
                 )
+            if acc["provider_id"] != pid:
+                raise RuntimeError("Sandbox provider and account do not match.")
             creds = acc.get("credentials") or []
             if key_id:
                 match = next(
@@ -793,8 +789,6 @@ class ResourcePool:
                 )
                 if match:
                     return match["secret"], copy.deepcopy(acc["options"]), acc["account_id"], match["fingerprint"]
-                if acc["provider_id"] == "e2b" and key_id in self.key_pool._keys:
-                    return self.key_pool.resolve(key_id), copy.deepcopy(acc["options"]), acc["account_id"], key_id
                 raise RuntimeError(
                     "The credential bound to this sandbox is no longer configured. "
                     "Restore the original credential or explicitly destroy the sandbox."
@@ -820,9 +814,6 @@ class ResourcePool:
                     if cred["fingerprint"] == key_id or cred["cred_id"] == key_id:
                         return cred["secret"], copy.deepcopy(acc["options"]), acc["account_id"], cred["fingerprint"]
 
-        # 兼容阶段1契约单测：模拟非 E2B 会话却借用了 legacy _key_pool 的 key_id
-        if key_id and key_id in self.key_pool._keys:
-            return self.key_pool.resolve(key_id), {}, LEGACY_E2B_ACCOUNT_ID, key_id
         if not key_id and pid in ("", "e2b"):
             resolved = self.key_pool.resolve(None)
             return resolved, {}, LEGACY_E2B_ACCOUNT_ID, self.key_pool.legacy_id
@@ -893,6 +884,8 @@ class ResourcePool:
         existing = self.usage.list_provider_accounts()
         prev = next((row for row in existing if row["account_id"] == acc_id), None)
         if prev:
+            if prev["provider_id"] != provider_id:
+                raise ValueError("已有账号不可更换供应商，请新建账号。")
             for protected_key in ("calibrated_month", "calibrated_spent", "calibrated_total_usd"):
                 if protected_key in prev["options"] and protected_key not in clean_opts:
                     clean_opts[protected_key] = prev["options"][protected_key]
@@ -915,13 +908,31 @@ class ResourcePool:
             self.add_credential(account_id=acc_id, secret=secret_text, alias=key_alias)
         return self.get_internal_account(acc_id) or {"account_id": acc_id, "provider_id": provider_id}
 
-    def delete_account(self, account_id: str):
+    def _check_not_bound(self, acc, sandbox_sessions, credential=None):
+        """在同一事件循环内检查并删除；创建锁覆盖写入 starting 记录前的等待窗口。"""
+        creds = [credential] if credential else acc["credentials"]
+        keys = {key for c in creds for key in (c["fingerprint"], c["cred_id"])}
+        if any(self.creation_lock(c["fingerprint"]).locked() for c in creds):
+            raise ResourceInUseError("沙箱正在创建，请稍后再试。")
+        for meta in sandbox_sessions.values():
+            account_id = meta.get("account_id")
+            key = meta.get("key_id")
+            if account_id == acc["account_id"]:
+                if not credential or not key or key in keys:
+                    raise ResourceInUseError("仍有会话绑定此账号或凭据，请先清理对应沙箱。")
+            elif not account_id and meta.get("provider_id") == acc["provider_id"] and key in keys:
+                raise ResourceInUseError("仍有旧会话绑定此凭据，请先清理对应沙箱。")
+
+    def delete_account(self, account_id: str, *, sandbox_sessions: dict):
         acc_id = str(account_id or "").strip()
         if not acc_id or acc_id == LEGACY_E2B_ACCOUNT_ID:
             raise ValueError("遗留主账号池请在插件配置中管理。")
         acc = self.get_internal_account(acc_id)
         if acc and acc.get("source") == "config":
             raise ValueError("静态配置中声明的账号请在插件配置中删除，或将其设为停用。")
+        if acc is None:
+            raise ValueError("目标账号不存在。")
+        self._check_not_bound(acc, sandbox_sessions)
         self.usage.delete_provider_account(acc_id)
 
     def add_credential(self, *, account_id: str, secret: str, alias: str = "") -> str:
@@ -949,11 +960,15 @@ class ResourcePool:
         )
         return cred_id
 
-    def remove_credential(self, *, account_id: str, cred_id: str):
+    def remove_credential(self, *, account_id: str, cred_id: str, sandbox_sessions: dict):
         acc = self.get_internal_account(account_id)
         if acc is None or acc.get("readonly_keys"):
             raise ValueError("该账号凭据不支持在控制台删除。")
-        self.usage.remove_account_credential(cred_id)
+        credential = next((c for c in acc["credentials"] if c["cred_id"] == cred_id), None)
+        if credential is None:
+            raise KeyError("目标凭据不属于该账号。")
+        self._check_not_bound(acc, sandbox_sessions, credential)
+        self.usage.remove_account_credential(account_id, cred_id)
 
     def update_credential(self, *, account_id: str, cred_id: str, alias=None, retired=None):
         """更新动态账号下单把凭据的备注名称或启停状态。"""
@@ -1061,11 +1076,18 @@ class ResourcePool:
                 options=acc["options"],
                 billing_mode=acc["billing_mode"],
             )
+        # 测活可能只返回实例数或延迟，不得清除既有官方金额。
+        quota = dict(acc.get("last_quota") or {})
+        if ok and quota_payload:
+            if any(k in quota_payload for k in ("fleet_counts", "saved_count")):
+                for k in ("fleet_counts", "saved_count", "running_count", "paused_count"):
+                    quota.pop(k, None)
+            quota.update({k: v for k, v in quota_payload.items() if v is not None})
         self.usage.update_account_health(
             account_id,
             ok=ok,
             error=self.redact(error) if error else "",
-            quota_payload=quota_payload or {},
+            quota_payload=quota,
         )
 
     def record_call_usage(self, account_id: str):

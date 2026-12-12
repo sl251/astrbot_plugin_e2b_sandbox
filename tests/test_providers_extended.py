@@ -249,6 +249,9 @@ class BlaxelProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await handle.read_bytes("/blaxel/test.png"), sample)
 
         # pause / list_instances / get_info / kill
+        with self.assertRaisesRegex(RuntimeError, "not been confirmed"):
+            await handle.pause()
+        self.state["sandboxes"][handle.sandbox_id]["status"] = "STANDBY"
         pause_info = await handle.pause()
         self.assertEqual(pause_info["state"], "paused")
         listed, complete = await self.provider.list_instances(

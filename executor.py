@@ -43,14 +43,14 @@ class ExecutorMixin:
         template: str = "",
         auto_pause: bool = True,
     ):
-        """在 E2B 云沙箱中执行 Python 代码。
+        """在当前会话的云沙箱中执行 Python 代码。
 
         重要说明：
         1. 同一个会话复用持久沙箱，需要时才创建或恢复。
         2. 支持常见 Python 库与联网请求。
         3. 支持绘图，图片会自动发送给用户（单次最多自动发送多张图表）。
         4. 如果当前会话里有用户刚发送的文件，插件会自动上传到沙箱。
-        5. 需要处理附件时，请优先从 /home/user/uploads/ 读取文件。
+        5. 使用 Python 变量 SANDBOX_UPLOAD_DIR 获取实际的附件目录。
         6. 生成的文件会缓存，使用 list_files / send_file 选择并发送。
         7. 不要在顶层脚本里使用 return，直接 print 结果即可。
 
@@ -74,7 +74,7 @@ class ExecutorMixin:
         pool = getattr(self, "_resource_pool", None)
         has_creds = pool.has_any_configured_credentials() if pool is not None else self._key_pool.has_keys
         if not has_creds:
-            return "Error: E2B API Key is missing."
+            return "Error: No cloud sandbox credentials are configured."
         previous_meta = self.sandbox_sessions.get(session_id, {})
         default_provider_id = self._default_provider_id() if hasattr(self, "_default_provider_id") else "e2b"
         provider_id = self._session_provider_id(previous_meta) if previous_meta else default_provider_id
@@ -177,7 +177,7 @@ class ExecutorMixin:
                     await self._install_dependencies(handle, packages)
 
                 before_snapshot = await self._snapshot_sandbox_files(handle)
-                full_code = self._build_execution_code(code_to_run)
+                full_code = self._build_execution_code(code_to_run, upload_dir=handle.upload_dir)
 
                 stage = "code execution"
                 # 附件上传与依赖安装失败时尚未运行用户代码，应允许立即修正重试；
@@ -298,10 +298,7 @@ class ExecutorMixin:
                 if sent_images:
                     directives.append("Generated chart(s) have already been delivered to the user.")
                 if sent_files:
-                    directives.append(
-                        "Generated files are cached locally; call e2b_sandbox_list_files and "
-                        "e2b_sandbox_send_file to deliver the chosen file."
-                    )
+                    directives.append("Generated files are cached. Use only available plugin tools for delivery.")
                 directives.append(pause_summary)
                 directives.append(
                     f"DO NOT pass {handle.work_dir}/... sandbox paths to send_message_to_user. "
@@ -325,7 +322,7 @@ class ExecutorMixin:
                 outcome = "timeout"
                 if stage == "code execution":
                     return f"Error: Execution timed out (>{exec_timeout}s)."
-                return f"E2B {stage} timed out. Sandbox state will be reconciled before retry."
+                return f"Cloud sandbox {stage} timed out. Sandbox state will be reconciled before retry."
             except Exception as exc:
                 latest_meta = self.sandbox_sessions.get(session_id, {})
                 err_provider = (
@@ -337,7 +334,7 @@ class ExecutorMixin:
                     outcome = "timeout"
                     if stage == "code execution":
                         return f"Error: Execution timed out (>{exec_timeout}s)."
-                logger.error(f"[E2B] Execution Exception: {self._key_pool.redact(traceback.format_exc())}")
+                logger.error(f"[Cloud Sandbox] Execution Exception: {self._key_pool.redact(traceback.format_exc())}")
                 return f"Runtime Error: {self._key_pool.redact(exc)}"
             finally:
                 if history_started is not None:
@@ -451,12 +448,28 @@ class ExecutorMixin:
                 return True
         return False
 
-    def _build_execution_code(self, code_to_run: str, include_font_setup=None) -> str:
-        """按需拼装中文字体与无头绘图展示引导代码。"""
-        should_inject = self._needs_plot_setup(code_to_run) if include_font_setup is None else bool(include_font_setup)
-        if not should_inject:
+    def _build_execution_code(self, code_to_run: str, include_font_setup=None, *, upload_dir=None) -> str:
+        """在实际路由完成后注入本次执行的附件目录，保留 future 导入的位置。"""
+        setup = []
+        if upload_dir is not None and "SANDBOX_UPLOAD_DIR" in code_to_run:
+            setup.append(f"SANDBOX_UPLOAD_DIR = {upload_dir!r}")
+        if include_font_setup is None:
+            include_font_setup = self._needs_plot_setup(code_to_run)
+        if include_font_setup:
+            setup.append(FONT_SETUP_CODE)
+        if not setup:
             return code_to_run
-        return FONT_SETUP_CODE + "\n" + code_to_run
+        after = 0
+        if "__future__" in code_to_run:
+            try:
+                for node in ast.parse(code_to_run).body:
+                    if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                        after = node.end_lineno
+            except SyntaxError:
+                pass  # 交给选定的解释器报告原始错误
+        lines = code_to_run.splitlines(keepends=True)
+        lines.insert(after, "\n".join(setup) + "\n")
+        return "".join(lines)
 
     def _detect_packages(self, code: str):
         """基于 AST 提取顶层导入的第三方包，仅对真正的标识符引用 `plt` 补充 matplotlib。"""

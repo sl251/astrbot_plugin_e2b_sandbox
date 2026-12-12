@@ -1,4 +1,4 @@
-"""AstrBot E2B 云沙箱插件主入口：工具注册、消息附件记忆、系统提示词注入与生命周期路由。"""
+"""AstrBot 多云沙箱插件主入口：工具注册、消息附件记忆、系统提示词注入与生命周期路由。"""
 
 import asyncio
 import json
@@ -18,7 +18,13 @@ from .constants import (
     MAX_SESSION_FILE_COUNT,
     PLUGIN_NAME as PLUGIN_NAME,
 )
-from .execution_policy import apply_execution_policy
+from .execution_policy import (
+    LEGACY_TOOL_NAMES,
+    apply_execution_policy,
+    cloud_instructions,
+    expose_cloud_tools,
+    has_legacy_persona,
+)
 from .executor import ExecutorMixin
 from .media_handler import MediaMixin
 from .providers import (
@@ -94,8 +100,17 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         self._plugin_data_dir = self._get_plugin_data_dir()
         self._sandbox_state_path = self._plugin_data_dir / "sandbox_sessions.json"
         self._load_sandbox_sessions()
-        self._usage = UsageStore(self._plugin_data_dir / "management.sqlite3", self.config)
+        ledger = self._plugin_data_dir / "management.sqlite3"
+        upgrading = ledger.exists() or self._sandbox_state_path.exists()
+        self._usage = UsageStore(ledger, self.config)
         try:
+            # 保持已有安装的宿主资源标识，包含“全部工具”人格的权限和禁用设置。
+            namespace = self._usage.setting("registered_tool_prefix")
+            if not namespace:
+                namespace = "e2b" if upgrading or has_legacy_persona(context) else "cloud"
+                with self._usage.db:
+                    self._usage.set_setting("registered_tool_prefix", namespace)
+            self._legacy_registration = namespace == "e2b"
             self._usage.prune()
             self._key_pool.retired = self._usage.retired_keys()
             self._group_rules, self._default_scope_epoch = self._usage.load_groups(self._default_scope())
@@ -268,6 +283,10 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         add_tools = getattr(self.context, "add_llm_tools", None)
         if add_tools is None:
             raise RuntimeError("Current AstrBot version does not support context.add_llm_tools().")
+        if self._legacy_registration:
+            legacy = {new: old for old, new in LEGACY_TOOL_NAMES.items()}
+            for tool in tools:
+                tool.name = legacy[tool.name]
         add_tools(*tools)
 
     @filter.event_message_type(filter.EventMessageType.ALL)
@@ -369,7 +388,7 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 charge_call=True,
             )
             if sandbox is None:
-                return "No sandbox exists for this session. Call e2b_sandbox_create or e2b_sandbox_run_python_code first."
+                return "No sandbox exists for this session."
             return (
                 f"{notice or 'Sandbox resumed.'}\n"
                 f"Sandbox ID: {sandbox_meta['sandbox_id']}\n"
@@ -403,11 +422,12 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                 return "Error: Pause could not be confirmed. The slot is retained and cleanup will retry."
             if session_id not in self.sandbox_sessions:
                 return "Sandbox no longer exists; its local record was removed."
-            return (
-                "Sandbox paused.\n"
-                f"Sandbox ID: {sandbox_meta['sandbox_id']}\n"
-                "State is preserved and can be resumed later."
+            mode = self._session_pause_mode(sandbox_meta, provider=provider)
+            detail = (
+                "Disk is preserved. In-memory variables may be lost."
+                if mode == PauseMode.DISK_ONLY else "Memory and disk are preserved."
             )
+            return f"Sandbox paused.\nSandbox ID: {sandbox_meta['sandbox_id']}\n{detail}"
 
     @sandbox_action
     async def kill_session_sandbox(self, event: AstrMessageEvent):
@@ -443,6 +463,8 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         if not sandbox_meta or not sandbox_meta.get("sandbox_id"):
             return "No sandbox exists for this session."
 
+        work_dir, upload_dir = self._session_work_dirs(session_id)
+        pause_mode = self._session_pause_mode(sandbox_meta)
         last_active = sandbox_meta.get("last_active", 0)
         last_active_text = (
             time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_active))
@@ -451,6 +473,9 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
         )
         return (
             f"Sandbox ID: {sandbox_meta['sandbox_id']}\n"
+            f"Provider: {self._session_provider_id(sandbox_meta)}\n"
+            f"Work directory: {work_dir}\nUpload directory: {upload_dir}\n"
+            f"Pause mode: {pause_mode.value}\n"
             f"Status: {sandbox_meta.get('status', 'unknown')}\n"
             f"Template: {sandbox_meta.get('template') or '(default)'}\n"
             f"Last active: {last_active_text}"
@@ -508,24 +533,24 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
                         if self._basename(item.get("remote_path", "")).lower() == normalized_name
                     ]
                     if len(matches) > 1:
-                        return "Error: Ambiguous file name. Use the source path or index from e2b_sandbox_list_files."
+                        return "Error: Ambiguous file name. Use the source path or cached export index."
                     selected = matches[0] if matches else None
 
         if normalized_name and selected is None:
-            return "Error: Requested file name was not found. Call e2b_sandbox_list_files for available names."
+            return "Error: Requested file name was not found. Use an exact cached export name."
         if not normalized_name and file_index != 0:
             try:
                 idx = int(file_index)
                 if isinstance(file_index, bool) or idx != float(file_index) or not 1 <= idx <= len(generated_files):
                     raise ValueError
             except (TypeError, ValueError, OverflowError):
-                return "Error: Invalid file index. Call e2b_sandbox_list_files for valid indices."
+                return "Error: Invalid file index. Use a 1-based cached export index."
             selected = generated_files[idx - 1]
 
         if selected is None and len(generated_files) == 1:
             selected = generated_files[0]
         if selected is None:
-            return "Error: Multiple files are available. Specify a file name or index from e2b_sandbox_list_files."
+            return "Error: Multiple files are available. Specify a cached export name or index."
 
         local_path = Path(selected["local_path"])
         if not local_path.exists():
@@ -544,65 +569,46 @@ class Main(SandboxManagerMixin, SessionStoreMixin, ExecutorMixin, MediaMixin, st
     @filter.on_llm_request()
     async def inject_file_hint(self, event: AstrMessageEvent, req: ProviderRequest):
         req.system_prompt = req.system_prompt or ""
-        denied_message = self._get_user_access_denied_message(event)
-        if denied_message:
+        expose_cloud_tools(req, self)
+        if self._get_user_access_denied_message(event):
             req.system_prompt += (
-                "\n\n[System Notice] The E2B sandbox tools are disabled for this user or group. "
-                "Do not call any E2B tools in this conversation."
+                "\n\n[System Notice] The cloud sandbox plugin is disabled for this user or group. "
+                "Do not call its tools in this conversation."
             )
             return
 
         if not apply_execution_policy(self.context, event, req, self.config, logger):
-            # 工具已被当前人格禁用或交由子代理单独持有时，不注入直接调用说明
             return
 
-        req.system_prompt += (
-            "\n\n[System Notice] The E2B sandbox is session-scoped. Reuse the current session sandbox when follow-up work depends on files or variables created earlier. "
-            "Run code directly with e2b_sandbox_run_python_code (it automatically creates or reuses the sandbox; call e2b_sandbox_create only to pre-warm an empty sandbox), "
-            "and manage lifecycle with e2b_sandbox_status, e2b_sandbox_pause, e2b_sandbox_resume, and e2b_sandbox_kill when explicitly needed. "
-            "Code executions auto-pause unless allow_keep_running is enabled and you pass auto_pause=false. Idle sandboxes still auto-pause. "
-            "Do not change template mid-session without killing the old sandbox first. Do not use top-level return in Python scripts. "
-            "Do not pass /home/user/... sandbox paths to send_message_to_user. "
-            "When code generates files, call e2b_sandbox_list_files and e2b_sandbox_send_file to deliver the chosen file."
-        )
+        instructions = cloud_instructions(req.func_tool)
+        if instructions not in req.system_prompt:
+            req.system_prompt += "\n\n" + instructions
 
+        # 首轮路由尚未确定，重试也可能更换供应商。只在执行时才解析真实目录。
         session_id = self._get_session_id(event)
-        work_dir, upload_dir = self._session_work_dirs(session_id)
-        pending_files = self._get_pending_files(event)
-        file_list = []
-        for file_meta in pending_files:
+        pending = []
+        for meta in self._get_pending_files(event):
             try:
-                remote_path = self._resolve_remote_path(file_meta["name"], upload_dir=upload_dir)
-            except Exception:
+                filename = self._attachment_filename(meta["name"])
+            except (KeyError, TypeError, ValueError):
                 continue
-            file_list.append(f"- {file_meta['name']} -> {remote_path}")
-
-        uploaded_map = getattr(self, "uploaded_session_files", None)
-        sessions_map = getattr(self, "sandbox_sessions", None)
-        already_uploaded = (
-            list(uploaded_map.get(session_id, ()))
-            if isinstance(uploaded_map, dict) and isinstance(sessions_map, dict) and session_id in sessions_map
-            else []
-        )
-
-        if not file_list and not already_uploaded:
-            return
+            pending.append(f"- os.path.join(SANDBOX_UPLOAD_DIR, {filename!r})")
 
         sections = []
-        if file_list:
+        if pending:
             sections.append(
-                "[System Notice] The current session has cached user files that will be uploaded "
-                "to the E2B sandbox before code execution. Prefer reading them from these paths:\n"
-                + "\n".join(file_list)
+                "Pending attachments will be uploaded before execution. Import os and use "
+                "the Python variable SANDBOX_UPLOAD_DIR for the actual upload directory:\n"
+                + "\n".join(pending)
             )
-        if already_uploaded:
-            sections.append(
-                "[System Notice] Files previously uploaded and still available in this session's sandbox:\n"
-                + "\n".join(f"- {path}" for path in already_uploaded)
-            )
-        sections.append(
-            f"[System Notice] Save generated deliverable files under {upload_dir}/ (or print their {work_dir}/... path), "
-            "then call e2b_sandbox_list_files and e2b_sandbox_send_file to deliver them. "
-            "Do not call send_message_to_user with a sandbox path."
-        )
-        req.system_prompt += "\n\n" + "\n".join(sections)
+        if session_id in getattr(self, "sandbox_sessions", {}):
+            uploaded = getattr(self, "uploaded_session_files", {}).get(session_id, ())
+            if uploaded:
+                sections.append(
+                    "Files previously uploaded to this session:\n"
+                    + "\n".join(f"- {path!r}" for path in uploaded)
+                )
+        if sections:
+            hint = "\n\n[Cloud sandbox files]\n" + "\n".join(sections)
+            if hint not in req.system_prompt:
+                req.system_prompt += hint

@@ -525,13 +525,14 @@ class BlaxelProvider(SandboxProvider):
         proxy: str = "",
         options: dict | None = None,
     ):
-        # Blaxel 支持自动 scale-to-zero（静默即释放算力并完整冻结内存/磁盘，下次请求 25ms 自动唤醒）；
-        # 此处只读确认实例存在，避免无谓触发唤醒。
+        # 自动缩容没有同步暂停确认。仅当控制面确认休眠后才允许释放运行名额。
         info = await self.get_info(
             api_key=api_key, sandbox_id=sandbox_id, proxy=proxy, options=options,
         )
         if info is None:
             raise BlaxelAPIError(404, f"404: Sandbox {sandbox_id} not found")
+        if info.state != "paused":
+            raise RuntimeError("Blaxel scale-to-zero has not been confirmed yet.")
         return {"sandbox_id": sandbox_id, "state": "paused", "mode": "scale_to_zero"}
 
     async def kill_by_id(

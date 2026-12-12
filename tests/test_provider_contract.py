@@ -165,6 +165,45 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
             p.stop()
         self.tempdir.cleanup()
 
+    async def test_registered_tool_names_are_stable_across_reloads_and_upgrade(self):
+        for mode in ("fresh", "existing", "explicit"):
+            root = Path(self.tempdir.name) / mode
+            root.mkdir()
+            if mode == "existing":
+                old_db = root / "plugin_data" / main.PLUGIN_NAME / "management.sqlite3"
+                old_db.parent.mkdir(parents=True)
+                old_db.touch()
+            selected = None
+            if mode == "explicit":
+                selected = [{"source": "plugin", "kind": "tool", "source_id": f"sl251/{main.PLUGIN_NAME}",
+                             "items": ["e2b_sandbox_pause"]}]
+            names = []
+            context = types.SimpleNamespace(
+                add_llm_tools=lambda *tools: names.extend(t.name for t in tools),
+                persona_manager=types.SimpleNamespace(personas=[{"tools": selected}]),
+            )
+            with patch.object(main, "get_astrbot_data_path", return_value=str(root)):
+                for _ in range(2):
+                    names.clear()
+                    plugin = main.Main(context, {"enable_user_whitelist": False})
+                    try:
+                        prefix = "cloud" if mode == "fresh" else "e2b"
+                        self.assertEqual(len(set(names)), 8)
+                        self.assertTrue(all(n.startswith(prefix + "_sandbox_") for n in names))
+                    finally:
+                        await plugin.terminate()
+
+    def test_legacy_key_migration_does_not_rebind_other_accounts(self):
+        with patch.object(self.plugin._key_pool, "legacy_id", self.plugin._key_pool._order[0]):
+            for provider_id in ("freestyle", "e2b"):
+                self.plugin._update_sandbox_session(
+                    provider_id, "example", status="paused", provider_id=provider_id,
+                    account_id="dedicated" if provider_id == "e2b" else "",
+                )
+            self.plugin._load_sandbox_sessions()
+            for meta in self.plugin.sandbox_sessions.values():
+                self.assertFalse(meta.get("key_id"))
+
     def test_registry_and_readonly_entry_point_discovery(self):
         registry = ProviderRegistry()
         mock_prov = MockCloudProvider()
@@ -207,6 +246,9 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         mock_prov = MockCloudProvider()
         self.plugin._providers.register(mock_prov)
 
+        account = self.plugin._resource_pool.save_account(
+            provider_id="mock_cloud", alias="cloud", api_key="test-only-cloud",
+        )
         event = Event("u1")
         session_id = self.plugin._get_session_id(event)
         handle = MockCloudHandle("mc-001", work_dir="/workspace", upload_dir="/workspace/uploads")
@@ -216,7 +258,8 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
             session_id,
             "mc-001",
             status="running",
-            key_id=self.plugin._key_pool._order[0],
+            key_id=account["credentials"][0]["fingerprint"],
+            account_id=account["account_id"],
             provider_id="mock_cloud",
             work_dir="/workspace",
             upload_dir="/workspace/uploads",
@@ -268,7 +311,8 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
             "",
             status="starting",
             request_id="a" * 32,
-            key_id=self.plugin._key_pool._order[0],
+            key_id=account["credentials"][0]["fingerprint"],
+            account_id=account["account_id"],
             provider_id="mock_cloud",
         )
         findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
@@ -321,6 +365,7 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
 
         eph = NonPausableProvider()
         self.plugin._providers.register(eph)
+        self.plugin._resource_pool.save_account(provider_id="ephemeral_cloud", alias="test", api_key="test-only-cloud")
         self.plugin.config["default_provider"] = "ephemeral_cloud"
         self.plugin.config["idle_pause_seconds"] = 5
 
@@ -358,6 +403,7 @@ class ProviderContractTests(unittest.IsolatedAsyncioTestCase):
         # 测试 ExecutionResult 标准输出、变量重置通知与执行消费
         mock_prov = MockCloudProvider()
         self.plugin._providers.register(mock_prov)
+        self.plugin._resource_pool.save_account(provider_id="mock_cloud", alias="test", api_key="test-only-cloud")
         self.plugin.config["default_provider"] = "mock_cloud"
         event = Event("u_res")
         session_id = self.plugin._get_session_id(event)

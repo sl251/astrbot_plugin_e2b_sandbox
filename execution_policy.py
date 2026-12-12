@@ -2,6 +2,7 @@
 
 from copy import copy
 
+from .constants import PLUGIN_NAME
 from .utils import config_get
 
 
@@ -10,39 +11,94 @@ LOCAL_EXECUTION_TOOLS = (
     "astrbot_execute_python",
     "astrbot_shell_session",
 )
-E2B_EXECUTION_TOOL = "e2b_sandbox_run_python_code"
+CLOUD_EXECUTION_TOOL = "cloud_sandbox_run_python_code"
+PLUGIN_SOURCES = {PLUGIN_NAME, f"sl251/{PLUGIN_NAME}"}
+CLOUD_OPERATIONS = ("run_python_code", "create", "resume", "pause", "kill", "status", "list_files", "send_file")
+LEGACY_TOOL_NAMES = {f"e2b_sandbox_{op}": f"cloud_sandbox_{op}" for op in CLOUD_OPERATIONS}
 
 LOCAL_RESTRICTED_PROMPT = """
 [Execution permissions for this request]
 The current user cannot execute host-local Shell, Python, or shell sessions.
-Earlier general statements about access to the host execution environment do not
-grant that permission. E2B cloud access is governed separately by the plugin's
-user policy. Use only tools actually available in this request; do not invent a
-tool or a sub-agent handoff. Do not infer that cloud execution is forbidden just
-because a host-local tool requires an AstrBot administrator.
+The cloud sandbox plugin has its own access policy. Use only tools available
+in this request. Do not invent a tool or a sub-agent handoff.
 """
 
-E2B_DEFAULT_PROMPT = """
-[Default code execution environment: E2B cloud sandbox]
-The current user has passed the E2B plugin's user access policy. E2B execution
-does not require AstrBot administrator status.
-For general code execution, calculations, plotting, and processing user-provided
-attachments, directly prefer e2b_sandbox_run_python_code. Do not first try host
-execution or wait for the user to explicitly ask for a cloud sandbox. This tool
-automatically creates or reuses the session sandbox; a separate create call is
-normally unnecessary. Shell commands needed for these cloud tasks can be run
-through Python subprocess inside E2B, subject to the same execution timeout.
-E2B has its own files, processes, packages, network, and operating system. Host
-paths and host Skills are not automatically present in E2B. Never present E2B
-inspection results as the state of the AstrBot host or another target server.
-For an explicit host/server task, use the authorized tools for that target or
-explain the missing access; do not silently redirect the task to E2B. If the
-target of an environment inspection is unclear, clarify which machine is meant.
-An E2B service or interpreter failure is not evidence of missing AstrBot admin
-permissions. Do not fall back to host execution to bypass a cloud failure.
-Deliver generated files with the available E2B file tools; a sandbox path alone
-is not a delivered attachment.
+CLOUD_DEFAULT_PROMPT = f"""
+[Default code execution environment: multi-provider cloud sandbox]
+For calculations, plotting, code execution and processing attachments, prefer
+{CLOUD_EXECUTION_TOOL}. The plugin chooses the provider for a new session
+and reuses its sandbox. Shell commands can run there via Python subprocess.
+The plugin, AstrBot's built-in sandbox and the host have separate files and
+processes. Use the requested environment for explicit host or server tasks.
+Never switch to host execution to bypass a cloud failure.
 """
+
+
+def has_legacy_persona(context):
+    """兼容数据库中直接列出的旧工具名和按插件分组的选择。"""
+    manager = getattr(context, "persona_manager", None)
+    personas = getattr(manager, "personas", None) or getattr(manager, "personas_v3", None) or ()
+    for persona in personas:
+        entries = persona.get("tools") if isinstance(persona, dict) else getattr(persona, "tools", None)
+        for entry in entries or ():
+            if isinstance(entry, str) and entry in LEGACY_TOOL_NAMES:
+                return True
+            if (
+                isinstance(entry, dict)
+                and entry.get("kind") == "tool"
+                and entry.get("source") == "plugin"
+                and entry.get("source_id") in PLUGIN_SOURCES
+                and any(isinstance(item, str) and item in LEGACY_TOOL_NAMES for item in entry.get("items") or ())
+            ):
+                return True
+    return False
+
+
+def expose_cloud_tools(request, plugin):
+    """只改当前请求中已通过宿主筛选的工具副本，权限包装和回调保持不变。"""
+    tool_set = getattr(request, "func_tool", None)
+    tools = getattr(tool_set, "tools", None) or ()
+    published = {tool.name for tool in tools}
+    replacements = {}
+    for tool in tools:
+        new_name = LEGACY_TOOL_NAMES.get(tool.name)
+        if not new_name or new_name in published or not getattr(tool, "active", True):
+            continue
+        ref = getattr(tool, "resource_ref", None)
+        # 4.29 的权限代理没有 resource_ref，包装的原工具仍持有插件实例。
+        owner = getattr(getattr(tool, "_wrapped", tool), "plugin", None)
+        if owner is not plugin and getattr(ref, "source_id", None) not in PLUGIN_SOURCES:
+            continue
+        renamed = copy(tool)
+        renamed.name = new_name
+        # AstrBot 的权限代理在 call() 中按 self.name 读取旧权限，保留原实例上的绑定。
+        if callable(getattr(tool, "call", None)):
+            renamed.call = tool.call
+        replacements[id(tool)] = renamed
+    if replacements:
+        filtered = copy(tool_set)
+        filtered.tools = [replacements.get(id(tool), tool) for tool in tools]
+        request.func_tool = filtered
+
+
+def cloud_instructions(tool_set):
+    hints = [
+        "[Cloud sandbox] This plugin is session-scoped. Reuse the session for follow-up work. "
+        "Running Python creates or reconnects automatically. Do not use a top-level return. "
+        "The plugin requests auto-pause by default. Memory retention depends on the provider. "
+        "Never send sandbox paths as host attachments."
+    ]
+    lifecycle = [
+        f"cloud_sandbox_{op}" for op in ("status", "create", "pause", "resume", "kill")
+        if _has_active_tool(tool_set, f"cloud_sandbox_{op}")
+    ]
+    if lifecycle:
+        hints.append("Use lifecycle tools only when needed: " + ", ".join(lifecycle) + ".")
+    if _has_active_tool(tool_set, "cloud_sandbox_list_files"):
+        hints.append("Find cached exports with cloud_sandbox_list_files.")
+    if _has_active_tool(tool_set, "cloud_sandbox_send_file"):
+        hints.append("Deliver the chosen export with cloud_sandbox_send_file.")
+    return " ".join(hints)
 
 
 def _has_active_tool(tool_set, name):
@@ -87,8 +143,8 @@ def apply_execution_policy(context, event, request, config, logger):
         if LOCAL_RESTRICTED_PROMPT not in request.system_prompt:
             request.system_prompt += "\n" + LOCAL_RESTRICTED_PROMPT
 
-    available = _has_active_tool(tool_set, E2B_EXECUTION_TOOL)
+    available = _has_active_tool(tool_set, CLOUD_EXECUTION_TOOL)
     if available and config_get(config, "prefer_e2b_for_code", True) is not False:
-        if E2B_DEFAULT_PROMPT not in request.system_prompt:
-            request.system_prompt += "\n" + E2B_DEFAULT_PROMPT
+        if CLOUD_DEFAULT_PROMPT not in request.system_prompt:
+            request.system_prompt += "\n" + CLOUD_DEFAULT_PROMPT
     return available

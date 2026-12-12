@@ -187,6 +187,18 @@ class SandboxRouter:
 
         return eligible, rejected, routing
 
+    def still_eligible(self, candidate: dict, *, group_policy: str, sandbox_sessions: dict) -> bool:
+        """等待期间策略、额度或账号可能变动。复用试算规则，不推进轮询游标。"""
+        eligible, _, _ = self._evaluate_candidates(
+            group_policy=group_policy, sandbox_sessions=sandbox_sessions,
+        )
+        return any(
+            item["account"]["account_id"] == candidate["account_id"]
+            and item["account"]["provider_id"] == candidate["provider_id"]
+            and item["internal"]["options"] == candidate["options"]
+            for item in eligible
+        )
+
     async def select_candidates(
         self,
         *,

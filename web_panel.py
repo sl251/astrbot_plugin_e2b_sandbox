@@ -28,6 +28,7 @@ from .constants import (
 from .cloud_check import CloudCheck, CloudTargetChanged
 from .providers import PauseMode
 from .panel_config import StaleSettingsError, public_settings, save_settings
+from .resource_pool import ResourceInUseError
 from .runtime_capacity import SandboxBusyError
 from .usage_store import LIMITS, nonnegative
 from .utils import config_get
@@ -128,8 +129,8 @@ class WebPanel:
         self._cloud_empty_keys = set()
         # 保存当前实例绑定的方法引用，确保卸载时不会误删重载后新实例或其他插件注册的路由
         self._routes = (
-            (SNAPSHOT_ROUTE, self._snapshot_view, ["GET"], "E2B 沙箱管理：脱敏本地快照"),
-            (ACTION_ROUTE, self._action_view, ["POST"], "E2B 沙箱管理操作"),
+            (SNAPSHOT_ROUTE, self._snapshot_view, ["GET"], "多云沙箱管理：脱敏本地快照"),
+            (ACTION_ROUTE, self._action_view, ["POST"], "多云沙箱管理操作"),
         )
 
     def register(self):
@@ -986,7 +987,9 @@ class WebPanel:
             if pool.get_internal_account(acc_id) is None:
                 raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
             try:
-                pool.delete_account(acc_id)
+                pool.delete_account(acc_id, sandbox_sessions=plugin.sandbox_sessions)
+            except ResourceInUseError as exc:
+                raise PanelError("account_in_use", str(exc), 409) from None
             except ValueError:
                 raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
             return {"deleted": True}
@@ -1041,7 +1044,13 @@ class WebPanel:
             if pool.get_internal_account(acc_id) is None:
                 raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
             try:
-                pool.remove_credential(account_id=acc_id, cred_id=cred_id)
+                pool.remove_credential(
+                    account_id=acc_id, cred_id=cred_id, sandbox_sessions=plugin.sandbox_sessions,
+                )
+            except KeyError:
+                raise PanelError("credential_not_found", "该账号中没有此凭据。", 404) from None
+            except ResourceInUseError as exc:
+                raise PanelError("credential_in_use", str(exc), 409) from None
             except ValueError:
                 raise PanelError("account_readonly", "遗留或静态配置账号的密钥请在插件配置中修改。", 409) from None
             return {"removed": True}

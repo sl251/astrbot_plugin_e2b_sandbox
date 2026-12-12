@@ -1,4 +1,4 @@
-"""注册给大语言模型（LLM）调用的 E2B 云沙箱 FunctionTool 工具定义与异常脱敏包装器。"""
+"""注册给大语言模型（LLM）调用的 多云沙箱 FunctionTool 工具定义与异常脱敏包装器。"""
 
 import traceback
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ from typing import Any
 from astrbot.api import FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent
 
+from .execution_policy import CLOUD_EXECUTION_TOOL
 from .runtime_capacity import SandboxBusyError
 from .usage_store import UsageLimitReached
 
@@ -23,7 +24,7 @@ def sandbox_action(method):
         except UsageLimitReached as exc:
             return str(exc)
         except Exception as exc:
-            logger.error(f"[E2B] {method.__name__} failed: {self._key_pool.redact(traceback.format_exc())}")
+            logger.error(f"[Cloud Sandbox] {method.__name__} failed: {self._key_pool.redact(traceback.format_exc())}")
             return f"Error: {self._key_pool.redact(exc)}"
     return wrapped
 
@@ -31,14 +32,13 @@ def sandbox_action(method):
 @dataclass
 class RunPythonCodeTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_run_python_code"
+    name: str = CLOUD_EXECUTION_TOOL
     description: str = (
-        "Execute Python in an isolated, session-scoped E2B cloud sandbox. "
-        "Prefer this tool for general code execution, calculations, plotting, and user-provided files. "
-        "Access follows the E2B plugin's user policy, independently of AstrBot admin status. "
-        "Automatically creates or reuses the session sandbox. "
-        "For cloud tasks, Python subprocess can execute shell commands inside E2B. "
-        "This environment is not the AstrBot host or another user-specified server."
+        "Execute Python in the plugin's isolated session cloud sandbox. "
+        "The plugin routes new sessions to a configured provider and reuses existing sandboxes. "
+        "Use SANDBOX_UPLOAD_DIR as the Python string path to the attachment directory. "
+        "Access follows plugin policy independently of AstrBot admin status. "
+        "This is not the AstrBot host or AstrBot's built-in sandbox."
     )
     parameters: dict = field(
         default_factory=lambda: {
@@ -50,11 +50,11 @@ class RunPythonCodeTool(FunctionTool):
                 },
                 "template": {
                     "type": "string",
-                    "description": "Optional E2B template ID used only when creating a new sandbox.",
+                    "description": "Optional provider-specific template for a new sandbox. Omit for automatic selection.",
                 },
                 "auto_pause": {
                     "type": "boolean",
-                    "description": "Whether to automatically pause the sandbox after execution. Default is true.",
+                    "description": "Request auto-pause after execution if supported. Defaults to true.",
                 },
             },
             "required": ["code"],
@@ -79,10 +79,10 @@ class RunPythonCodeTool(FunctionTool):
 @dataclass
 class CreateSandboxTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_create"
+    name: str = "cloud_sandbox_create"
     description: str = (
         "Explicitly pre-warm a sandbox for the current session without running code. "
-        "Not needed before e2b_sandbox_run_python_code, which creates or reuses one automatically."
+        "Python execution creates or reuses a sandbox automatically."
     )
     parameters: dict = field(
         default_factory=lambda: {
@@ -90,7 +90,7 @@ class CreateSandboxTool(FunctionTool):
             "properties": {
                 "template": {
                     "type": "string",
-                    "description": "Optional E2B template ID for the sandbox to create.",
+                    "description": "Optional provider-specific template. Omit to use the configured default.",
                 },
             },
         }
@@ -103,7 +103,7 @@ class CreateSandboxTool(FunctionTool):
 @dataclass
 class ResumeSandboxTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_resume"
+    name: str = "cloud_sandbox_resume"
     description: str = "Resume or reconnect to the current session's existing sandbox."
     parameters: dict = field(
         default_factory=lambda: {
@@ -124,8 +124,8 @@ class ResumeSandboxTool(FunctionTool):
 @dataclass
 class PauseSandboxTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_pause"
-    description: str = "Pause the current session's sandbox and preserve its filesystem and memory state."
+    name: str = "cloud_sandbox_pause"
+    description: str = "Request a pause if supported. Memory retention depends on the provider and pause mode."
     parameters: dict = field(
         default_factory=lambda: {
             "type": "object",
@@ -145,7 +145,7 @@ class PauseSandboxTool(FunctionTool):
 @dataclass
 class KillSandboxTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_kill"
+    name: str = "cloud_sandbox_kill"
     description: str = "Kill the current session's sandbox and delete its state permanently."
     parameters: dict = field(
         default_factory=lambda: {
@@ -166,8 +166,8 @@ class KillSandboxTool(FunctionTool):
 @dataclass
 class SandboxStatusTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_status"
-    description: str = "Get the current session sandbox ID, status, template, and last active time."
+    name: str = "cloud_sandbox_status"
+    description: str = "Get the session sandbox ID, provider, status, directories, pause mode, template and last activity."
     parameters: dict = field(
         default_factory=lambda: {
             "type": "object",
@@ -187,7 +187,7 @@ class SandboxStatusTool(FunctionTool):
 @dataclass
 class ListFilesTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_list_files"
+    name: str = "cloud_sandbox_list_files"
     description: str = "List unexpired generated files cached for the current session, including earlier executions."
     parameters: dict = field(
         default_factory=lambda: {
@@ -208,7 +208,7 @@ class ListFilesTool(FunctionTool):
 @dataclass
 class SendFileTool(FunctionTool):
     plugin: Any = field(repr=False, default=None)
-    name: str = "e2b_sandbox_send_file"
+    name: str = "cloud_sandbox_send_file"
     description: str = "Send one cached generated file to the user by export name, source path, or 1-based index."
     parameters: dict = field(
         default_factory=lambda: {
@@ -216,11 +216,11 @@ class SendFileTool(FunctionTool):
             "properties": {
                 "file_name": {
                     "type": "string",
-                    "description": "Exact export name or source path shown by e2b_sandbox_list_files.",
+                    "description": "Exact cached export name or source path.",
                 },
                 "file_index": {
                     "type": "integer",
-                    "description": "1-based index from e2b_sandbox_list_files when the file name is unknown.",
+                    "description": "1-based index of the cached export when its name is unknown.",
                 },
             },
         }

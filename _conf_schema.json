@@ -247,7 +247,7 @@
       "default_template": {
         "type": "string",
         "description": "默认模板 ID",
-        "hint": "留空使用 E2B 默认环境。",
+        "hint": "仅用于 E2B，账号模板优先。",
         "default": ""
       },
       "prefer_e2b_for_code": {

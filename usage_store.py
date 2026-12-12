@@ -1023,9 +1023,14 @@ class UsageStore:
                 (str(cred_id), str(account_id), sealed, str(fingerprint), str(alias or ""), float(now)),
             )
 
-    def remove_account_credential(self, cred_id: str):
+    def remove_account_credential(self, account_id: str, cred_id: str):
         with self.db:
-            self.db.execute("DELETE FROM account_credentials WHERE cred_id = ?", (str(cred_id),))
+            result = self.db.execute(
+                "DELETE FROM account_credentials WHERE account_id = ? AND cred_id = ?",
+                (str(account_id), str(cred_id)),
+            )
+            if not result.rowcount:
+                raise KeyError("未找到对应账号的凭据。")
 
     def set_credential_retired(self, cred_id: str, retired: bool):
         with self.db:

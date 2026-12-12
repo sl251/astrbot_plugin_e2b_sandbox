@@ -1,4 +1,4 @@
-# AstrBot E2B 云沙箱插件
+# AstrBot 多云沙箱插件
 
 [![Release](https://img.shields.io/github/v/release/sl251/astrbot_plugin_e2b_sandbox?color=blueviolet)](https://github.com/sl251/astrbot_plugin_e2b_sandbox/releases/latest)
 [![Stars](https://img.shields.io/github/stars/sl251/astrbot_plugin_e2b_sandbox)](https://github.com/sl251/astrbot_plugin_e2b_sandbox/stargazers)
@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-blue)
 [![License](https://img.shields.io/github/license/sl251/astrbot_plugin_e2b_sandbox)](LICENSE)
 
-面向 AstrBot 的大模型与 Agent 云端执行基础设施，通过默认的 [E2B](https://e2b.dev/) 或其他沙箱供应商提供独立的 Python 运行环境、会话级状态管理和文件交互能力
+为 AstrBot 提供独立的 Python 云沙箱。可接入 [E2B](https://e2b.dev/)、Freestyle、Blaxel 和 E2B 兼容端点，按会话复用环境。
 
 模型通过工具调用执行代码、读写文件并获取运行结果，计算任务在云端完成，与 AstrBot 宿主机分离，支持 Windows、Linux 和 Docker 部署
 
@@ -14,7 +14,7 @@
 
 - **云端执行**：为模型提供独立的 Python 运行环境，支持代码执行、依赖安装和网络访问
 - **文件交互**：支持聊天附件上传、生成文件及多张图片回传
-- **会话持久化**：多轮工具调用共享沙箱内的文件与变量，支持自动休眠、恢复和销毁
+- **会话持久化**：会话复用沙箱，休眠后的文件和变量保留能力取决于供应商
 - **资源调度**：多云凭据池、账号调度、故障切换、并发控制与请求排队
 - **访问控制**：用户白名单、群聊规则及成员级沙箱隔离
 - **可观测性**：WebUI 控制台、运行统计、执行历史、费用估算及用量限制
@@ -25,7 +25,7 @@
 flowchart LR
     U["LLM / Agent"] <-->|工具调用| A["AstrBot"]
     subgraph Host["AstrBot 宿主机"]
-        A <--> P["E2B 沙箱插件"]
+        A <--> P["多云沙箱插件"]
         P -.- W["WebUI 控制台"]
     end
     P <-->|代码 / 文件| C["云沙箱供应商（默认 E2B）"]
@@ -34,9 +34,9 @@ flowchart LR
 
 ## 管理控制台
 
-入口：AstrBot WebUI → 插件 → E2B 云沙箱插件 → dashboard
+在 AstrBot WebUI 打开「插件 → 多云沙箱 → dashboard」。
 
-![E2B 云沙箱控制台](docs/assets/dashboard.png)
+![多云沙箱控制台](docs/assets/dashboard.png)
 
 在「沙箱实例」查看生命周期、凭据和执行记录。查看本地统计不会唤醒休眠沙箱
 
@@ -48,12 +48,12 @@ flowchart LR
    https://github.com/sl251/astrbot_plugin_e2b_sandbox
    ```
 
-2. 前往 [E2B 控制台](https://console.e2b.dev/) 注册并创建 API Key
+2. 使用 E2B 时，在 [E2B 控制台](https://console.e2b.dev/) 创建 API Key。使用其他供应商时，在插件的「云服务」中添加独立账号即可。
 3. 打开插件配置，填写以下内容：
 
    | 设置 | 怎么填 |
    | --- | --- |
-   | E2B API Keys | 填入刚创建的 Key，每行一个 |
+   | E2B API Keys | 仅填 E2B 的 Key，每行一个，使用其他供应商可留空 |
    | 代理地址 | 能直连 E2B 就留空，否则填写 AstrBot 所在环境可访问的代理 |
    | 白名单用户 ID | 填写自己的用户 ID（如 QQ 号）。白名单默认开启且为空，不填写就无法正常试用（允许全群的例外规则除外） |
 
@@ -61,7 +61,19 @@ flowchart LR
 
 **不用开启 AstrBot 自带的沙箱** 在「设置 → 普通配置 → 使用电脑能力 → 运行环境」中选择 `none` 即可；仍需要本机执行功能时可选择 `local`，并保留本机执行需要管理员的限制
 
-如果手动限制了人格的可用工具，请确认启用了 `e2b_sandbox_*` 工具
+### 模型工具
+
+模型通过 `cloud_sandbox_run_python_code` 执行 Python。插件为新会话选择供应商，后续调用沿用该会话的沙箱。AstrBot 自带沙箱和本机运行环境各自独立，不能直接读取本插件的文件。
+
+| 用途 | 模型可见的工具 |
+| --- | --- |
+| 执行代码，自动创建或复用 | `cloud_sandbox_run_python_code` |
+| 查看状态和管理实例 | `cloud_sandbox_status`、`cloud_sandbox_create`、`cloud_sandbox_pause`、`cloud_sandbox_resume`、`cloud_sandbox_kill` |
+| 列出和回传文件 | `cloud_sandbox_list_files`、`cloud_sandbox_send_file` |
+
+新安装在 AstrBot 人格中选择 `cloud_sandbox_*`。升级安装保留原有 `e2b_sandbox_*` 注册名、权限和人格选择，插件在处理模型请求时把已启用的工具映射为新名称。无需重复勾选或迁移数据库。手写提示词中的旧工具名请同步替换。
+
+附件上传目录由实际供应商决定。代码中可用 `os.path.join(SANDBOX_UPLOAD_DIR, "data.csv")` 定位文件，先导入 `os`。
 
 <details>
 <summary>依赖没有自动安装？</summary>
@@ -76,7 +88,7 @@ pip install 'e2b-code-interpreter>=2.3.0,<3.0.0'
 
 ### 首次试用
 
-私聊发「用 E2B 云沙箱生成一份三行的示例 CSV，先不用发送」。确认生成后，再让它用沙箱跑一次简单计算，最后说「把前面那份 CSV 发给我」。在控制台的「概览」里可以确认是否真的调用了沙箱
+私聊发「用多云沙箱生成一份三行的示例 CSV，先不用发送」。确认生成后，再让它用沙箱跑一次简单计算，最后说「把前面那份 CSV 发给我」。在控制台的「概览」里可以确认是否真的调用了沙箱
 
 从 v1.8.1 起，同一会话里先前导出的文件可以在后续轮次继续回传。后续执行没有生成文件或报错，不会清空旧列表；文件过期或插件重载后不再保留在列表里
 
@@ -89,7 +101,7 @@ pip install 'e2b-code-interpreter>=2.3.0,<3.0.0'
 | `e2b`（默认） | 原生 Code Interpreter | 随 SDK 能力提供 |
 | `freestyle` | MicroVM 内的常驻 Python Worker | 支持，已保存实例可按上限清理 |
 | `e2b_compatible` | 原生 Code Interpreter 或常驻 Python Worker | 按端点与账号能力配置，包含 Novita 预设和自定义端点 |
-| `blaxel` | MicroVM 内的常驻 Python Worker | 支持 |
+| `blaxel` | MicroVM 内的常驻 Python Worker | 等待自动缩容确认，未确认时保留运行名额 |
 
 - 新会话可按免费优先、固定优先级、轮询或最少负载调度。付费账号自动回退默认关闭
 - 在「访问控制」为群聊指定供应商或账号，在「云服务」试算新会话分配结果。直接指定付费账号时，即使关闭付费回退也可能使用该账号
@@ -122,8 +134,8 @@ pip install 'e2b-code-interpreter>=2.3.0,<3.0.0'
 
 ## 使用须知
 
-- 默认群聊使用共享沙箱（`session`），群成员之间没有文件隔离。处理个人文件时建议切换为成员独立模式（`group_member`），并注意文件会上传至 E2B
-- 默认执行完成后自动休眠，仍在运行的空闲沙箱会在 30 秒后暂停；休眠超过 12 小时后自动销毁，重要文件请及时保存
+- 默认群聊使用共享沙箱（`session`），群成员之间没有文件隔离。处理个人文件时建议切换为成员独立模式（`group_member`），并注意文件会上传至实际选中的供应商
+- 默认在执行结束后请求暂停。未确认暂停时仍保留运行名额，不支持暂停的沙箱会在空闲清理时销毁。已暂停的沙箱默认保留 12 小时，请及时保存重要文件
 - 默认同时运行 3 台沙箱，单个附件上传上限 20 MB，单个回传文件上限 5 MB，可在设置中调整
 - 支持关联同一聊天中 30 分钟内发送的附件，首次测试建议使用不含隐私的数据
 - 插件对宿主机附件下载和本地文件访问设有安全限制；建议保留白名单及 AstrBot 本机执行权限限制

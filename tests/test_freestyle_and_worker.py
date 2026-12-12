@@ -867,12 +867,12 @@ class FreestyleEndToEndPluginTests(unittest.IsolatedAsyncioTestCase):
         self.plugin = main_mod.Main(
             self.context,
             {
-                "e2b_api_keys": ["fs_test_key # Freestyle"],
                 "default_provider": "freestyle",
                 "enable_user_whitelist": False,
             },
         )
         self.plugin._start_maintenance = lambda: None
+        self.plugin._resource_pool.save_account(provider_id="freestyle", alias="test", api_key="fs_test_key")
         self.plugin._providers.register(
             FreestyleProvider(base_url=self.base_url, allow_private_endpoint=True),
         )
@@ -887,7 +887,7 @@ class FreestyleEndToEndPluginTests(unittest.IsolatedAsyncioTestCase):
         self.directory.cleanup()
 
     async def test_run_python_code_full_flow_with_upload_image_pause_reconnect_and_kill(self):
-        # 1) 用户先发送本地附件，确认路径提示注入为 /root/workspace/uploads/
+        # 1) 用户先发送本地附件，确认路径提示使用运行时变量
         sample = Path(self.directory.name) / "data.txt"
         sample.write_text("41", encoding="utf-8")
 
@@ -904,15 +904,15 @@ class FreestyleEndToEndPluginTests(unittest.IsolatedAsyncioTestCase):
 
         req_hint = types.SimpleNamespace(
             func_tool=types.SimpleNamespace(
-                tools=[types.SimpleNamespace(name="e2b_sandbox_run_python_code", active=True)],
+                tools=[types.SimpleNamespace(name="cloud_sandbox_run_python_code", active=True)],
                 get_tool=lambda n: types.SimpleNamespace(name=n, active=True)
-                if n == "e2b_sandbox_run_python_code"
+                if n == "cloud_sandbox_run_python_code"
                 else None,
             ),
             system_prompt="",
         )
         await self.plugin.inject_file_hint(msg_file, req_hint)
-        self.assertIn("/root/workspace/uploads/data.txt", req_hint.system_prompt)
+        self.assertIn("os.path.join(SANDBOX_UPLOAD_DIR, 'data.txt')", req_hint.system_prompt)
 
         # 2) 第 1 轮 run_python_code：读取上传文件、写持久变量与输出文件、通过 display() 回传 PNG、自动暂停
         ev_round1 = Event("fs_user")
@@ -920,7 +920,7 @@ class FreestyleEndToEndPluginTests(unittest.IsolatedAsyncioTestCase):
         out1 = await self.plugin.run_python_code(
             ev_round1,
             (
-                "with open('/root/workspace/uploads/data.txt', 'r', encoding='utf-8') as f:\n"
+                "import os\nwith open(os.path.join(SANDBOX_UPLOAD_DIR, 'data.txt'), 'r', encoding='utf-8') as f:\n"
                 "    base_val = int(f.read().strip())\n"
                 "with open('/root/workspace/report.txt', 'w', encoding='utf-8') as f:\n"
                 "    f.write('done')\n"

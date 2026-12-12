@@ -615,11 +615,16 @@ class MediaMixin:
             normalized["_trusted_hydrated"] = True
         return normalized
 
-    def _resolve_remote_path(self, name: str, upload_dir: str | None = None):
+    @staticmethod
+    def _attachment_filename(name: str):
         raw_path = str(name).strip().replace("\\", "/")
         filename = posixpath.basename(raw_path)
         if filename in ("", ".", "..") or "\x00" in filename:
             raise ValueError("Invalid attachment filename")
+        return filename
+
+    def _resolve_remote_path(self, name: str, upload_dir: str | None = None):
+        filename = self._attachment_filename(name)
         target_dir = (upload_dir or DEFAULT_UPLOAD_DIR).rstrip("/") or DEFAULT_UPLOAD_DIR
         return posixpath.join(target_dir, filename)
 

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
-from helpers import FakeSDK, Query, State, TestDirectory, load_main
+from helpers import Event, FakeSDK, Query, State, TestDirectory, load_main
 
 main = load_main()
 panel_module = importlib.import_module("sandbox_plugin_test.web_panel")
@@ -101,6 +101,64 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
 
     async def act(self, action, **fields):
         return await self.panel.handle_action(FakeRequest("POST", {"action": action, **fields}))
+
+    async def test_connection_counts_do_not_override_zero_balance_or_hide_calibration(self):
+        acc_id = "e2b_legacy"
+        calibrated = await self.act("calibrate_quota", account_id=acc_id, remaining_usd=0)
+        self.assertEqual(calibrated.status_code, 200)
+        self.assertIsNone((await self.act("simulate_routing")).content["data"]["selected"])
+        health = await self.act("test_account", account_id=acc_id)
+        self.assertTrue(health.content["data"]["ok"])
+        quota = next(a["quota"] for a in self.panel.snapshot()["accounts"] if a["account_id"] == acc_id)
+        self.assertEqual(quota["quota_source"], "calibrated_ledger")
+        self.assertEqual(quota["remaining_usd"], 0)
+        self.assertEqual(quota["saved_vm_limit"], 0)
+        self.assertTrue(quota["exhausted"])
+        self.assertIsNone((await self.act("simulate_routing")).content["data"]["selected"])
+        self.assertIn("没有可用", await self.plugin.run_python_code(Event(), "print(1)"))
+        self.assertEqual(FakeSDK.create_count, 0)
+
+        pool = self.plugin._resource_pool
+        pool.record_health(acc_id, ok=True, quota_payload={"remaining_usd": 0, "limit_usd": 5})
+        await self.act("test_account", account_id=acc_id)
+        quota = pool.compute_quota(pool.get_internal_account(acc_id))
+        self.assertEqual(quota["quota_source"], "official_api")
+        self.assertTrue(quota["exhausted"])
+
+    async def test_deletion_rechecks_owner_and_busy_bindings(self):
+        pool = self.plugin._resource_pool
+        a, b = [
+            pool.save_account(provider_id="freestyle", alias=name, api_key="synthetic_" + name)
+            for name in ("account_a", "account_b")
+        ]
+        acc_id = a["account_id"]
+        key = a["credentials"][0]
+        cred_id = key["cred_id"]
+        wrong = await self.act("remove_credential", account_id=b["account_id"], cred_id=cred_id)
+        self.assertEqual(wrong.status_code, 404)
+        self.assertEqual(pool.get_internal_account(acc_id)["credentials"][0]["cred_id"], cred_id)
+
+        async def assert_in_use():
+            removed = await self.act("remove_credential", account_id=acc_id, cred_id=cred_id)
+            deleted = await self.act("delete_account", account_id=acc_id)
+            self.assertEqual(removed.status_code, 409)
+            self.assertEqual(removed.content["data"]["code"], "credential_in_use")
+            self.assertEqual(deleted.status_code, 409)
+            self.assertEqual(deleted.content["data"]["code"], "account_in_use")
+
+        async with pool.creation_lock(key["fingerprint"]):
+            await assert_in_use()
+        for status in ("starting", "paused", "running", "unknown"):
+            self.plugin._update_sandbox_session(
+                "test:friend:user", "vm", provider_id="freestyle", status=status,
+                account_id=acc_id, key_id=key["fingerprint"],
+            )
+            await assert_in_use()
+        extra = pool.add_credential(account_id=acc_id, secret="synthetic_unused")
+        free = await self.act("remove_credential", account_id=acc_id, cred_id=extra)
+        self.assertEqual(free.status_code, 200)
+        self.plugin._delete_sandbox_session("test:friend:user")
+        self.assertEqual((await self.act("delete_account", account_id=acc_id)).status_code, 200)
 
     async def test_multi_provider_snapshot_and_management_actions(self):
         # 1. 快照默认携带 providers / accounts / routing / extensions 且不泄露明文密钥

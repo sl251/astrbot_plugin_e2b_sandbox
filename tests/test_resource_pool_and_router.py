@@ -1,5 +1,6 @@
 """Phase 2B 多云凭据池、四态额度账本、路由调度、Saved VM LRU 与多云对账测试。"""
 
+import asyncio
 import importlib
 import json
 import sqlite3
@@ -114,7 +115,7 @@ class FakeCloudProvider(SandboxProvider):
         return True
 
     async def create(self, *, api_key, timeout, proxy="", template="", metadata=None, on_start=None, check_available=None, options=None):
-        self.create_calls.append({"api_key": api_key, "options": dict(options or {})})
+        self.create_calls.append({"api_key": api_key, "options": dict(options or {}), "template": template})
         if callable(on_start):
             on_start()
         if self.reject_next_create:
@@ -294,6 +295,137 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
         bx_view = next(a for a in pool.list_accounts(provider_id="blaxel"))
         self.assertEqual(bx_view["quota"]["quota_source"], "unknown")
         self.assertIsNone(bx_view["quota"]["remaining_usd"])
+
+    async def test_missing_provider_account_never_borrows_legacy_key(self):
+        plugin = self.plugin
+        cloud = FakeCloudProvider("freestyle", "Freestyle")
+        plugin._providers.register(cloud)
+        plugin.config["default_provider"] = "freestyle"
+        event = Event()
+        policy = plugin._group_provider_policy(event)
+        self.assertIsNone(plugin._router.simulate(group_policy=policy)["selected"])
+        self.assertIn("没有可用", await plugin.run_python_code(event, "print(1)"))
+        self.assertEqual(cloud.create_calls, [])
+        self.assertFalse(plugin._capacity.occupied)
+        key_id = plugin._key_pool._order[0]
+        for account_id in ("", "e2b_legacy"):
+            with self.assertRaises(RuntimeError):
+                plugin._sdk_options(provider_id="freestyle", account_id=account_id, key_id=key_id)
+        with self.assertRaises(RuntimeError):
+            plugin._sdk_options(provider_id="freestyle")
+        account = plugin._resource_pool.save_account(provider_id="freestyle", alias="test", api_key="fake_fs")
+        with self.assertRaises(RuntimeError):
+            plugin._sdk_options(provider_id="blaxel", account_id=account["account_id"])
+        with self.assertRaises(ValueError):
+            plugin._resource_pool.save_account(
+                account_id=account["account_id"], provider_id="blaxel", alias="test",
+            )
+
+    async def test_disabled_legacy_account_stops_resume_but_allows_cleanup(self):
+        plugin = self.plugin
+        event = Event()
+        await plugin.run_python_code(event, "print(1)")
+        session = plugin.sandbox_sessions[plugin._get_session_id(event)]
+        self.assertEqual(session["status"], "paused")
+        self.assertFalse(session.get("account_id"))
+        plugin._resource_pool.save_account(
+            account_id="e2b_legacy", provider_id="e2b", state="disabled", alias="legacy",
+        )
+        self.assertIn("停用", await plugin.resume_session_sandbox(event))
+        self.assertIn("停用", await plugin.run_python_code(event, "print(2)"))
+        self.assertEqual(FakeSDK.connect_count, 0)
+        self.assertIn("Sandbox killed", await plugin.kill_session_sandbox(event))
+
+    async def test_policy_changes_while_waiting_for_create_lock(self):
+        plugin = self.plugin
+        pool, router = plugin._resource_pool, plugin._router
+        cloud = FakeCloudProvider("mock_paid", "Paid")
+        plugin._providers.register(cloud)
+        pool.set_provider_state("e2b", "disabled")
+        account = pool.save_account(provider_id="mock_paid", alias="paid", api_key="fake_paid", lane="paid")
+        acc_id = account["account_id"]
+        lock = pool.creation_lock(account["credentials"][0]["fingerprint"])
+        event = Event()
+        for change in ("paid", "provider", "quota", "group"):
+            with self.subTest(change=change):
+                event.unified_msg_origin = "test:GroupMessage:789"
+                router.set_routing_config(strategy="round_robin", allow_paid_fallback=True)
+                pool.set_provider_state("mock_paid", "enabled")
+                pool.calibrate_quota(acc_id, None)
+                self.assertIsNotNone(router.simulate()["selected"])
+                waiting = asyncio.Event()
+
+                def create_lock(key):
+                    waiting.set()
+                    return lock
+
+                with patch.object(pool, "creation_lock", side_effect=create_lock):
+                    async with lock:
+                        work = asyncio.create_task(plugin.run_python_code(event, "print(42)"))
+                        await asyncio.wait_for(waiting.wait(), 3)
+                        if change == "paid":
+                            router.set_routing_config(strategy="round_robin", allow_paid_fallback=False)
+                        elif change == "provider":
+                            pool.set_provider_state("mock_paid", "disabled")
+                        elif change == "quota":
+                            pool.calibrate_quota(acc_id, 0)
+                        else:
+                            plugin.set_group_policy(plugin._group_identity(event), "provider:e2b")
+                        self.assertIsNone(router.simulate(group_policy=plugin._group_provider_policy(event))["selected"])
+                    self.assertIn("No eligible sandbox account", await asyncio.wait_for(work, 3))
+                self.assertEqual(cloud.create_calls, [])
+                self.assertFalse(plugin.sandbox_sessions)
+                self.assertFalse(plugin._capacity.occupied)
+
+        router.set_routing_config(strategy="priority", allow_paid_fallback=False)
+        plugin.set_group_policy(plugin._group_identity(event), f"account:{acc_id}")
+        self.assertIn("ran@mock_paid", await plugin.run_python_code(event, "print(43)"))
+
+    async def test_template_and_directories_follow_selected_handle(self):
+        plugin = self.plugin
+        plugin.config["default_template"] = "legacy-image"
+        plugin._resource_pool.set_provider_state("e2b", "disabled")
+        cloud = FakeCloudProvider("mock_fs", "FS")
+        plugin._providers.register(cloud)
+        plugin._resource_pool.save_account(
+            provider_id="mock_fs", alias="test", api_key="fake_fs", options={"template": "account-image"},
+        )
+        for explicit, expected in (("", "account-image"), ("custom", "custom")):
+            event = Event(expected)
+            sid = plugin._get_session_id(event)
+            await plugin.run_python_code(event, "print(1)", template=explicit)
+            self.assertEqual(cloud.create_calls[-1]["template"], expected)
+            self.assertEqual(plugin.sandbox_sessions[sid]["template"], expected)
+            self.assertEqual(plugin._session_work_dirs(sid), ("/workspace", "/workspace/uploads"))
+            handle = cloud.handles[plugin.sandbox_sessions[sid]["sandbox_id"]]
+            handle.work_dir, handle.upload_dir = "/custom", "/custom/in"
+            await plugin.run_python_code(event, "print(2)")
+            self.assertEqual(plugin._session_work_dirs(sid), ("/custom", "/custom/in"))
+            status = await plugin.get_session_sandbox_status(event)
+            for field in ("Provider: mock_fs", "Upload directory: /custom/in", "Pause mode: memory_and_disk"):
+                self.assertIn(field, status)
+            self.assertNotIn("fake_fs", status)
+
+    async def test_blaxel_pending_scale_to_zero_retains_slot_until_confirmed(self):
+        plugin = self.plugin
+        acc = plugin._resource_pool.save_account(provider_id="blaxel", alias="test", api_key="fake_bx")
+        sid = "test:friend:scale"
+        plugin._update_sandbox_session(
+            sid, "bx-1", provider_id="blaxel", account_id=acc["account_id"],
+            key_id=acc["credentials"][0]["fingerprint"], status="running",
+        )
+        await plugin._capacity.acquire(sid)
+        provider = plugin._get_provider("blaxel")
+        info = CloudSandboxInfo(sandbox_id="bx-1", provider_id="blaxel", state="running")
+        with patch.object(provider, "get_info", return_value=info), patch.object(plugin, "_stop_runtime") as stop:
+            self.assertFalse(await plugin._pause_session_safely(sid))
+            self.assertIn(sid, plugin._capacity.occupied)
+            stop.assert_not_called()
+            self.assertNotEqual(plugin.sandbox_sessions[sid]["status"], "paused")
+            info.state = "paused"
+            self.assertTrue(await plugin._pause_session_safely(sid))
+            self.assertNotIn(sid, plugin._capacity.occupied)
+            stop.assert_called_once()
 
     async def test_router_strategies_paid_lock_draining_and_failover(self):
         free_cloud = FakeCloudProvider("mock_free", "Mock Free")
@@ -479,7 +611,7 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
             acc_paid_obj = pool.get_internal_account(acc_paid["account_id"])
             self.assertEqual(len([c for c in acc_paid_obj["credentials"] if c["cred_id"] == c1]), 1)
 
-            # 4) 跨月累计校准消耗不重置；随后写入 Freestyle 扁平 saved_count 校验 fleet_counts
+            # 4) 跨月累计校准消耗不重置；Blaxel 的实例统计不能覆盖金额
             with patch.object(cfg_plugin._usage, "get_account_monthly_usage", return_value={"cfg_bx": {"calls": 0, "runtime_seconds": 0.0, "estimated_cost_usd": 0.0}}), \
                  patch.object(cfg_plugin._usage, "get_account_lifetime_cost", return_value={"cfg_bx": 25.0}):
                 quota_rollover = cfg_pool.compute_quota(cfg_pool.get_internal_account("cfg_bx"))
@@ -487,7 +619,8 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(quota_rollover["remaining_usd"], 75.0)
             cfg_pool.record_health("cfg_bx", ok=True, quota_payload={"saved_count": 7, "running_count": 2, "paused_count": 5})
             quota_after = next(a["quota"] for a in cfg_pool.list_accounts() if a["account_id"] == "cfg_bx")
-            self.assertEqual(quota_after["quota_source"], "fleet_counts")
+            self.assertEqual(quota_after["quota_source"], "calibrated_ledger")
+            self.assertEqual(quota_after["saved_vm_limit"], 0)
             self.assertEqual(quota_after["saved_vm_count"], 7)
         finally:
             await cfg_plugin.terminate()
