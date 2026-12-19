@@ -86,7 +86,9 @@
       status.appendChild(statusBadge(session));
       tr.appendChild(status);
 
-      tr.appendChild(element('td', 'instance-provider', providerName(session)));
+      const provider = element('td', 'instance-provider', providerName(session));
+      if (session.account_alias) provider.appendChild(element('span', 'instance-secondary', session.account_alias));
+      tr.appendChild(provider);
 
       const time = element('td', 'instance-activity');
       const relative = element('span', 'mono', formatRelativeTime(session.last_active, Date.now()));
@@ -169,6 +171,7 @@
       $('session-detail-lifecycle').replaceChildren(lifecycle);
       $('session-detail-binding').replaceChildren(makeDetails([
         ['云商', providerName(session)],
+        ['账号', session.account_alias || '—'],
         ['API Key', formatKeyDisplay(session.key_label, session.key_alias)],
         ['会话', [parsed.platform, parsed.title].filter(Boolean).join(' · ')],
         ['环境', session.template || '默认'],
@@ -231,7 +234,7 @@
           item.append(
             element('time', 'mono', formatLocalTime(entry.started)),
             resultNode,
-            element('span', 'instance-secondary', keys.get(entry.key_ref) || '—'),
+            element('span', 'instance-secondary', deps.historyKey?.(entry) || keys.get(entry.key_ref) || '—'),
             element('span', 'mono', Number.isFinite(entry.seconds) ? `${entry.seconds.toFixed(1)}s` : '—'),
           );
           return item;

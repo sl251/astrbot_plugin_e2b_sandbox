@@ -159,7 +159,7 @@
     grid-template-areas: "title state arrow" "quota count count"; padding-inline: 0;
   }
   .account-title { grid-area: title; gap: 8px; }
-  .account-row .chip { grid-area: state; justify-self: end; }
+  .account-row .account-state { grid-area: state; justify-self: end; }
   .account-row .account-quota { grid-area: quota; flex-direction: row; align-items: baseline; gap: 6px; flex-wrap: wrap; }
   .account-row .account-count { grid-area: count; justify-self: end; font-size: 12px; }
   .account-count::before { content: "Key "; color: var(--muted); }
@@ -169,3 +169,15 @@
   .provider-picker-item { padding-inline: 6px; gap: 5px; }
   #key-add-dialog .dialog-body { padding: 16px; }
 }
+
+.account-actions, #account-next { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.account-panel .native-panel-head { flex-wrap: wrap; }
+#account-next { padding: 8px 10px; margin-bottom: 10px; font-size: 13px; background: var(--primary-soft); border-radius: var(--radius-ctrl); }
+#account-next-text { flex: 1 1 145px; overflow-wrap: anywhere; }
+#session-account-reset { margin: 10px 12px 0; max-width: calc(100% - 24px); overflow-wrap: anywhere; height: auto; white-space: normal; }
+.account-state { display: grid; justify-items: start; gap: 4px; font-size: 12px; }
+.account-grid .account-live-link { color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
+#group-effect-preview, #group-scope-warning, #routing-cost { line-height: 1.55; overflow-wrap: anywhere; }
+
+.account-state .chip { max-width: 100%; }
+@media (max-width: 630px) { .account-state { justify-items: end; } }

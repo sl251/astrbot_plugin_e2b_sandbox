@@ -28,20 +28,29 @@ class SandboxRouter:
 
         stored_paid = self.usage.setting("allow_paid_fallback", "")
         if stored_paid in ("0", "1"):
-            allow_paid = stored_paid == "1"
+            mode = self.usage.setting("paid_mode", "mixed") if stored_paid == "1" else "off"
         else:
-            allow_paid = bool(config_get(self.config, "allow_paid_fallback", False))
-
+            mode = str(config_get(self.config, "paid_mode", "legacy"))
+            if mode == "legacy":
+                mode = "mixed" if config_get(self.config, "allow_paid_fallback", False) is True else "off"
+        if mode not in ("off", "fallback", "mixed"):
+            mode = "off"
         return {
+            "paid_mode": mode,
             "strategy": strategy,
-            "allow_paid_fallback": allow_paid,
+            "allow_paid_fallback": mode != "off",
         }
 
-    def set_routing_config(self, *, strategy: str, allow_paid_fallback: bool):
+    def set_routing_config(self, *, strategy: str, allow_paid_fallback: bool, paid_mode=None):
         if strategy not in ROUTING_STRATEGIES:
             raise ValueError("不支持的调度策略。")
+        if paid_mode is None:
+            paid_mode = "mixed" if allow_paid_fallback else "off"
+        if paid_mode not in ("off", "fallback", "mixed") or (paid_mode != "off") != allow_paid_fallback:
+            raise ValueError("付费策略无效。")
         with self.usage.db:
             self.usage.set_setting("routing_strategy", strategy)
+            self.usage.set_setting("paid_mode", paid_mode)
             self.usage.set_setting("allow_paid_fallback", "1" if allow_paid_fallback else "0")
         return self.get_routing_config()
 
@@ -79,13 +88,15 @@ class SandboxRouter:
         group_policy: str = "",
         sandbox_sessions: dict | None = None,
         mutate_cursor: bool = False,
+        accounts=None,
     ) -> tuple[list[dict], list[dict], dict]:
         routing = self.get_routing_config()
         strategy = routing["strategy"]
         allow_paid = routing["allow_paid_fallback"]
         policy_kind, policy_target = self.parse_policy(group_policy)
 
-        accounts = self.pool.list_accounts(sandbox_sessions=sandbox_sessions)
+        if accounts is None:
+            accounts = self.pool.list_accounts(sandbox_sessions=sandbox_sessions)
         loads = self._active_loads(sandbox_sessions)
         now = time.monotonic()
 
@@ -116,12 +127,15 @@ class SandboxRouter:
                 reason = "账号停新(Draining)"
             elif acc["state"] == "exhausted" or acc["quota"].get("exhausted"):
                 reason = "额度已耗尽"
+            elif acc["quota"].get("saved_full"):
+                reason = "休眠实例已达上限，请先清理"
             elif acc["lane"] == "paid" and not allow_paid and policy_kind != "account":
                 reason = "付费保护锁已开启"
             elif acc["credential_count"] == 0:
                 reason = "未配置凭据"
             elif acc["active_credential_count"] == 0:
-                reason = "凭据冷却中或已退役"
+                delays = [c["cooldown_seconds"] for c in acc["credentials"] if not c["retired"]]
+                reason = f"凭据冷却中，请在 {min(delays)} 秒后重试" if delays else "凭据均已停用"
 
             if reason:
                 rejected.append(
@@ -135,16 +149,12 @@ class SandboxRouter:
                 )
                 continue
 
-            internal = self.pool.get_internal_account(acc_id)
-            if not internal:
-                continue
             rem_usd = acc["quota"].get("remaining_usd")
             # remaining_usd 为 None 时按中性排位，确保有限数值的免费账号可准确比较
             rem_score = -float(rem_usd) if rem_usd is not None else 0.0
             eligible.append(
                 {
                     "account": acc,
-                    "internal": internal,
                     "load": loads.get(acc_id, 0),
                     "rem_score": rem_score,
                     "has_numeric_quota": 0 if rem_usd is not None else 1,
@@ -181,22 +191,37 @@ class SandboxRouter:
                 )
             )
         elif strategy == "round_robin" and eligible:
-            start = self._rr_cursor % len(eligible)
-            eligible = eligible[start:] + eligible[:start]
+            # 回退模式按分组轮询，避免付费账号数影响免费账号之间的分配比例。
+            lanes = ("free", "paid") if routing["paid_mode"] == "fallback" else (None,)
+            rotated = []
+            for lane in lanes:
+                group = [item for item in eligible if lane is None or item["account"]["lane"] == lane]
+                if group:
+                    start = self._rr_cursor % len(group)
+                    rotated.extend(group[start:] + group[:start])
+            eligible = rotated
             if mutate_cursor:
-                self._rr_cursor = (self._rr_cursor + 1) % len(eligible)
+                self._rr_cursor += 1
 
+        # 稳定分组，保留免费和付费各自的策略顺序。
+        if routing["paid_mode"] == "fallback":
+            eligible.sort(key=lambda item: item["account"]["lane"] == "paid")
         return eligible, rejected, routing
 
     def still_eligible(self, candidate: dict, *, group_policy: str, sandbox_sessions: dict) -> bool:
         """等待期间策略、额度或账号可能变动。复用试算规则，不推进轮询游标。"""
-        eligible, _, _ = self._evaluate_candidates(
+        eligible, _, routing = self._evaluate_candidates(
             group_policy=group_policy, sandbox_sessions=sandbox_sessions,
         )
+        # 领取候选后可能改为仅回退，或免费账号刚结束冷却，发请求前重新确认。
+        if (candidate["lane"] == "paid" and routing["paid_mode"] == "fallback"
+                and any(item["account"]["lane"] == "free" for item in eligible)):
+            return False
         return any(
-            item["account"]["account_id"] == candidate["account_id"]
+            item["account"]["lane"] == candidate["lane"]
+            and item["account"]["account_id"] == candidate["account_id"]
             and item["account"]["provider_id"] == candidate["provider_id"]
-            and item["internal"]["options"] == candidate["options"]
+            and item["account"]["options"] == candidate["options"]
             for item in eligible
         )
 
@@ -219,18 +244,30 @@ class SandboxRouter:
             chain.extend(creds)
         return chain
 
+    @staticmethod
+    def unavailable_reason(rejected):
+        reasons = list(dict.fromkeys(r["reason"] for r in rejected if not r["reason"].startswith("群策略")))
+        if not reasons:
+            return "未找到匹配的账号，请联系管理员检查绑定。"
+        if reasons == ["付费保护锁已开启"]:
+            return "仅有付费账号，自动付费已关闭。请联系管理员检查分配策略。"
+        if len(reasons) == 1 and reasons[0] in ("账号已停用", "供应商已停用", "额度已耗尽", "未配置凭据"):
+            return reasons[0] + "，请联系管理员检查云服务。"
+        return "、".join(reasons[:3]) + "。"
+
     def simulate(
         self,
         *,
         group_id: str = "",
         group_policy: str = "",
         sandbox_sessions: dict | None = None,
+        accounts=None,
     ) -> dict:
         """无副作用路由试算，供控制台实时预览命中结果与淘汰原因。"""
         eligible, rejected, routing = self._evaluate_candidates(
             group_policy=group_policy,
             sandbox_sessions=sandbox_sessions,
-            mutate_cursor=False,
+            mutate_cursor=False, accounts=accounts,
         )
         selected = None
         if eligible:
@@ -257,6 +294,7 @@ class SandboxRouter:
         ]
         return {
             "group": group_id,
+            "paid_mode": routing["paid_mode"],
             "policy": str(group_policy or "auto"),
             "strategy": routing["strategy"],
             "allow_paid_fallback": routing["allow_paid_fallback"],

@@ -283,9 +283,17 @@
         "labels": ["免费优先（默认）", "固定优先级", "轮询均衡", "最少负载"],
         "default": "free_first"
       },
+      "paid_mode": {
+        "type": "string",
+        "description": "自动使用付费账号",
+        "options": ["legacy", "off", "fallback", "mixed"],
+        "labels": ["沿用旧开关", "禁止自动付费", "仅免费不可用时", "允许混合调度"],
+        "hint": "控制台保存的策略优先。直接指定付费账号的群仍可使用该账号。",
+        "default": "legacy"
+      },
       "allow_paid_fallback": {
         "type": "bool",
-        "description": "允许自动回退到付费账号",
+        "description": "旧版自动付费开关（开启表示混合调度）",
         "hint": "默认关闭以防止免费额度耗尽后误触付费账单。",
         "default": false
       },

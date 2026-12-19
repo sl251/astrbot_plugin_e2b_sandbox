@@ -34,6 +34,9 @@
     key_missing: '该 Key 已不存在，请刷新面板。',
     provider_not_found: '未找到指定的云沙箱供应商。',
     account_not_found: '目标供应商账号不存在或不支持此操作。',
+    account_in_use: '账号仍有关联群聊、实例或创建任务，请刷新后检查绑定。',
+    credential_in_use: '仍有实例使用此 Key，请先检查绑定。',
+    credential_not_found: '找不到这把 Key，请刷新账号列表。',
     account_readonly: '遗留或静态配置账号的密钥请在插件配置中修改。',
     extension_invalid: '外部扩展名称或加载审批参数无效。',
   });
@@ -71,6 +74,8 @@
     '未找到指定的云沙箱供应商。': 'provider_not_found',
     '目标供应商账号不存在或不支持此操作。': 'account_not_found',
     '遗留或静态配置账号的密钥请在插件配置中修改。': 'account_readonly',
+    '仍有群聊绑定此账号，请先调整群聊规则。': 'account_in_use',
+    '仍有会话绑定此账号或凭据，请先清理对应沙箱。': 'account_in_use',
     '外部扩展名称或加载审批参数无效。': 'extension_invalid',
   });
 

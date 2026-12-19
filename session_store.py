@@ -136,7 +136,7 @@ class SessionStoreMixin:
         if self._group_rule(event)[0] == "disabled":
             return "本群已停用云沙箱。"
         return (
-            "Access denied: the current user is not in user_whitelist. "
+            "当前用户没有沙箱使用权限，请联系管理员检查白名单。(Access denied) "
             f"User ID: {self._get_user_id(event)}"
         )
 

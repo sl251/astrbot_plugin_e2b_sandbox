@@ -689,11 +689,13 @@ class UsageStore:
         }
 
         recent_rows = self.db.execute(
-            "SELECT started, duration, result, key FROM history ORDER BY started DESC, id DESC LIMIT 20"
+            "SELECT started, duration, result, key, provider_id, account_id "
+            "FROM history ORDER BY started DESC, id DESC LIMIT 20"
         ).fetchall()
         result["recent"] = [
-            {"started": ts, "seconds": round(float(dur), 2), "result": res, "key_ref": k}
-            for ts, dur, res, k in reversed(recent_rows)
+            {"started": ts, "seconds": round(float(dur), 2), "result": res, "key_ref": k,
+             "provider_id": pid, "account_id": aid}
+            for ts, dur, res, k, pid, aid in reversed(recent_rows)
         ]
 
         lifetime, = self.db.execute("SELECT seconds FROM lifetime WHERE id = 1").fetchone()

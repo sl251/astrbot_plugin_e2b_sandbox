@@ -74,7 +74,7 @@ class ExecutorMixin:
         pool = getattr(self, "_resource_pool", None)
         has_creds = pool.has_any_configured_credentials() if pool is not None else self._key_pool.has_keys
         if not has_creds:
-            return "Error: No cloud sandbox credentials are configured."
+            return "Error: 尚未配置云账号，请联系管理员在「云服务」中添加 API Key。"
         previous_meta = self.sandbox_sessions.get(session_id, {})
         default_provider_id = self._default_provider_id() if hasattr(self, "_default_provider_id") else "e2b"
         provider_id = self._session_provider_id(previous_meta) if previous_meta else default_provider_id
@@ -107,7 +107,7 @@ class ExecutorMixin:
         completed = False
         history_started = None
         elapsed_from = None
-        key_id = ""
+        attempts = []
         reused = None
         outcome = "failure"
         finished = None
@@ -143,7 +143,6 @@ class ExecutorMixin:
                 history_started = time.time()
                 elapsed_from = time.monotonic()
                 previous = dict(self.sandbox_sessions.get(session_id, {}))
-                key_id = previous.get("key_id", "")
                 sandbox, sandbox_meta, sandbox_notice = await self._get_or_create_session_sandbox(
                     event=event,
                     template=template,
@@ -151,8 +150,8 @@ class ExecutorMixin:
                     create_if_missing=True,
                     session_id=session_id,
                     charge_call=True,
+                    attempts=attempts,
                 )
-                key_id = sandbox_meta.get("key_id", "")
                 provider = self._get_provider(self._session_provider_id(sandbox_meta))
                 handle = ensure_sandbox_handle(
                     sandbox,
@@ -330,31 +329,31 @@ class ExecutorMixin:
                 err_provider = (
                     self._get_provider(self._session_provider_id(latest_meta))
                     if latest_meta
-                    else provider
+                    else self._get_provider(attempts[-1][0]) if attempts else provider
                 )
                 if err_provider.classify_error(exc) == ProviderErrorKind.TIMEOUT:
                     outcome = "timeout"
                     if stage == "code execution":
                         return f"Error: Execution timed out (>{exec_timeout}s)."
                 logger.error(f"[Cloud Sandbox] Execution Exception: {self._key_pool.redact(traceback.format_exc())}")
-                return f"Runtime Error: {self._key_pool.redact(exc)}"
+                detail = self._key_pool.redact(exc)
+                if stage == "sandbox activation" and previous_meta and session_id in self.sandbox_sessions:
+                    return f"Runtime Error: 原沙箱暂时无法恢复，已保留会话记录。{detail}"
+                return f"Runtime Error: {detail}"
             finally:
                 if history_started is not None:
                     try:
-                        latest_meta = self.sandbox_sessions.get(session_id, {})
-                        key_id = latest_meta.get("key_id", key_id)
-                        rec_pid = latest_meta.get("provider_id", provider_id) if latest_meta else provider_id
-                        rec_acc = latest_meta.get("account_id", "") if latest_meta else ""
-                        if not rec_acc and rec_pid == "e2b":
-                            rec_acc = LEGACY_E2B_ACCOUNT_ID
+                        # 失败的创建会清除本地会话。按实际发出的请求归属，未分配时留空。
+                        rec_pid, rec_acc, key_id = attempts[-1] if attempts else ("", "", "")
                         self._usage.record(
                             history_started, session_id, key_id, outcome,
                             (finished or time.monotonic()) - elapsed_from, reused,
                             code_started=code_started, code_duration=code_duration,
                             provider_id=rec_pid, account_id=rec_acc,
                         )
-                        if pool is not None and rec_acc:
-                            pool.record_call_usage(rec_acc)
+                        if pool is not None:
+                            for account in {acc for _, acc, _ in attempts if acc}:
+                                pool.record_call_usage(account)
                     except Exception:
                         logger.warning("[E2B] Could not record execution history.")
                 if sandbox is not None and not completed:

@@ -101,6 +101,19 @@
 
     <!-- ==================== Tab 1：概览 ==================== -->
     <div id="tabpanel-monitor" class="overview-page" role="tabpanel" aria-labelledby="tab-monitor" tabindex="0">
+      <section id="cloud-setup" class="native-panel" aria-labelledby="setup-heading" hidden>
+        <div class="native-panel-head"><h2 id="setup-heading">开始使用云沙箱</h2></div>
+        <ol class="setup-steps">
+          <li><strong>添加云账号</strong><span>选择供应商并填写 API Key。</span></li>
+          <li><strong>测试连接</strong><span>确认凭据有效，检查新会话分配。</span></li>
+          <li><strong>配置访问权限</strong><span id="setup-access"></span></li>
+          <li><strong>验证执行</strong><span>在获准的聊天里发送“用云沙箱计算 6 × 7”，再来这里查看执行记录。执行可能产生费用。</span></li>
+        </ol>
+        <div class="setup-actions">
+          <button type="button" class="btn btn--flat" id="setup-add">添加第一个账号</button>
+          <button type="button" class="btn btn--text" id="setup-groups">访问控制</button>
+        </div>
+      </section>
       <dl class="overview-metrics" aria-label="关键指标">
         <div class="overview-metric">
           <dt>运行实例</dt>
@@ -108,7 +121,7 @@
           <dd class="overview-metric-note" id="overview-capacity">—</dd>
         </div>
         <div class="overview-metric">
-          <dt>可用云商</dt>
+          <dt>默认可分配云商</dt>
           <dd id="overview-available-providers">—</dd>
           <dd class="overview-metric-note" id="overview-credentials">—</dd>
         </div>
@@ -263,10 +276,11 @@
     <!-- ==================== Tab 2：沙箱实例 ==================== -->
     <div id="tabpanel-sessions" class="instances-page" role="tabpanel" aria-labelledby="tab-sessions" hidden>
       <section id="sessions-section" class="instances-surface" aria-label="云沙箱实例列表" tabindex="-1">
+        <button id="session-account-reset" class="btn btn--tonal btn--sm" type="button" hidden></button>
         <div class="instances-toolbar">
           <label class="search-field" for="session-search">
             <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-            <input id="session-search" type="search" placeholder="搜索实例、会话或 Key" maxlength="240" autocomplete="off" aria-label="搜索云沙箱实例">
+            <input id="session-search" type="search" placeholder="搜索实例、账号或会话" maxlength="240" autocomplete="off" aria-label="搜索云沙箱实例">
           </label>
 
           <div class="seg-group" id="status-pills" role="group" aria-label="按状态筛选">
@@ -396,13 +410,23 @@
       <section class="native-panel account-panel" aria-labelledby="cloud-services-title">
         <div class="native-panel-head">
           <h2 id="cloud-services-title">云账号 <span class="tab-count mono" id="account-count"></span></h2>
-          <button class="btn btn--sm btn--tonal" id="provider-add-btn" type="button" disabled>+ 添加账号</button>
+          <div class="account-actions">
+            <button class="btn btn--sm btn--text" type="button" id="test-accounts" hidden>测试全部</button>
+            <button class="btn btn--sm btn--tonal" id="provider-add-btn" type="button" disabled>+ 添加账号</button>
+          </div>
+        </div>
+        <div id="account-next" role="status" hidden>
+          <span id="account-next-text"></span>
+          <button type="button" class="btn btn--sm btn--text" id="account-test-now">测试连接</button>
+          <button type="button" class="btn btn--sm btn--text" id="account-preview">查看分配</button>
+          <button type="button" class="btn btn--sm btn--text" id="account-access">访问控制</button>
+          <button type="button" class="btn btn--sm btn--text" id="account-next-close" aria-label="关闭提示">✕</button>
         </div>
         <div id="account-tools" hidden>
           <input type="search" class="text-input" id="account-search" aria-label="搜索账号" placeholder="账号、工作区、域名" autocomplete="off">
           <select class="select" id="account-provider" aria-label="筛选供应商"></select>
           <select class="select" id="account-status" aria-label="筛选账号状态">
-            <option value="">全部状态</option><option value="enabled">可用</option>
+            <option value="">全部状态</option><option value="enabled">可分配</option>
             <option value="draining">停新</option><option value="disabled">停用</option>
             <option value="other">需处理</option>
           </select>
@@ -640,9 +664,12 @@
         <select class="select" id="group-provider-policy" name="provider_policy">
           <option value="">自动选择</option>
         </select>
-        <p class="console-warning" id="group-paid-warning" hidden>指定付费账号会绕过付费回退限制。</p>
+        <p class="console-warning" id="group-paid-warning" hidden>这个群将使用指定的付费账号，即使自动付费已关闭。</p>
       </div>
 
+      <p class="muted small" id="group-effect-preview" aria-live="polite"></p>
+      <p class="console-warning" id="group-scope-warning" hidden></p>
+      <p class="cloud-feedback" id="group-feedback" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="group-cancel" class="btn btn--text" type="button">取消</button>
         <button id="group-save" class="btn btn--flat" type="submit">保存</button>
@@ -698,7 +725,7 @@
             <select class="select" id="account-lane"><option value="free">免费</option><option value="paid">付费</option></select>
           </div>
           <div class="form-field">
-            <label for="account-priority">优先级</label>
+            <label for="account-priority">优先级 · 越小越优先</label>
             <input class="text-input" id="account-priority" required title="数值越小越优先" type="number" min="1" max="9999" step="1" value="50">
           </div>
         </div>
@@ -734,7 +761,15 @@
           <option value="round_robin">轮询</option><option value="least_loaded">最少负载</option>
         </select>
       </div>
-      <label class="cloud-line" for="routing-paid">允许付费账号参与自动调度<input type="checkbox" role="switch" class="native-switch" id="routing-paid"></label>
+      <div class="form-field">
+        <label for="routing-paid">自动使用付费账号</label>
+        <select class="select" id="routing-paid" aria-describedby="routing-cost">
+          <option value="off">禁止自动付费</option>
+          <option value="fallback">仅免费账号均不可用时</option>
+          <option value="mixed">允许混合调度</option>
+        </select>
+        <p class="muted small" id="routing-cost"></p>
+      </div>
       <p id="routing-feedback" class="cloud-feedback" role="alert" hidden></p>
       <div class="dialog-actions">
         <button id="routing-cancel" type="button" class="btn btn--text">取消</button>

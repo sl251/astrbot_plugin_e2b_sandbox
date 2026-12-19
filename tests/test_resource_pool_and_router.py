@@ -1,4 +1,4 @@
-"""Phase 2B 多云凭据池、四态额度账本、路由调度、Saved VM LRU 与多云对账测试。"""
+"""Phase 2B 多云凭据池、四态额度账本、路由调度、Saved VM 保留 与多云对账测试。"""
 
 import asyncio
 import importlib
@@ -657,7 +657,7 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(sid1, self.plugin.sandbox_sessions)
         self.assertIn("Sandbox killed.", kill_msg)
 
-    async def test_freestyle_saved_vm_lru_eviction(self):
+    async def test_freestyle_full_account_preserves_workspaces(self):
         fs_prov = FakeCloudProvider("freestyle", "Freestyle")
         self.plugin._providers.register(fs_prov)
         pool = self.plugin._resource_pool
@@ -687,13 +687,64 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
                 "upload_dir": "/workspace/uploads",
             }
 
-        # 再建一台新 Freestyle 沙箱时，由于 saved_vm_limit - 1 = 9，最早的 fs_sess_0 应被 LRU 淘汰
-        ev_new = Event("fs_new_user")
-        out = await self.plugin.run_python_code(ev_new, "print('lru check')")
-        self.assertIn("ran@freestyle", out)
-        self.assertNotIn("fs_sess_0", self.plugin.sandbox_sessions)
-        self.assertNotIn("freestyle-old-0", fs_prov.instances)
-        self.assertIn("fs_sess_9", self.plugin.sandbox_sessions)
+        # 免费层满额时跳过该账号，付费账号以云端实际结果为准。两种情况都保留工作区。
+        self.assertIsNone(self.plugin._router.simulate(sandbox_sessions=self.plugin.sandbox_sessions)["selected"])
+        self.assertIn("休眠", await self.plugin.run_python_code(Event("free"), "print(1)"))
+        self.assertFalse(fs_prov.create_calls)
+        pool.save_account(provider_id="freestyle", alias="FS主", account_id=acc_fs["account_id"], lane="paid")
+        fs_prov.reject_next_create = True
+        self.plugin._router.set_routing_config(strategy="priority", allow_paid_fallback=True)
+        out = await self.plugin.run_python_code(Event("paid"), "print(2)")
+        self.assertIn("402", out)
+        self.assertEqual(len(fs_prov.instances), 10)
+        self.assertIn("fs_sess_0", self.plugin.sandbox_sessions)
+        usage = self.plugin._usage.get_account_monthly_usage()
+        self.assertEqual(usage[acc_fs["account_id"]]["calls"], 1)
+        self.assertNotIn("e2b_legacy", usage)
+
+    async def test_custom_endpoint_estimates_and_paid_modes(self):
+        pool, router = self.plugin._resource_pool, self.plugin._router
+        a = pool.save_account(provider_id="e2b_compatible", alias="Self", api_key="custom-key",
+                              options={"preset": "custom", "domain": "test.example.org"})
+        pool.record_runtime_usage(a["account_id"], "e2b_compatible", 360000)
+        self.assertIsNone(pool.list_accounts("e2b_compatible")[0]["quota"]["remaining_usd"])
+        self.assertIsNotNone(router.simulate(group_policy="account:" + a["account_id"])["selected"])
+        paid = pool.save_account(provider_id="e2b", alias="Paid", priority=1, lane="paid", api_key="paid-key")
+        for strategy in ("priority", "round_robin", "least_loaded", "free_first"):
+            router.set_routing_config(strategy=strategy, allow_paid_fallback=True, paid_mode="fallback")
+            for _ in range(4):
+                self.assertEqual(router.simulate()["selected"]["lane"], "free")
+                chain = await router.select_candidates()
+                self.assertEqual(chain[-1]["account_id"], paid["account_id"])
+        router.set_routing_config(strategy="priority", allow_paid_fallback=True)
+        self.assertEqual(router.simulate()["selected"]["lane"], "paid")
+        router.set_routing_config(strategy="priority", allow_paid_fallback=False)
+        self.assertFalse(any(r["lane"] == "paid" for r in router.simulate()["backups"]))
+
+    async def test_paid_fallback_rechecks_before_create_and_preserves_direct_binding(self):
+        p = self.plugin
+        pool, router = p._resource_pool, p._router
+        free = FakeCloudProvider("mock_free", "Free")
+        paid = FakeCloudProvider("mock_paid", "Paid")
+        p._providers.register(free)
+        p._providers.register(paid)
+        pool.set_provider_state("e2b", "disabled")
+        a = pool.save_account(provider_id="mock_free", alias="免费", api_key="synthetic-free")
+        b = pool.save_account(provider_id="mock_paid", alias="付费", lane="paid", priority=1, api_key="synthetic-paid")
+        router.set_routing_config(strategy="priority", allow_paid_fallback=True)
+        candidate = (await router.select_candidates())[0]
+        self.assertEqual(candidate["account_id"], b["account_id"])
+        router.set_routing_config(strategy="priority", allow_paid_fallback=True, paid_mode="fallback")
+        self.assertFalse(router.still_eligible(candidate, group_policy="", sandbox_sessions={}))
+        self.assertTrue(router.still_eligible(candidate, group_policy="account:" + b["account_id"], sandbox_sessions={}))
+        free.reject_next_create = True
+        result = await p.run_python_code(Event("retry"), "print(42)")
+        self.assertIn("ran@mock_paid", result)
+        self.assertEqual(len(free.create_calls), 1)
+        self.assertEqual(len(paid.create_calls), 1)
+        calls = p._usage.get_account_monthly_usage()
+        self.assertEqual({k: v["calls"] for k, v in calls.items()}, {a["account_id"]: 1, b["account_id"]: 1})
+        self.assertEqual(p._usage.overview()["recent"][-1]["account_id"], b["account_id"])
 
     async def test_multi_cloud_check_and_orphan_repair_with_account_options(self):
         bx_prov = FakeCloudProvider("blaxel", "Blaxel")
@@ -811,7 +862,7 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
         findings, _, _, _ = await self.plugin._web_panel._cloud.scan()
         self.assertTrue(any(f[0] == "orphan" and f[3] == "fs-trunc-1" for f in findings))
 
-        # 6) Freestyle pause_session_safely 也会把已休眠配额压在 saved_vm_limit (<=10) 以内
+        # 6) 休眠不能导致无关工作区被销毁
         now = time.time()
         for idx in range(10):
             sid = f"fs_p_{idx}"
@@ -829,8 +880,8 @@ class ResourcePoolAndRouterTests(unittest.IsolatedAsyncioTestCase):
         fs_prov.handles["fs-box-running"] = FakeMultiHandle("fs-box-running", "freestyle")
         await self.plugin._pause_session_safely("fs_p_running")
         paused_fs = [m for m in self.plugin.sandbox_sessions.values() if m.get("provider_id") == "freestyle" and m.get("status") == "paused"]
-        self.assertLessEqual(len(paused_fs), 10)
-        self.assertNotIn("fs_p_0", self.plugin.sandbox_sessions)
+        self.assertEqual(len(paused_fs), 11)
+        self.assertIn("fs_p_0", self.plugin.sandbox_sessions)
 
 
 if __name__ == "__main__":

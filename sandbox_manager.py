@@ -27,7 +27,7 @@ from .constants import (
     SANDBOX_API_TIMEOUT,
 )
 from .providers import PauseMode, ensure_sandbox_handle
-from .resource_pool import FREE_TIER_PRESETS, LEGACY_E2B_ACCOUNT_ID
+from .resource_pool import LEGACY_E2B_ACCOUNT_ID
 from .runtime_capacity import SandboxBusyError
 from .usage_store import UsageLimitReached
 from .utils import config_get, invoke_provider_method
@@ -267,14 +267,6 @@ class SandboxManagerMixin:
             self._stop_runtime(session_id, now)
             self._save_sandbox_sessions()
             await self._capacity.release(session_id)
-            limit = int(FREE_TIER_PRESETS.get(provider.provider_id, {}).get("saved_vm_limit") or 0)
-            if limit > 0:
-                await self._evict_saved_vms_if_needed(
-                    provider.provider_id,
-                    meta.get("account_id") or "",
-                    max_saved=max(0, limit - 1),
-                    exclude_session_id=session_id,
-                )
             return True
         except Exception as exc:
             if self._is_sandbox_not_found(exc, provider_id=provider.provider_id):
@@ -332,43 +324,6 @@ class SandboxManagerMixin:
             metadata=tags,
             options=options if options is not None else (opts.get("options") or {}),
         )
-
-    async def _evict_saved_vms_if_needed(
-        self,
-        provider_id: str,
-        account_id: str,
-        *,
-        max_saved: int,
-        exclude_session_id: str = "",
-    ):
-        """对存在 Saved VM 上限的供应商（如 Freestyle 10 台）按 LRU 自动淘汰最早休眠实例。"""
-        if max_saved < 0:
-            return
-        candidates = []
-        for sid, meta in list(self.sandbox_sessions.items()):
-            if sid == exclude_session_id or not isinstance(meta, dict):
-                continue
-            if self._session_provider_id(meta) != provider_id:
-                continue
-            if str(meta.get("account_id") or "") != str(account_id or ""):
-                continue
-            if meta.get("status") == "paused":
-                ts = float(meta.get("paused_at") or meta.get("last_active") or meta.get("created_at") or 0.0)
-                candidates.append((ts, sid))
-        if len(candidates) <= max_saved:
-            return
-        candidates.sort(key=lambda item: item[0])
-        to_evict = len(candidates) - max_saved
-        for _, sid in candidates[:to_evict]:
-            lock = self._get_session_lock(sid)
-            if lock.locked() or self._has_pending_cleanup(sid):
-                continue
-            async with lock:
-                try:
-                    await self._kill_sandbox_by_id(sid)
-                    logger.info(f"[E2B] Saved VM 数量超限，已按 LRU 清理休眠会话 {sid} ({provider_id})")
-                except Exception as exc:
-                    logger.warning(f"[E2B] LRU 淘汰休眠会话 {sid} 失败: {self._key_pool.redact(exc)}")
 
     async def _kill_sandbox_by_id(self, session_id):
         meta = self.sandbox_sessions.get(session_id)
@@ -524,6 +479,7 @@ class SandboxManagerMixin:
         create_if_missing: bool = True,
         session_id: str = "",
         charge_call: bool = False,
+        attempts: list | None = None,
     ):
         session_id = session_id or self._get_session_id(event)
         sandbox_meta = self.sandbox_sessions.get(session_id, {})
@@ -604,6 +560,8 @@ class SandboxManagerMixin:
             shortened = False
             try:
                 started = time.time()
+                if attempts is not None:
+                    attempts.append((provider_id, owner_account or LEGACY_E2B_ACCOUNT_ID, owner))
                 sandbox = await self._connect_to_existing_sandbox(
                     sandbox_meta["sandbox_id"], timeout=granted,
                     key_id=owner, account_id=owner_account, provider_id=provider_id,
@@ -654,11 +612,12 @@ class SandboxManagerMixin:
             return None, {}, ""
 
         if not pool.has_any_configured_credentials():
-            raise RuntimeError("No cloud sandbox credentials are configured.")
+            raise RuntimeError("尚未配置云账号，请联系管理员在「云服务」中添加 API Key。")
 
         proxy = str(config_get(self.config, "proxy", DEFAULT_PROXY) or "").strip()
         await self._capacity.acquire(session_id)
         last_rejection = None
+        rejection_status = None
         try:
             # 排队获得运行槽位后再领取候选供应链，避免排队超时/取消白消耗轮换次序
             group_policy = self._group_provider_policy(event=event, group=group)
@@ -666,9 +625,14 @@ class SandboxManagerMixin:
                 group_policy=group_policy, sandbox_sessions=self.sandbox_sessions,
             )
             if not candidates:
-                if not group_policy and self._key_pool.has_keys and pool.provider_state("e2b") == "enabled":
-                    self._key_pool.ensure_any_available()
-                raise RuntimeError("当前没有可用的云沙箱供应商或账号（可能均已停用、冷却、耗尽或未开启付费回退）。")
+                rejected = router.simulate(group_policy=group_policy, sandbox_sessions=self.sandbox_sessions)["rejected"]
+                reason = router.unavailable_reason(rejected)
+                if len(rejected) == 1 and rejected[0]["account_id"] == LEGACY_E2B_ACCOUNT_ID:
+                    if "冷却" in reason:
+                        reason += " (All configured E2B API Keys are in cooldown.)"
+                    elif "凭据均已停用" in reason:
+                        reason = "所有 Key 均已停止分配，请联系管理员。"
+                raise RuntimeError("当前没有可用的云沙箱账号。" + reason)
 
             for cand in candidates:
                 cand_pid = cand["provider_id"]
@@ -687,12 +651,6 @@ class SandboxManagerMixin:
                         sandbox_sessions=self.sandbox_sessions,
                     ):
                         raise KeyInCooldownError("Sandbox routing policy or quota changed while waiting.")
-
-                saved_limit = int(FREE_TIER_PRESETS.get(cand_pid, {}).get("saved_vm_limit") or 0)
-                if saved_limit > 0:
-                    await self._evict_saved_vms_if_needed(
-                        cand_pid, stored_account, max_saved=max(0, saved_limit - 1), exclude_session_id=session_id
-                    )
 
                 request_id = uuid.uuid4().hex
                 request_started = None
@@ -729,6 +687,8 @@ class SandboxManagerMixin:
                         self._usage.commit_admit(*subjects)
                         admitted = True
                     request_started = time.time()
+                    if attempts is not None:
+                        attempts.append((cand_pid, cand_acc, key_id))
                     return granted
 
                 try:
@@ -761,6 +721,7 @@ class SandboxManagerMixin:
                         self._delete_sandbox_session(session_id)
                         if request_started and account_rejected:
                             last_rejection = exc
+                            rejection_status = status
                             continue
                     else:
                         # 请求已发出但响应丢失（如超时/5xx）可能已在云端建出实例，保留归属等待找回，绝不跨账号重开
@@ -787,10 +748,16 @@ class SandboxManagerMixin:
             if last_rejection is None:
                 if not group_policy and self._key_pool.has_keys:
                     self._key_pool.ensure_any_available()
-                raise RuntimeError("No eligible sandbox account remains after waiting. Check routing, quota and cooldowns.")
+                raise RuntimeError("等待期间账号、额度或分配规则已变化，请重新发起请求。(No eligible sandbox account)")
+            guidance = {
+                401: "账号认证失败，请联系管理员检查凭据。",
+                403: "账号访问被拒绝，请联系管理员检查权限。",
+                402: "云端额度不足，请联系管理员检查余额或实例上限。",
+                429: "云服务暂时限流，请稍后重试。",
+            }.get(rejection_status, "云服务拒绝了新建请求，请联系管理员。")
             label = "E2B API Keys" if all(c["provider_id"] == "e2b" for c in candidates) else "sandbox accounts"
             raise RuntimeError(
-                f"All configured {label} rejected sandbox creation or entered cooldown. "
+                f"{guidance} All configured {label} rejected sandbox creation or entered cooldown. "
                 f"Last error: {self._key_pool.redact(last_rejection)}"
             )
         finally:

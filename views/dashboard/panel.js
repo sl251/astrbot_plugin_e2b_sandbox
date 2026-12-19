@@ -179,6 +179,7 @@
   let readSequence = 0;
   let failures = 0;
   let pageIndex = 0;
+  let accountFilter = '';
   let activeTab = dom.tabMonitor ? 'monitor' : 'sessions';
   let trendMetric = 'time';
   let viewMode = 'table';
@@ -384,6 +385,19 @@
     return `${base} · ${cleanAlias}`;
   }
 
+  function historyKey(entry) {
+    const accounts = snapshot?.accounts || [];
+    const account = accounts.find(a => a.account_id === entry.account_id && a.provider_id === entry.provider_id);
+    const key = account?.credentials?.find(c => c.key_ref === entry.key_ref);
+    if (account) {
+      const provider = snapshot.providers?.find(p => p.provider_id === account.provider_id);
+      return [provider?.display_name, account.alias, key?.alias || key?.label || '已移除'].filter(Boolean).join(' · ');
+    }
+    if (entry.account_id) return '原账号已移除';
+    if (entry.provider_id === '' && !entry.key_ref) return '未分配';
+    return '';
+  }
+
   function formatLocalTime(tsSeconds, fallback = '—') {
     if (!isFiniteNum(tsSeconds) || tsSeconds <= 0) return fallback;
     const date = new Date(tsSeconds * 1000);
@@ -513,7 +527,7 @@
   function showToast(message, kind = '') {
     if (disposed) return;
     if (isAnyDialogOpen()) {
-      const feedback = ['key-add', 'routing', 'input', 'account'].map((name) => $(name + '-feedback'))
+      const feedback = ['key-add', 'routing', 'input', 'account', 'group'].map((name) => $(name + '-feedback'))
         .find((node) => node?.closest?.('dialog')?.open);
       if (feedback) {
         text(feedback, message);
@@ -905,7 +919,7 @@
   function renderMonitor() {
     if (!snapshot) return;
     if (window.E2BPageOverview?.render({snapshot, trendMetric, renderTrendChart, renderLatencyChart,
-      renderSplitBar, renderKeyLoadGrid, formatDuration, formatUsd, formatLocalTime, formatKeyDisplay})) return;
+      renderSplitBar, renderKeyLoadGrid, formatDuration, formatUsd, formatLocalTime, formatKeyDisplay, historyKey})) return;
     const usage = snapshot.usage && typeof snapshot.usage === 'object' ? snapshot.usage : null;
     const counts = snapshot.counts;
     const cap = snapshot.capacity;
@@ -1572,6 +1586,15 @@
       providerController = window.E2BPanelProviders.createController({
         manage,
         showToast,
+        switchTab,
+        openGroupDialog,
+        showInstances(account, runningOnly) {
+          accountFilter = account.account_id;
+          if (dom.search) dom.search.value = '';
+          if (dom.providerFilter) dom.providerFilter.value = 'all';
+          setStatusFilter(runningOnly ? 'running' : 'all');
+          switchTab('sessions', true);
+        },
         confirmManagement,
         cancelRead,
         refresh: () => refresh(true, false, true),
@@ -1716,6 +1739,11 @@
       (data) => {
         historyPage = page;
         const labels = new Map(snapshot.keys.map((key) => [key.key_ref, formatKeyDisplay(key.label, key.alias)]));
+        for (const a of snapshot.accounts || []) {
+          for (const c of a.credentials || []) {
+            if (!labels.has(c.key_ref)) labels.set(c.key_ref, [a.alias, c.alias || c.label].join(' · '));
+          }
+        }
         const keyLabel = (key) => labels.get(key) || (key ? `已移除 · ${key.slice(0, 8)}` : '—');
         if (select) {
           const selected = select.value;
@@ -1752,7 +1780,7 @@
           tdSess.appendChild(pickBtn);
           tr.appendChild(tdSess);
 
-          tr.appendChild(element('td', 'small', keyLabel(row.key_ref)));
+          tr.appendChild(element('td', 'small', historyKey(row) || keyLabel(row.key_ref)));
           tr.appendChild(element('td', 'mono col-num', isFiniteNum(row.seconds) ? `${row.seconds.toFixed(1)} s` : '—'));
           return tr;
         });
@@ -1827,7 +1855,22 @@
       admission: admissionEl && typeof admissionEl.value === 'string' && admissionEl.value ? admissionEl.value : 'inherit',
     };
     preview.hidden = false;
-    text(preview, `实际效果：${insights.describeGroupEffect(rule, groupEffectContext())}`);
+    const ctx = groupEffectContext();
+    const selected = $('group-provider-policy')?.selectedOptions?.[0]?.textContent || '自动选择';
+    const group = [$('group-platform').value.trim(), $('group-name').value.trim()].join(':GroupMessage:');
+    const prior = snapshot?.group_rules?.find((row) => row.group === group)?.scope || 'inherit';
+    const effective = value => value === 'inherit' ? ctx.globalScope : value;
+    const changed = effective(prior) !== effective(rule.scope);
+    const suffix = rule.scope === 'disabled' ? '' : '。新会话按「' + selected + '」分配。'
+      + (changed ? '' : '已有实例继续使用原账号。');
+    text(preview, insights.describeGroupEffect(rule, ctx) + suffix);
+    const warning = $('group-scope-warning');
+    if (warning) {
+      const count = snapshot.sessions.filter(s => !s.legacy_scope &&
+        (s.session_label === group || s.session_label?.startsWith(group + '#'))).length;
+      warning.hidden = !changed || !count;
+      text(warning, '将影响 ' + count + ' 台已有实例。原会话将变为旧模式，文件和变量不会自动迁移。');
+    }
   }
 
   function fillGroupForm(group) {
@@ -1845,7 +1888,7 @@
     }
     const rule = snapshot && Array.isArray(snapshot.group_rules)
       ? snapshot.group_rules.find((row) => row.group === group) : null;
-    if ($('group-scope')) $('group-scope').value = rule ? rule.scope : (group ? 'group_member' : 'inherit');
+    if ($('group-scope')) $('group-scope').value = rule ? rule.scope : 'inherit';
     if ($('group-admission')) $('group-admission').value = rule ? rule.admission : 'inherit';
     const policySelect = $('group-provider-policy');
     if (policySelect) {
@@ -1866,6 +1909,7 @@
   function openGroupDialog(group = '') {
     const dlg = dom.groupDialog || $('group-dialog');
     if (disposed || actionBusy || isAnyDialogOpen()) return;
+    if ($('group-feedback')) $('group-feedback').hidden = true;
     if ($('group-search')) $('group-search').value = '';
     renderKnownGroups(group);
     fillGroupForm(group);
@@ -2184,7 +2228,7 @@
     const aliasText = typeof session.key_alias === 'string' ? session.key_alias : '';
     const keyText = typeof session.key_label === 'string' ? session.key_label : '';
     const provText = typeof session.provider_name === 'string' ? session.provider_name : (session.provider_id || '');
-    const haystack = `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}\n${provText}`.toLocaleLowerCase('zh-CN');
+    const haystack = (session.account_alias || '').toLocaleLowerCase('zh-CN') + '\n' + `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}\n${provText}`.toLocaleLowerCase('zh-CN');
     if (query && !haystack.includes(query)) return false;
     if (filter === 'busy') return session.busy === true;
     if (filter === 'pending') return !['running', 'paused', 'idle'].includes(session.status);
@@ -2213,7 +2257,7 @@
     if (!sessionPage && window.E2BSessionPage && $('session-detail')) {
       sessionPage = window.E2BSessionPage.createController({
         $, element, text, parseSessionIdentity, formatRelativeTime, formatLocalTime, formatDuration,
-        formatKeyDisplay, displayNumber, copySandboxId, openConfirmation, safeFailure,
+        formatKeyDisplay, historyKey, displayNumber, copySandboxId, openConfirmation, safeFailure,
         closeDialog: closeTopLayer,
         fetchHistory: (body) => {
           if (!client || disposed || actionBusy) return Promise.reject(new Error('panel unavailable'));
@@ -2265,7 +2309,17 @@
       dom.providerFilter.hidden = seenPids.size <= 1;
     }
     const activeProviderFilter = dom.providerFilter ? dom.providerFilter.value : providerFilter;
-    const filtered = allSessions.filter((session) => matchesFilter(session, query, filter, activeProviderFilter));
+    const account = snapshot.accounts?.find(a => a.account_id === accountFilter);
+    if (!account) accountFilter = '';
+    const clearAccount = $('session-account-reset');
+    if (clearAccount) {
+      clearAccount.hidden = !account;
+      clearAccount.textContent = account ? '账号 · ' + account.alias + '  ×' : '';
+    }
+    const filtered = allSessions.filter((session) => {
+      const id = session.account_id || ((session.provider_id || 'e2b') === 'e2b' ? 'e2b_legacy' : '');
+      return (!accountFilter || id === accountFilter) && matchesFilter(session, query, filter, activeProviderFilter);
+    });
     const sorted = sortSessions(filtered, sortKey);
 
     const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
@@ -2289,7 +2343,7 @@
     if (dom.empty) {
       dom.empty.hidden = hasRows;
       if (!hasRows) {
-        const hasFilters = Boolean(query || filter !== 'all' || activeProviderFilter !== 'all');
+        const hasFilters = Boolean(query || accountFilter || filter !== 'all' || activeProviderFilter !== 'all');
         text(dom.emptyTitle, hasFilters ? '无匹配实例' : '暂无云沙箱实例');
         if (dom.resetFilters) dom.resetFilters.hidden = !hasFilters;
       }
@@ -2696,7 +2750,8 @@
         : '暂停后释放名额，状态保留至到期。');
     text($('confirm-session'), displayOrigin);
     text($('confirm-sandbox'), safeLabel(session.sandbox_id));
-    text($('confirm-key'), formatKeyDisplay(session.key_label, session.key_alias));
+    text($('confirm-key'), [session.provider_name, session.account_alias,
+      formatKeyDisplay(session.key_label, session.key_alias)].filter(Boolean).join(' · '));
 
     if ($('pause-ack-label')) $('pause-ack-label').hidden = action !== 'pause';
     if ($('kill-input-label')) $('kill-input-label').hidden = action !== 'kill';
@@ -2934,6 +2989,11 @@
   $('trend-time')?.addEventListener('click', () => setTrendMetric('time'));
   $('trend-calls')?.addEventListener('click', () => setTrendMetric('calls'));
   $('trend-latency')?.addEventListener('click', () => setTrendMetric('latency'));
+  $('setup-add')?.addEventListener('click', () => {
+    switchTab('keys');
+    $('provider-add-btn')?.click();
+  });
+  $('setup-groups')?.addEventListener('click', () => switchTab('groups', true));
   $('overview-open-services')?.addEventListener('click', () => switchTab('keys'));
   $('goto-sessions')?.addEventListener('click', () => switchTab('sessions'));
   $('goto-keys')?.addEventListener('click', () => switchTab('keys'));
@@ -3012,7 +3072,11 @@
     syncGroupSegs();
     updateGroupEffectPreview();
   });
-  $('group-provider-policy')?.addEventListener('change', updateGroupCostWarning);
+  $('group-provider-policy')?.addEventListener('change', () => {
+    updateGroupCostWarning();
+    updateGroupEffectPreview();
+  });
+  for (const id of ['group-name', 'group-platform']) $(id)?.addEventListener('input', updateGroupEffectPreview);
   $('group-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const platform = $('group-platform') ? $('group-platform').value.trim() : '';
@@ -3094,7 +3158,13 @@
   dom.providerFilter?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
   dom.sort?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
   dom.pageSize?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
+  $('session-account-reset')?.addEventListener('click', () => {
+    accountFilter = '';
+    pageIndex = 0;
+    renderSessions();
+  });
   dom.resetFilters?.addEventListener('click', () => {
+    accountFilter = '';
     if (dom.search) dom.search.value = '';
     if (dom.providerFilter) dom.providerFilter.value = 'all';
     setStatusFilter('all');

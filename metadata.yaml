@@ -164,10 +164,14 @@ configs:
         type: string
         default: "free_first"
         description: "默认调度策略（free_first / priority / round_robin / least_loaded）"
+      paid_mode:
+        type: string
+        default: "legacy"
+        description: "自动使用付费账号（legacy / off / fallback / mixed）"
       allow_paid_fallback:
         type: bool
         default: false
-        description: "允许自动回退到付费账号"
+        description: "旧版自动付费开关（开启表示混合调度）"
       default_provider:
         type: string
         default: ""

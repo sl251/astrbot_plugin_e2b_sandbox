@@ -30,7 +30,7 @@ class RuntimeCapacity:
                 self.occupied.add(session_id)
                 return
             if len(self._waiters) >= self.max_queue:
-                raise SandboxBusyError("Sandbox queue is full. Please try again later.")
+                raise SandboxBusyError("沙箱并发和排队名额均已满，请稍后重试。(Sandbox queue is full.)")
 
             ticket = object()
             self._waiters.append(ticket)
@@ -45,7 +45,7 @@ class RuntimeCapacity:
                 self.occupied.add(session_id)
             except asyncio.TimeoutError as exc:
                 raise SandboxBusyError(
-                    "Sandbox queue wait timed out. Please try again later."
+                    "沙箱排队超时，请稍后重试。(Sandbox queue wait timed out.)"
                 ) from exc
             finally:
                 self._waiters.remove(ticket)

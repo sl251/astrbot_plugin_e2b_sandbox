@@ -164,7 +164,7 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
         # 1. 快照默认携带 providers / accounts / routing / extensions 且不泄露明文密钥
         snap = self.panel.snapshot()
         self.assertGreaterEqual(len(snap["providers"]), 4)
-        self.assertEqual(snap["routing"], {"strategy": "free_first", "allow_paid_fallback": False})
+        self.assertEqual(snap["routing"], {"strategy": "free_first", "allow_paid_fallback": False, "paid_mode": "off"})
         self.assertNotIn("e2b_secret_legacy_123456", json.dumps(snap, ensure_ascii=False))
 
         # 2. 保存多云账号与凭据并验证不回显明文
@@ -286,10 +286,60 @@ class MultiProviderWebPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok_ext.status_code, 200)
         self.assertIn("demo-plugin:demo", self.plugin._approved_extension_keys())
 
-        # 9. 删除账号（连同凭据一并清理）
+        # 9. 旧页面也不能删除仍有群绑定的账号
+        self.assertEqual((await self.act("delete_account", account_id=acc_id)).status_code, 409)
+        await self.act("set_group", group="qq:GroupMessage:10001", scope="inherit",
+                       admission="inherit", provider_policy="")
         deleted = await self.act("delete_account", account_id=acc_id)
         self.assertEqual(deleted.status_code, 200)
         self.assertFalse(any(a["account_id"] == acc_id for a in self.panel.snapshot()["accounts"]))
+
+        stale = await self.act("set_group", group="qq:GroupMessage:10001", scope="group_member",
+                               admission="all", provider_policy="account:" + acc_id)
+        self.assertEqual(stale.status_code, 404)
+        self.assertFalse(any(r["group"].endswith(":10001") for r in self.panel.snapshot()["group_rules"]))
+
+    async def test_snapshot_account_index_ownership_and_default_route(self):
+        p = self.plugin
+        pool = p._resource_pool
+        a = pool.save_account(provider_id="freestyle", alias="云账号", api_key="synthetic-test-token",
+                              key_alias="工作凭据", lane="paid")
+        pool.set_provider_state("e2b", "disabled")
+        for i in range(20):
+            p.sandbox_sessions[str(i)] = dict(provider_id="freestyle", account_id=a["account_id"],
+                key_id=a["credentials"][0]["fingerprint"], sandbox_id="vm-" + str(i), status="paused", paused_at=time.time())
+        with patch.object(pool, "_build_accounts_map", wraps=pool._build_accounts_map) as build:
+            snap = self.panel.snapshot()
+            self.assertEqual(build.call_count, 1)
+        self.assertEqual(snap["sessions"][0]["key_alias"], "工作凭据")
+        self.assertEqual(snap["default_route"]["eligible"], [])
+        self.assertNotIn("synthetic-test-token", json.dumps(snap))
+        p.sandbox_sessions.clear()
+        self.assertIn("付费", await p.run_python_code(Event("new"), "print(2)"))
+        self.assertFalse(p._usage.get_account_monthly_usage())
+        await self.act("set_routing", strategy="priority", allow_paid_fallback=True, paid_mode="fallback")
+        self.assertEqual(self.panel.snapshot()["default_route"]["eligible"], [a["account_id"]])
+
+    async def test_group_only_changes_route_and_paid_mode_validation(self):
+        p = self.plugin
+        group = "qq:GroupMessage:43210"
+        event = Event("member")
+        event.unified_msg_origin = group
+        sid = p._get_session_id(event)
+        self.assertEqual(sid, group)
+        a = p._resource_pool.save_account(provider_id="e2b", alias="Team", api_key="synthetic-team")
+        assigned = await self.act("set_group", group=group, scope="inherit", admission="inherit",
+                                  provider_policy="account:" + a["account_id"])
+        self.assertEqual(assigned.status_code, 200)
+        self.assertEqual(sid, p._get_session_id(event))
+        self.assertFalse(p._is_legacy_group_session(sid))
+        self.assertEqual((await self.act("simulate_routing", group=group)).content["data"]["selected"]["alias"], "Team")
+        for mode in ("mixed", "fallback", "invalid"):
+            resp = await self.act("set_routing", strategy="priority", allow_paid_fallback=False, paid_mode=mode)
+            self.assertEqual(resp.status_code, 422)
+        self.assertEqual(p._router.get_routing_config()["paid_mode"], "off")
+        p.config["provider_settings"] = {"paid_mode": "fallback"}
+        self.assertEqual(p._router.get_routing_config()["paid_mode"], "fallback")
 
     async def test_multicloud_incomplete_cloud_check_and_boolean_options_validation(self):
         # 1) 验证 e2b_compatible 布尔 option 拒绝字符串 "false" 并接受布尔 False

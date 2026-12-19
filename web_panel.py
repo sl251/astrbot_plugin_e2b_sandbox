@@ -29,7 +29,7 @@ from .constants import (
 from .cloud_check import CloudCheck, CloudTargetChanged
 from .providers import PauseMode
 from .panel_config import StaleSettingsError, public_settings, save_settings
-from .resource_pool import ResourceInUseError
+from .resource_pool import LEGACY_E2B_ACCOUNT_ID, ResourceInUseError
 from .runtime_capacity import SandboxBusyError
 from .usage_store import LIMITS, nonnegative
 from .utils import config_get
@@ -74,6 +74,7 @@ _MANAGEMENT_FIELDS = {
 }
 _OPTIONAL_MANAGEMENT_FIELDS = {
     "set_group": {"provider_policy"},
+    "set_routing": {"paid_mode"},
     "save_account": {"account_id", "api_key", "key_alias", "options", "billing_mode", "lane", "priority", "state"},
     "add_credential": {"alias"},
     "update_credential": {"alias", "retired"},
@@ -276,15 +277,14 @@ class WebPanel:
     def _public_text(self, value, limit=240):
         if not isinstance(value, str):
             return ""
-        resource_pool = getattr(self.plugin, "_resource_pool", None)
-        secrets_iter = (
-            resource_pool.all_secrets()
-            if resource_pool is not None
-            else getattr(getattr(self.plugin, "_key_pool", None), "_keys", {}).values()
-        )
-        # 在截断之前先按密钥从长到短完整脱敏，防止意外混入会话名或沙箱 ID 的密钥前缀泄露
-        for key in sorted({v for v in secrets_iter if isinstance(v, str) and v},
-                          key=len, reverse=True):
+        prepared = getattr(self, "_snapshot_secrets", None)
+        if prepared is None:
+            resource_pool = getattr(self.plugin, "_resource_pool", None)
+            values = resource_pool.all_secrets() if resource_pool else getattr(
+                getattr(self.plugin, "_key_pool", None), "_keys", {}
+            ).values()
+            prepared = sorted({v for v in values if isinstance(v, str) and v}, key=len, reverse=True)
+        for key in prepared:
             value = value.replace(key, "[已脱敏]")
         value = re.sub(r"[\x00-\x1f\x7f]", " ", value)
         return value if len(value) <= limit else value[:limit] + "…"
@@ -303,7 +303,7 @@ class WebPanel:
                              allow_nan=False).encode("utf-8")
         return hmac.new(self._salt, encoded, hashlib.sha256).hexdigest()
 
-    def _owner_known(self, meta):
+    def _owner_known(self, meta, *, accounts=None):
         owner = meta.get("key_id")
         account_id = meta.get("account_id") or ""
         if not (isinstance(owner, str) and bool(owner)) and not (isinstance(account_id, str) and bool(account_id)):
@@ -315,7 +315,7 @@ class WebPanel:
                 resource_pool.resolve_owner(
                     provider_id=provider_id,
                     account_id=account_id if isinstance(account_id, str) else "",
-                    key_id=owner if isinstance(owner, str) else "",
+                    key_id=owner if isinstance(owner, str) else "", accounts=accounts,
                 )
                 return True
             except Exception:
@@ -346,9 +346,33 @@ class WebPanel:
 
     def snapshot(self):
         """构造严格白名单字段的只读 DTO，绝不导出插件原始配置字典或明文密钥。"""
+        resource_pool = getattr(self.plugin, "_resource_pool", None)
+        accounts = resource_pool._build_accounts_map() if resource_pool else {}
+        # 快照为同步调用，仅在本次序列化期间复用脱敏表，异常也必须释放。
+        if resource_pool:
+            self._snapshot_secrets = sorted(set(resource_pool.all_secrets(accounts=accounts)), key=len, reverse=True)
+        try:
+            return self._snapshot(accounts)
+        finally:
+            self._snapshot_secrets = None
+
+    def _snapshot(self, account_index):
         plugin = self.plugin
         pool = getattr(plugin, "_key_pool", None)
         usage = plugin._usage
+        resource_pool = getattr(plugin, "_resource_pool", None)
+        accounts = resource_pool.list_accounts(
+            sandbox_sessions=plugin.sandbox_sessions, accounts=account_index,
+        ) if resource_pool else []
+        router = getattr(plugin, "_router", None)
+        default_route = None
+        if router:
+            route = router.simulate(group_policy=plugin._group_provider_policy(),
+                                    sandbox_sessions=plugin.sandbox_sessions, accounts=accounts)
+            default_route = {
+                "eligible": [a["account_id"] for a in [route["selected"], *route["backups"]] if a],
+                "reason": "" if route["selected"] else router.unavailable_reason(route["rejected"]),
+            }
         generated_at = time.time()
         order = list(getattr(pool, "_order", ()))
         labels = {identifier: f"Key #{index + 1}" for index, identifier in enumerate(order)}
@@ -384,7 +408,7 @@ class WebPanel:
             busy = self._busy(session_id)
             sandbox_id = meta.get("sandbox_id")
             public_id = self._public_text(sandbox_id, 256)
-            owner_known = self._owner_known(meta)
+            owner_known = self._owner_known(meta, accounts=account_index)
             identity_safe = (isinstance(sandbox_id, str) and bool(sandbox_id)
                              and len(sandbox_id) <= 256 and sandbox_id == public_id)
             ambiguous = isinstance(sandbox_id, str) and sandbox_counts.get(sandbox_id, 0) > 1
@@ -409,7 +433,7 @@ class WebPanel:
                        else "identity_unconfirmed" if not identity_safe or not version
                        else "stopping" if not allowed else "")
             provider_id = plugin._session_provider_id(meta) if hasattr(plugin, "_session_provider_id") else "e2b"
-            account_id = self._public_text(meta.get("account_id") or "", 64)
+            account_id = self._public_text(meta.get("account_id") or "", 80)
             automatic_standby = False
             provider_name = provider_id
             try:
@@ -422,12 +446,17 @@ class WebPanel:
                     supports_pause = prov_obj.capabilities.pause_mode != PauseMode.NONE
             except Exception:
                 supports_pause = True
-            account_alias = ""
-            resource_pool = getattr(plugin, "_resource_pool", None)
-            if resource_pool is not None and account_id:
-                acc_rec = resource_pool.get_internal_account(account_id)
-                if acc_rec:
-                    account_alias = self._public_text(acc_rec.get("alias") or "", 40)
+            acc = account_index.get(account_id or (LEGACY_E2B_ACCOUNT_ID if provider_id == "e2b" else ""))
+            account_alias = self._public_text(acc["alias"], 60) if acc else ""
+            key_label, key_alias = "原所属 Key 未记录或未配置", ""
+            if owner_known and acc and acc["provider_id"] == provider_id:
+                for pos, cred in enumerate(acc["credentials"], 1):
+                    if owner in (cred["fingerprint"], cred["cred_id"]):
+                        key_label = f"Key #{pos}"
+                        key_alias = self._public_text(cred.get("alias") or "", 40)
+                        break
+            elif owner_known and isinstance(owner, str):
+                key_label, key_alias = labels.get(owner, key_label), aliases.get(owner, "")
             sessions.append({
                 "session_ref": self._reference(session_id),
                 "history_ref": usage.ref("history", session_id)[:24],
@@ -441,9 +470,8 @@ class WebPanel:
                 "version": version,
                 "status": state,
                 "busy": busy,
-                "key_label": labels.get(owner, "原所属 Key 未记录或未配置")
-                             if isinstance(owner, str) else "原所属 Key 未记录或未配置",
-                "key_alias": aliases.get(owner, "") if isinstance(owner, str) else "",
+                "key_label": key_label,
+                "key_alias": key_alias,
                 "owner_known": owner_known,
                 "last_active": max(0.0, _number(meta.get("last_active"))),
                 "idle_at": max(0.0, _number(meta.get("idle_at"))),
@@ -535,14 +563,11 @@ class WebPanel:
             "keys": keys,
             "sessions": sessions,
             "usage": usage.overview(),
-            "providers": (
-                plugin._resource_pool.list_providers_summary(sandbox_sessions=plugin.sandbox_sessions)
-                if getattr(plugin, "_resource_pool", None) is not None else []
-            ),
-            "accounts": (
-                plugin._resource_pool.list_accounts(sandbox_sessions=plugin.sandbox_sessions)
-                if getattr(plugin, "_resource_pool", None) is not None else []
-            ),
+            "providers": resource_pool.list_providers_summary(
+                sandbox_sessions=plugin.sandbox_sessions, all_accounts=accounts,
+            ) if resource_pool else [],
+            "accounts": accounts,
+            "default_route": default_route,
             "routing": (
                 plugin._router.get_routing_config()
                 if getattr(plugin, "_router", None) is not None
@@ -841,10 +866,10 @@ class WebPanel:
                     or result not in ("", "success", "failure", "timeout")
                     or type(page) is not int or not 0 <= page <= 100000):
                 raise invalid
-            rows, more, keys = usage.history(session, key_ref, result, page)
+            rows, more, keys = usage.history_extended(session, key_ref, result, page)
             return {"rows": [{"started": ts, "session": ref, "key_ref": key, "result": outcome,
-                              "seconds": duration, "reused": reused}
-                             for ts, ref, key, outcome, duration, reused in rows], "more": more, "keys": keys}
+                              "seconds": duration, "reused": reused, "provider_id": pid, "account_id": aid}
+                             for ts, ref, key, outcome, duration, reused, pid, aid in rows], "more": more, "keys": keys}
         if action == "diagnostics":
             return self._diagnostics()
         if action == "set_key":
@@ -887,8 +912,14 @@ class WebPanel:
                 raise invalid
             if group in plugin._active_groups:
                 raise PanelError("group_busy", "该群还有操作进行中，请稍后保存。")
+            if scope != "disabled" and provider_policy:
+                kind, target = plugin._router.parse_policy(provider_policy)
+                if kind == "account" and not plugin._resource_pool.get_internal_account(target):
+                    raise PanelError("account_not_found", "目标供应商账号不存在或不支持此操作。", 404)
+                if kind == "provider" and not plugin._providers.get(target):
+                    raise PanelError("provider_not_found", "未找到指定的云沙箱供应商。", 404)
             plugin.set_group_rule(group, scope, admission)
-            if "provider_policy" in data and hasattr(plugin, "set_group_policy"):
+            if ("provider_policy" in data or scope == "disabled") and hasattr(plugin, "set_group_policy"):
                 plugin.set_group_policy(group, "" if scope == "disabled" else provider_policy)
             return {"saved": True}
         if action in (
@@ -1152,7 +1183,10 @@ class WebPanel:
             allow_paid = data.get("allow_paid_fallback")
             if strategy not in ("free_first", "priority", "round_robin", "least_loaded") or type(allow_paid) is not bool:
                 raise invalid
-            return router.set_routing_config(strategy=strategy, allow_paid_fallback=allow_paid)
+            mode = data.get("paid_mode", "mixed" if allow_paid else "off")
+            if mode not in ("off", "fallback", "mixed") or (mode != "off") != allow_paid:
+                raise invalid
+            return router.set_routing_config(strategy=strategy, allow_paid_fallback=allow_paid, paid_mode=mode)
 
         if action == "simulate_routing":
             group = str(data.get("group") or "").strip()

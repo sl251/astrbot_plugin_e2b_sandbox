@@ -321,10 +321,10 @@ class ResourcePool:
 
         return accounts
 
-    def all_secrets(self) -> list[str]:
+    def all_secrets(self, *, accounts=None) -> list[str]:
         """收集全部账号下的原始凭据（含复合凭据拆分后的 token）用于全局脱敏。"""
         secrets_list = list(self.key_pool._keys.values())
-        for acc in self._build_accounts_map().values():
+        for acc in (accounts if accounts is not None else self._build_accounts_map()).values():
             for cred in acc.get("credentials", ()):
                 sec = cred.get("secret")
                 if sec:
@@ -385,6 +385,22 @@ class ResourcePool:
                 counts[key] = counts.get(key, 0) + 1
         return counts
 
+    @staticmethod
+    def _quota_preset(account):
+        pid = account["provider_id"]
+        options = account.get("options") or {}
+        if pid == "e2b_compatible":
+            # 自定义和旧版只填写域名的账号没有 Novita 的额度依据。
+            if options.get("preset") == "custom" or any(options.get(k) for k in ("domain", "base_url", "api_url")):
+                return {}
+        if pid == "freestyle" and account.get("lane") == "paid":
+            return {}
+        return FREE_TIER_PRESETS.get(pid, {})
+
+    def _hourly_rate(self, account):
+        _, configured = resolve_billing_rate(self.config)
+        return configured if configured > 0 else float(self._quota_preset(account).get("default_hourly_usd") or 0)
+
     def compute_quota(
         self,
         account: dict,
@@ -393,7 +409,7 @@ class ResourcePool:
     ) -> dict:
         """按 四态优先级（官方实测 -> 手动校准账本 -> 本地免费估算 -> 未知）计算额度。"""
         provider_id = account["provider_id"]
-        preset = FREE_TIER_PRESETS.get(provider_id, {})
+        preset = self._quota_preset(account)
         monthly_usage = monthly_usage or {}
         month_calls = int(monthly_usage.get("calls") or 0)
         month_runtime = float(monthly_usage.get("runtime_seconds") or 0.0)
@@ -528,12 +544,13 @@ class ResourcePool:
             return "disabled"
         return "cooldown"
 
-    def list_accounts(self, provider_id: str = "", sandbox_sessions: dict | None = None) -> list[dict]:
+    def list_accounts(self, provider_id: str = "", sandbox_sessions: dict | None = None, *, accounts=None) -> list[dict]:
         """返回供面板/路由/诊断消费的安全脱敏账号列表（绝不返回明文 secret）。"""
         now = time.monotonic()
         monthly_all = self.usage.get_account_monthly_usage()
         saved_counts = self._saved_vm_counts(sandbox_sessions)
-        accounts = self._build_accounts_map()
+        if accounts is None:
+            accounts = self._build_accounts_map()
 
         bound_by_account: dict[str, int] = {}
         running_by_cred: dict[str, int] = {}
@@ -560,6 +577,9 @@ class ResourcePool:
                 continue
             saved_n = saved_counts.get(acc_id, saved_counts.get(f"provider:{acc['provider_id']}", 0))
             quota = self.compute_quota(acc, monthly_all.get(acc_id), saved_vm_count=saved_n)
+            quota["hourly_usd"] = self._hourly_rate(acc)
+            # 云端测活是历史快照，不能因过时的计数永久锁住本地已清理的账号。
+            quota["saved_full"] = bool(quota["saved_vm_limit"] and saved_n >= quota["saved_vm_limit"])
             status = self._account_effective_status(acc, quota, now)
             creds_safe = []
             for idx, cred in enumerate(acc.get("credentials") or (), start=1):
@@ -613,10 +633,11 @@ class ResourcePool:
         items.sort(key=lambda x: (x["priority"], x["provider_id"], x["account_id"]))
         return items
 
-    def list_providers_summary(self, sandbox_sessions: dict | None = None) -> list[dict]:
+    def list_providers_summary(self, sandbox_sessions: dict | None = None, *, all_accounts=None) -> list[dict]:
         """汇总每个已注册供应商的能力、状态、免费额度说明、实例数与账号数。"""
         descriptors = self.registry.describe_providers()
-        all_accounts = self.list_accounts(sandbox_sessions=sandbox_sessions)
+        if all_accounts is None:
+            all_accounts = self.list_accounts(sandbox_sessions=sandbox_sessions)
         by_provider: dict[str, list[dict]] = {}
         for acc in all_accounts:
             by_provider.setdefault(acc["provider_id"], []).append(acc)
@@ -762,9 +783,11 @@ class ResourcePool:
         provider_id: str = "",
         account_id: str = "",
         key_id: str = "",
+        accounts=None,
     ) -> tuple[str, dict, str, str]:
         """严格解析既有沙箱所属账号与凭据；严禁静默切号。"""
-        accounts = self._build_accounts_map()
+        if accounts is None:
+            accounts = self._build_accounts_map()
         pid = str(provider_id or "e2b")
 
         if account_id:
@@ -938,6 +961,8 @@ class ResourcePool:
         if acc is None:
             raise ValueError("目标账号不存在。")
         self._check_not_bound(acc, sandbox_sessions)
+        if f"account:{acc_id}" in self.usage.load_group_policies().values():
+            raise ResourceInUseError("仍有群聊绑定此账号，请先调整群聊规则。")
         self.usage.delete_provider_account(acc_id)
 
     def add_credential(self, *, account_id: str, secret: str, alias: str = "") -> str:
@@ -1102,9 +1127,8 @@ class ResourcePool:
     def record_runtime_usage(self, account_id: str, provider_id: str, seconds: float):
         if not account_id or seconds <= 0:
             return
-        _, configured_rate = resolve_billing_rate(self.config)
-        preset = FREE_TIER_PRESETS.get(provider_id, {})
-        eff_rate = configured_rate if configured_rate > 0 else float(preset.get("default_hourly_usd") or 0.0)
+        account = self.get_internal_account(account_id) or {"provider_id": provider_id}
+        eff_rate = self._hourly_rate(account)
         est_cost = float(seconds) * eff_rate / 3600.0 if eff_rate > 0 else 0.0
         self.usage.record_account_usage(
             account_id,

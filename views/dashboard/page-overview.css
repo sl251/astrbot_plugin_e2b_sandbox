@@ -137,3 +137,19 @@
   .overview-recent-row { grid-template-columns: minmax(0, 1fr) auto auto; gap: 4px 8px; }
   .overview-recent-row time { grid-column: 1 / -1; font-size: 11.5px; }
 }
+
+/* 初次配置沿用面板的留白、字号与主题色。 */
+#cloud-setup { grid-column: 1 / -1; }
+.overview-page:has(#cloud-setup:not([hidden])) > :not(#cloud-setup) { display: none; }
+.setup-steps { list-style: none; padding: 0; margin: 0; counter-reset: step; }
+.setup-steps li {
+  display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 4px 12px;
+  padding-block: 14px; border-top: 1px solid var(--border); font-size: 13px;
+}
+.setup-steps li::before {
+  counter-increment: step; content: counter(step); grid-row: 1 / span 2;
+  color: var(--primary); background: var(--primary-soft); border-radius: 50%;
+  width: 28px; height: 28px; line-height: 28px; text-align: center; font-weight: 600;
+}
+.setup-steps span { color: var(--muted); line-height: 1.6; }
+.setup-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }

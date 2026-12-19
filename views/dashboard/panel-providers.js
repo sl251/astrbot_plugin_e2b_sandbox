@@ -45,7 +45,7 @@
     return {initials: ch, badgeClass: ''};
   }
 
-  const STATES = {enabled: '可用', draining: '停新', disabled: '停用', exhausted: '额度耗尽', cooldown: '冷却中',
+  const STATES = {restricted: '受限', enabled: '可分配', draining: '停新', disabled: '停用', exhausted: '额度耗尽', cooldown: '冷却中',
     unconfigured: '未配置', missing: '缺少依赖', unavailable: '未加载'};
   const SOURCES = {official_api: '官方', calibrated_ledger: '校准估算', local_estimate: '本地估算', fleet_counts: '云端统计'};
 
@@ -133,11 +133,23 @@
     let snapshot;
     let inFlight = false;
     let revision = 0;
+    const paidLabels = {off: '禁止自动付费', fallback: '仅免费不可用时付费', mixed: '混合调度'};
+    function costNote() {
+      const note = $('routing-cost');
+      if (!note) return;
+      const mode = $('routing-paid').value;
+      note.textContent = mode === 'off' ? '仅指定付费账号的群可使用该账号。'
+        : mode === 'fallback' || $('routing-strategy').value === 'free_first'
+          ? '优先使用免费账号，均不可用时才会自动付费。'
+          : '即使免费账号可用，也可能优先选中付费账号。';
+    }
+    $('routing-paid')?.addEventListener('change', costNote);
+    $('routing-strategy')?.addEventListener('change', costNote);
 
     function reasonLabel(reason) {
       if (reason.startsWith('群策略指定账号')) return '群聊已指定其他账号';
       if (reason.startsWith('群策略指定')) return '群聊已指定其他供应商';
-      return reason.replace('(Draining)', '').replace('付费保护锁已开启', '付费回退关闭');
+      return reason.replace('(Draining)', '').replace('付费保护锁已开启', '禁止自动付费');
     }
 
     function appendList(rows, rejected = false) {
@@ -219,7 +231,8 @@
       const strategy = $('routing-strategy');
       strategy.value = snap.routing?.strategy || 'free_first';
       const strategyLabel = Array.from(strategy.children).find((o) => o.value === strategy.value)?.textContent || '';
-      $('routing-summary').textContent = `${strategyLabel} · 付费回退${snap.routing?.allow_paid_fallback ? '开启' : '关闭'}`;
+      const mode = snap.routing?.paid_mode || (snap.routing?.allow_paid_fallback ? 'mixed' : 'off');
+      $('routing-summary').textContent = strategyLabel + ' · ' + paidLabels[mode];
       void simulate();
     }
 
@@ -233,14 +246,16 @@
       deps.cancelRead();
       deps.stopPolling();
       $('routing-strategy').value = snapshot.routing.strategy;
-      $('routing-paid').checked = snapshot.routing.allow_paid_fallback;
+      $('routing-paid').value = snapshot.routing.paid_mode || (snapshot.routing.allow_paid_fallback ? 'mixed' : 'off');
+      costNote();
       $('routing-feedback').hidden = true;
       $('routing-dialog').showModal();
     });
     $('routing-form')?.addEventListener('submit', (event) => {
       event.preventDefault();
       void deps.manage('write', {
-        action: 'set_routing', strategy: $('routing-strategy').value, allow_paid_fallback: $('routing-paid').checked,
+        action: 'set_routing', strategy: $('routing-strategy').value, paid_mode: $('routing-paid').value,
+        allow_paid_fallback: $('routing-paid').value !== 'off',
       }, () => deps.closeDialog($('routing-dialog')), {updateSnapshot: true, button: $('routing-save')});
     });
     return {render, simulate};
@@ -257,6 +272,59 @@
     let busy = false;
     let lastRows = '';
     let promptSave;
+    let savedId = '';
+    let testing = false;
+
+    async function testAccounts(ids, control) {
+      if (testing || busy) return;
+      testing = true;
+      const label = control.textContent;
+      let passed = 0;
+      control.disabled = true;
+      try {
+        for (const [index, id] of ids.entries()) {
+          control.textContent = ids.length === 1 ? '测试中…' : (index + 1) + ' / ' + ids.length;
+          const ok = await deps.manage('write', {action: 'test_account', account_id: id}, (res) => {
+            if (res.ok) passed++;
+            if (ids.length === 1 && $('account-next-text') && savedId === id) {
+              $('account-next-text').textContent = res.ok ? '连接成功 · ' + res.latency_ms + ' ms'
+                : '连接失败，请打开账号检查 Key';
+            }
+          });
+          if (!ok && ids.length === 1) return;
+        }
+        await deps.refresh();
+        deps.showToast('连接成功 ' + passed + ' / ' + ids.length + ' 个账号', passed === ids.length ? 'success' : 'error');
+      } finally {
+        testing = false;
+        control.disabled = false;
+        control.textContent = label;
+      }
+    }
+
+    $('test-accounts')?.addEventListener('click', (event) => {
+      const ids = lastSnapshot.accounts.filter(a => a.credentials?.some(c => !c.retired)).map(a => a.account_id);
+      if (!ids.length) return deps.showToast('没有启用的 Key', 'error');
+      void testAccounts(ids, event.currentTarget);
+    });
+    $('account-test-now')?.addEventListener('click', (event) => {
+      if (savedId) void testAccounts([savedId], event.currentTarget);
+    });
+    $('account-next-close')?.addEventListener('click', () => { $('account-next').hidden = true; savedId = ''; });
+    $('account-access')?.addEventListener('click', () => deps.switchTab('groups', true));
+    $('account-preview')?.addEventListener('click', () => {
+      $('routing-toggle').setAttribute('aria-expanded', 'true');
+      $('routing-group').value = '';
+      void routing.simulate();
+      $('routing-group').focus();
+      $('routing-panel').scrollIntoView({block: 'nearest'});
+    });
+
+    function routeStatus(a, provider) {
+      const state = accountState(a, provider);
+      const eligible = lastSnapshot.default_route?.eligible;
+      return state === 'enabled' && eligible && !eligible.includes(a.account_id) ? 'restricted' : state;
+    }
 
     function getProvider(id) {
       return lastSnapshot.providers?.find((p) => p.provider_id === id);
@@ -279,7 +347,7 @@
       const state = $('account-status').value;
       const visible = accounts.filter((a) => {
         const p = getProvider(a.provider_id);
-        const status = accountState(a, p);
+        const status = routeStatus(a, p);
         if (filter && filter !== a.provider_id) return false;
         if (state === 'other' ? ['enabled', 'draining', 'disabled'].includes(status) : state && status !== state) return false;
         return !query || accountLabel(a, p).toLowerCase().includes(query);
@@ -291,16 +359,20 @@
       const rows = visible.map((a) => {
         const provider = getProvider(a.provider_id);
         const label = accountSource(a, provider);
-        const status = accountState(a, provider);
+        const status = routeStatus(a, provider);
         const running = (a.credentials || []).reduce((n, c) => n + (c.running_sessions || 0), 0);
-        return {id: a.account_id, pid: a.provider_id, name: a.alias || a.account_id, label, status, running,
+        const health = !a.credential_count ? '无 Key' : a.last_check_ok == null ? '未测试' : a.last_check_ok ? '连接成功' : '连接失败';
+        return {health, checked: a.last_checked_at, id: a.account_id, pid: a.provider_id, name: a.alias || a.account_id, label, status, running,
           active: a.active_credential_count || 0, total: a.credential_count || 0, quota: quotaInfo(a), paid: a.lane === 'paid'};
       });
       const signature = JSON.stringify(rows);
       if (signature === lastRows) return;
       lastRows = signature;
       $('account-rows').replaceChildren(...rows.map((r) => {
-        const row = button('', () => openAccount(r.id));
+        const row = button('', (event) => {
+          if (r.running && event?.target === running) deps.showInstances(getAccount(r.id), true);
+          else openAccount(r.id);
+        });
         row.className = 'account-grid account-row';
         row.dataset.accountId = r.id;
         row.dataset.providerId = r.pid;
@@ -311,7 +383,15 @@
         const running = el('span', 'account-live mono', r.running);
         count.setAttribute('aria-label', `可用 Key ${r.active} / ${r.total}`);
         running.setAttribute('aria-label', `运行中 ${r.running}`);
-        row.append(title, statusLabel(r.status), pair(...r.quota, 'account-quota'), count, running, el('span', 'muted', '›'));
+        const state = el('span', 'account-state');
+        const health = el('span', r.health === '连接失败' ? 'cloud-error' : 'muted', r.health);
+        if (r.checked) health.title = '上次测试 ' + new Date(r.checked * 1000).toLocaleString();
+        state.append(statusLabel(r.status), health);
+        if (r.running) {
+          running.className += ' account-live-link';
+          running.title = '查看运行实例';
+        }
+        row.append(title, state, pair(...r.quota, 'account-quota'), count, running, el('span', 'muted', '›'));
         return row;
       }));
     }
@@ -463,6 +543,26 @@
         `${a.lane === 'paid' ? '付费' : '免费'} · 优先级 ${a.priority} · 绑定 ${a.bound_sessions || 0} 台`));
       if (p && a.source !== 'config') info.appendChild(button('编辑账号', () => openEditor('edit', a)));
       overview.append(line, info);
+      if (Number.isFinite(quota.remaining_usd) && quota.hourly_usd > 0) {
+        const hours = quota.remaining_usd / quota.hourly_usd;
+        overview.appendChild(el('span', 'muted small', '按每小时 $' + quota.hourly_usd +
+          ' 估算，单台还可运行约 ' + hours.toLocaleString('zh-CN', {maximumFractionDigits: 1}) + ' 小时'));
+      }
+      if (routeStatus(a, p) === 'restricted') {
+        const why = quota.saved_full ? '休眠实例已满，请检查绑定实例。'
+          : a.lane === 'paid' && !lastSnapshot.routing?.allow_paid_fallback
+            ? '自动付费已关闭。指定此账号的群仍可使用。' : '默认规则未选中此账号，请查看调度试算。';
+        overview.appendChild(el('span', 'console-warning', why));
+      }
+      if (a.last_checked_at) {
+        overview.appendChild(el('span', a.last_check_ok ? 'muted small' : 'cloud-error',
+          '上次测试 ' + new Date(a.last_checked_at * 1000).toLocaleString() +
+          (a.last_check_ok ? ' · 连接成功' : ' · ' + (a.last_check_error || '连接失败'))));
+      }
+      if (a.bound_sessions) overview.appendChild(button('查看绑定实例', async () => {
+        await deps.closeDialog(drawer);
+        deps.showInstances(a, false);
+      }));
       if (p && a.source !== 'config') overview.appendChild(stateControls(a));
       const creds = section();
       const head = el('div', 'cloud-line');
@@ -477,8 +577,19 @@
         all.append(el('summary', '', `供应商 · ${p.display_name}（${STATES[p.state] || p.state}）`), stateControls(a, p));
         nodes.push(all);
       }
+      const groups = (lastSnapshot.group_rules || []).filter(r => r.provider_policy === 'account:' + a.account_id);
+      if (groups.length) {
+        const bindings = el('details', 'cloud-advanced');
+        bindings.appendChild(el('summary', '', groups.length + ' 个群仍在使用，查看绑定'));
+        for (const rule of groups) bindings.appendChild(button(rule.group, async () => {
+          await deps.closeDialog(drawer);
+          deps.switchTab('groups');
+          deps.openGroupDialog(rule.group);
+        }));
+        nodes.push(bindings);
+      }
       if (a.source === 'sqlite' && !a.bound_sessions) {
-        const bound = lastSnapshot.group_rules?.some((r) => r.provider_policy === `account:${a.account_id}`);
+        const bound = groups.length > 0;
         const remove = button('删除账号', () => deps.confirmManagement({
           parent: drawer, title: '删除账号', message: `删除「${a.alias}」及其 ${a.credential_count} 把 Key？`,
           confirmLabel: '删除', destructive: true,
@@ -543,7 +654,15 @@
     }
 
     function choosePreset(preset) {
-      if (busy) return;
+      if (busy || formTarget.preset?.key === preset.key) return;
+      if ($('key-add-secrets').value.trim()) {
+        deps.confirmManagement({parent: editor, title: '切换供应商？',
+          message: '将清空已填写的 Key 和供应商专属选项。', confirmLabel: '切换'}, () => {
+          $('key-add-secrets').value = '';
+          choosePreset(preset);
+        });
+        return;
+      }
       formTarget.preset = preset;
       $('key-add-secrets').value = '';
       const names = new Set(lastSnapshot.accounts.map((a) => a.alias));
@@ -645,6 +764,19 @@
       const entries = mode === 'edit' ? [] : parseEntries();
       const payload = mode === 'key' ? null : readAccount(target);
       if (mode !== 'key' && !payload) return;
+      if (mode === 'edit' && account.lane !== 'paid' && payload.lane === 'paid' && !target.confirmedPaid) {
+        const count = lastSnapshot.group_rules?.filter(r => r.provider_policy === 'account:' + account.account_id).length;
+        if (count) {
+          deps.confirmManagement({parent: editor, title: '将绑定账号改为付费？',
+            message: count + ' 个群直接绑定此账号，即使自动付费已关闭也可能产生费用。',
+            confirmLabel: '确认修改'}, () => {
+            target.confirmedPaid = true;
+            editor.querySelector('form').requestSubmit();
+          });
+          return;
+        }
+      }
+      target.confirmedPaid = false;
       if (mode !== 'edit' && (!entries.length || entries.some((item) => item.secret.length > 512 || item.alias.length > 40))) {
         deps.showToast(!entries.length ? '请填写 API Key' : 'Key 或备注超长', 'error');
         return;
@@ -684,7 +816,15 @@
           $('key-add-secrets').value = entries.slice(saved).map((item) => item.raw).join('\n');
           deps.showToast(`已保存 ${saved} 把，剩余 ${entries.length - saved} 把未保存`, 'error');
         }
+        if (mode === 'new' && saved > 0) {
+          $('account-search').value = $('account-status').value = $('account-provider').value = '';
+        }
         if (saved > 0) await deps.refresh();
+        if (mode === 'new' && saved === entries.length && $('account-next') && getAccount(id)) {
+          savedId = id;
+          $('account-next-text').textContent = getAccount(id).alias + ' 已保存';
+          $('account-next').hidden = false;
+        }
       } finally {
         busy = false;
         submit.disabled = false;
@@ -737,6 +877,8 @@
       const accounts = snapshot.accounts || [];
       $('provider-add-btn').disabled = !presets.length;
       $('account-count').textContent = accounts.length;
+      if ($('test-accounts')) $('test-accounts').hidden = !accounts.length;
+      if (savedId && !getAccount(savedId)) { $('account-next').hidden = true; savedId = ''; }
       $('account-tools').hidden = accounts.length < 2;
       const select = $('account-provider');
       const previous = select.value;

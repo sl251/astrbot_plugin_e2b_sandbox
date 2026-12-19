@@ -56,6 +56,11 @@
       });
     }
 
+    if (hasActiveMultiCloud && snapshot.default_route?.eligible?.length === 0) {
+      issues.push({id: 'no_route', level: 'error', title: '默认新会话暂无可分配账号',
+        detail: snapshot.default_route.reason, tab: 'keys'});
+    }
+
     if (setup.whitelist_enabled === true && isFiniteNum(setup.whitelist_size) && setup.whitelist_size === 0) {
       issues.push({
         level: 'error',

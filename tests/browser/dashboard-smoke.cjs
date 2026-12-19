@@ -40,6 +40,8 @@ async function layout(frame, tab) {
     panelWidth: el.scrollWidth, clientWidth: el.clientWidth,
     theme: document.documentElement.getAttribute('data-theme'),
   }));
+  const tabs = await frame.locator('#main-tablist').evaluate(node => node.scrollWidth - node.clientWidth);
+  assert.ok(tabs <= 1, '导航页签不应超出手机屏幕 ' + tabs);
   assert.ok(n.documentWidth <= n.viewport + 1, JSON.stringify({tab,...n}));
   assert.ok(n.panelWidth <= n.clientWidth + 1, JSON.stringify({tab,...n}));
   return n.theme;
@@ -155,7 +157,7 @@ async function main() {
         assert.equal(await drawer.locator('#session-detail-title').textContent(), 'qa-sandbox-0001');
         await drawer.locator('#session-detail-history li').first().waitFor();
         if (width < 600) assert.ok((await drawer.boundingBox()).width >= width - 1, 'mobile drawer is fullscreen');
-        await page.screenshot({path: path.join(output, `${width}-instance-detail.png`)});
+        await page.screenshot({path: path.join(output, `${width}-instance-detail.png`), animations: 'disabled'});
         await frame.locator('#session-detail-close').click();
         await drawer.waitFor({state:'hidden'});
         await frame.locator('#session-search').fill('qa-sandbox-0002');
@@ -176,7 +178,10 @@ async function main() {
         await frame.locator('#group-search').fill('100101');
         assert.equal(await frame.locator('#group-known option').count(), 2);
         await frame.locator('#group-known').selectOption({value:'qq:GroupMessage:100101'});
+        assert.equal(await frame.locator('#group-scope').inputValue(), 'inherit');
+        await frame.locator('#group-effect-preview').filter({hasText: '全群共享'}).waitFor();
         await frame.locator('#group-scope-seg button[data-val="group_member"]').click();
+        await frame.locator('#group-scope-warning').filter({hasText:'1 台'}).waitFor();
         await page.screenshot({path: path.join(output, '1440-group-dialog.png')});
         await frame.locator('#group-save').click();
         await frame.locator('#group-dialog').waitFor({state:'hidden'});
@@ -192,6 +197,11 @@ async function main() {
         assert.equal(await rows.count(), 4);
         assert.equal(await bx.getByText('$9.25', {exact:true}).count(), 1);
         await shot(page, frame, '1440-light-many-accounts');
+        await rows.filter({hasText:'E2B 默认池'}).locator('.account-live').click();
+        await frame.locator('#session-account-reset').filter({hasText:'E2B 默认池'}).waitFor();
+        assert.equal(await frame.locator('#status-filter').inputValue(), 'running');
+        await frame.locator('#session-account-reset').click();
+        await clickTab(frame, 'keys');
         await frame.locator('#account-provider').selectOption('blaxel');
         assert.equal(await rows.count(), 2);
         await frame.locator('#account-search').fill('qa-only');
@@ -205,7 +215,7 @@ async function main() {
         await drawer.getByRole('button', {name:'停新', exact:true}).click();
         await bx.locator('.chip').filter({hasText:'停新'}).waitFor({state:'attached'});
         await drawer.getByRole('button', {name:'启用', exact:true}).click();
-        await bx.locator('.chip').filter({hasText:'可用'}).waitFor({state:'attached'});
+        await bx.locator('.chip').filter({hasText:'可分配'}).waitFor({state:'attached'});
         assert.match(await other.innerText(), /停新/);
         await drawer.getByText('+ 添加 Key', {exact:true}).click();
         await editor.locator('#key-add-secrets').fill('新凭据=synthetic-browser-extra');
@@ -247,6 +257,14 @@ async function main() {
         await frame.locator('#group-save').click();
         await frame.locator('#group-rules').getByText(/独立工作区/).waitFor();
         await clickTab(frame, 'keys');
+        await added.click();
+        await drawer.getByText(/1 个群仍在使用/).click();
+        assert.equal(await drawer.getByRole('button', {name:'删除账号'}).isDisabled(), true);
+        await drawer.getByText('qq:GroupMessage:100103', {exact:true}).click();
+        await frame.locator('#group-effect-preview').filter({hasText:'独立工作区'}).waitFor();
+        assert.equal(await frame.locator('#group-scope').inputValue(), 'inherit');
+        await frame.locator('#group-cancel').click();
+        await clickTab(frame,'keys');
         await frame.locator('#routing-group').selectOption('qq:GroupMessage:100103');
         await result.getByText('该群指定了付费账号').waitFor();
         await result.locator('.btn--tonal').filter({hasText:'独立工作区'}).waitFor();
@@ -255,7 +273,10 @@ async function main() {
         await frame.locator('#routing-group').selectOption('');
         await frame.locator('#routing-edit').click();
         await frame.locator('#routing-strategy').selectOption('least_loaded');
+        await frame.locator('#routing-paid').selectOption('fallback');
+        await frame.locator('#routing-cost').filter({hasText:'均不可用'}).waitFor();
         await frame.locator('#routing-save').click();
+        await frame.locator('#routing-summary').filter({hasText:'仅免费不可用时付费'}).waitFor();
         await frame.locator('#routing-summary').filter({hasText:'最少负载'}).waitFor();
         await result.locator('.btn--tonal').filter({hasText:'开发测试'}).waitFor();
 
@@ -279,7 +300,7 @@ async function main() {
         await frame.locator('#management-approve').click();
         await novita.locator('.chip').filter({hasText:'停用'}).waitFor({state:'attached'});
         await frame.locator('#account-close').click();
-        assert.match(await rows.filter({hasText:'测试 自定义兼容'}).innerText(), /可用/);
+        assert.match(await rows.filter({hasText:'测试 自定义兼容'}).innerText(), /可分配/);
         assert.equal(await rows.filter({hasText:'测试 自定义兼容'}).count(), 1);
         await clickTab(frame, 'settings');
         const runtime = frame.locator('[data-edit-config="runtime"]');
@@ -317,6 +338,40 @@ async function main() {
         await frame.locator('#key-add-provider-grid').getByText('Novita AI', {exact:true}).click();
         await page.screenshot({path: path.join(output,'320-key-add-dialog.png')});
         await frame.locator('#key-add-cancel').click();
+        await clickTab(frame,'monitor');
+        await frame.locator('#setup-add').click();
+        const editor = frame.locator('#key-add-dialog');
+        const secret = editor.locator('#key-add-secrets');
+        await secret.fill('synthetic-review-key-1');
+        await editor.getByText('E2B', {exact:true}).click();
+        assert.equal(await secret.inputValue(), 'synthetic-review-key-1');
+        await editor.getByText('Blaxel', {exact:true}).click();
+        await frame.locator('#management-confirm-message').filter({hasText:'清空'}).waitFor();
+        await frame.locator('#management-confirm').press('Escape');
+        assert.equal(await secret.inputValue(), 'synthetic-review-key-1');
+        await editor.locator('#account-lane').selectOption('paid');
+        await editor.locator('#key-add-submit').click();
+        await frame.locator('#account-next').waitFor();
+        await frame.locator('.account-row').filter({hasText:'受限'}).waitFor();
+        await frame.locator('#account-preview').click();
+        await frame.locator('#routing-result').filter({hasText:'无可用账号'}).waitFor();
+        await layout(frame,'keys');
+        await shot(page, frame, '320-paid-route');
+        let checks = 0;
+        await page.route('**/action', async route => {
+          if (route.request().postDataJSON().action !== 'test_account') return route.continue();
+          checks++;
+          await route.fulfill({json:{status:'ok', data:{ok:true,latency_ms:23}}});
+        });
+        await frame.locator('#account-test-now').click();
+        await frame.locator('#account-next-text').filter({hasText:'连接成功'}).waitFor();
+        await frame.locator('#account-test-now:enabled').waitFor();
+        await frame.locator('#test-accounts').click();
+        await frame.locator('#test-accounts:enabled').waitFor();
+        assert.equal(checks, 2);
+        await clickTab(frame, 'monitor');
+        assert.equal(await frame.locator('#overview-available-providers').innerText(), '0 / 1');
+        await frame.locator('#health-card').filter({hasText:'自动付费已关闭'}).waitFor();
         await clickTab(frame,'sessions');
         assert.equal(await frame.locator('.instances-pagination').isVisible(),false);
         assert.equal(await frame.locator('#session-search').isVisible(),false);
