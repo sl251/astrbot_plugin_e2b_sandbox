@@ -895,10 +895,10 @@ class WebPanelTests(unittest.IsolatedAsyncioTestCase):
 
 class FrontendTests(unittest.TestCase):
     def test_no_external_resources_token_reads_or_html_interpolation(self):
-        html = (DASHBOARD / "index.html").read_text()
-        css = (DASHBOARD / "panel.css").read_text()
-        panel = (DASHBOARD / "panel.js").read_text()
-        bridge = (DASHBOARD / "bridge-client.js").read_text()
+        html = (DASHBOARD / "index.html").read_text(encoding="utf-8")
+        css = (DASHBOARD / "panel.css").read_text(encoding="utf-8")
+        panel = (DASHBOARD / "panel.js").read_text(encoding="utf-8")
+        bridge = (DASHBOARD / "bridge-client.js").read_text(encoding="utf-8")
         self.assertIn('src="/api/plugin/page/bridge-sdk.js"', html)
         self.assertIn("connect-src 'none'", html)
         self.assertIn('name="referrer" content="no-referrer"', html)
@@ -1819,7 +1819,7 @@ const ids = [
   'history-form', 'history-session', 'history-key', 'history-result', 'history-result-pills',
   'history-search', 'history-reset', 'history-rows', 'history-prev', 'history-next', 'history-page',
   'cloud-check', 'cloud-check-label', 'cloud-drawer', 'cloud-summary', 'cloud-dismiss', 'cloud-findings',
-  'known-groups-bar', 'known-groups-chips', 'group-add-btn', 'group-rules',
+  'group-search', 'group-known-feedback', 'group-add-btn', 'group-rules',
   'group-dialog', 'group-dialog-title', 'group-dialog-close', 'group-cancel', 'group-form',
   'group-known', 'group-platform', 'group-platform-list', 'group-name',
   'group-scope', 'group-admission', 'group-admission-field', 'group-save',
@@ -2032,11 +2032,11 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), {
   // 失效后该项不再渲染修复按钮
   assert.equal(els.get('cloud-findings').children[0].children.length, 1);
 
-  // 4. 独立群聊规则页签：快捷添加芯片、唯一平台自动预填、非 ASCII 平台规则渲染
+  // 4. 独立群聊规则页签：搜索选择器、唯一平台自动预填、非 ASCII 平台规则渲染
   els.get('tab-groups').dispatch('click');
   assert.equal(els.get('tabpanel-groups').hidden, false);
-  assert.equal(els.get('known-groups-bar').hidden, false);
-  assert.equal(els.get('known-groups-chips').children.length, 1);
+  assert.equal(els.get('group-known').children.length, 3);
+  assert.equal(els.get('group-known-feedback').hidden, true);
   assert.ok(els.get('group-rules').children[0].children[0].children[1].textContent.includes('小鱼QQ'));
   els.get('group-add-btn').dispatch('click');
   assert.equal(els.get('group-dialog').open, true);

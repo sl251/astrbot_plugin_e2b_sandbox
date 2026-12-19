@@ -10,7 +10,7 @@
   const RING_R = 15;
   const RING_C = 2 * Math.PI * RING_R;
   const VALID_PAGE_SIZES = Object.freeze([10, 20, 50]);
-  const TAB_ORDER = Object.freeze(['monitor', 'sessions', 'groups', 'keys']);
+  const TAB_ORDER = Object.freeze(['monitor', 'sessions', 'keys', 'groups', 'settings']);
   const THEME_MODES = Object.freeze(['auto', 'light', 'dark']);
   const THEME_LABELS = Object.freeze({auto: '跟随宿主', light: '浅色', dark: '深色'});
   const BILLING_PRESET_LABELS = Object.freeze({
@@ -23,6 +23,8 @@
   });
   const STATUS_LABELS = Object.freeze({
     running: '运行中',
+    idle: '本地空闲',
+    deployed: '已部署',
     paused: '已休眠',
     starting: '唤醒中',
     unknown: '待确认',
@@ -118,11 +120,13 @@
     tabSessions: $('tab-sessions'),
     tabGroups: $('tab-groups'),
     tabKeys: $('tab-keys'),
+    tabSettings: $('tab-settings'),
     tabKeysDot: $('tab-keys-dot'),
     panelMonitor: $('tabpanel-monitor'),
     panelSessions: $('tabpanel-sessions'),
     panelGroups: $('tabpanel-groups'),
     panelKeys: $('tabpanel-keys'),
+    panelSettings: $('tabpanel-settings'),
     viewSwitchWrap: $('view-switch-wrap'),
     viewTableBtn: $('view-table-btn'),
     viewCardBtn: $('view-card-btn'),
@@ -134,6 +138,7 @@
     resetFilters: $('reset-filters'),
     search: $('session-search'),
     filter: $('status-filter'),
+    providerFilter: $('provider-filter'),
     statusPills: $('status-pills'),
     sort: $('session-sort'),
     pageSize: $('page-size'),
@@ -174,6 +179,7 @@
   let readSequence = 0;
   let failures = 0;
   let pageIndex = 0;
+  let accountFilter = '';
   let activeTab = dom.tabMonitor ? 'monitor' : 'sessions';
   let trendMetric = 'time';
   let viewMode = 'table';
@@ -186,6 +192,8 @@
   let disposed = false;
   let historyPage = 0;
   let lastCloudResult = null;
+  let providerController = null;
+  let settingsController = null;
   const busyScopes = {history: false, diagnostics: false, write: false, cloud: false};
 
   const keyCountdowns = [];
@@ -197,7 +205,71 @@
     (dom.dialog && dom.dialog.open)
     || (dom.groupDialog && dom.groupDialog.open)
     || (dom.managementDialog && dom.managementDialog.open)
+    || $('key-add-dialog')?.open
+    || $('account-detail')?.open
+    || $('routing-dialog')?.open
+    || $('input-modal')?.open
+    || $('panel-config-dialog')?.open
+    || $('session-detail')?.open
   );
+
+  /* 现代顶层 <dialog> 退出动效探测与 closedby="any" 坐标外部点击回退 */
+  let _supportsDisplayTransition;
+  function canTransitionDisplay() {
+    if (_supportsDisplayTransition !== undefined) return _supportsDisplayTransition;
+    if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body || typeof window.getComputedStyle !== 'function') {
+      return false;
+    }
+    const probe = document.createElement('div');
+    probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+    document.body.appendChild(probe);
+    window.getComputedStyle(probe).display;
+    probe.style.display = 'none';
+    _supportsDisplayTransition = window.getComputedStyle(probe).display === 'block';
+    probe.remove();
+    return _supportsDisplayTransition;
+  }
+
+  function supportsTopLayerExit() {
+    return Boolean(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay());
+  }
+
+  async function closeTopLayer(dlg) {
+    if (!dlg || !dlg.open || typeof dlg.close !== 'function') return;
+    if (!supportsTopLayerExit() && typeof dlg.getAnimations === 'function') {
+      dlg.setAttribute('data-closing', '');
+      const anims = dlg.getAnimations({subtree: true});
+      if (anims.length > 0) {
+        await Promise.race([
+          Promise.allSettled(anims.map((a) => a.finished)),
+          new Promise((r) => window.setTimeout(r, 320)),
+        ]);
+      }
+      if (!dlg.hasAttribute('data-closing')) return;
+      dlg.removeAttribute('data-closing');
+    }
+    dlg.close();
+  }
+
+  function initDialogEnhancements() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    const nativeClosedBy = typeof window.HTMLDialogElement === 'function'
+      && 'closedBy' in window.HTMLDialogElement.prototype;
+    document.querySelectorAll('dialog').forEach((dlg) => {
+      if (dlg.id !== 'management-confirm') {
+        dlg.addEventListener('close', () => { dlg.returnValue = ''; });
+      }
+      if (!nativeClosedBy && dlg.getAttribute('closedby') === 'any') {
+        const outside = (e) => {
+          const r = dlg.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let pressedOutside = false;
+        dlg.addEventListener('pointerdown', (e) => { pressedOutside = outside(e); });
+        dlg.addEventListener('pointerup', (e) => { if (pressedOutside && outside(e)) void closeTopLayer(dlg); });
+      }
+    });
+  }
   const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
   const isFiniteNum = (value) => typeof value === 'number' && Number.isFinite(value);
   const number = (value) => (isFiniteNum(value) ? value : 0);
@@ -311,6 +383,19 @@
     const cleanAlias = typeof alias === 'string' ? alias.trim() : '';
     if (!cleanAlias || base === '—') return base;
     return `${base} · ${cleanAlias}`;
+  }
+
+  function historyKey(entry) {
+    const accounts = snapshot?.accounts || [];
+    const account = accounts.find(a => a.account_id === entry.account_id && a.provider_id === entry.provider_id);
+    const key = account?.credentials?.find(c => c.key_ref === entry.key_ref);
+    if (account) {
+      const provider = snapshot.providers?.find(p => p.provider_id === account.provider_id);
+      return [provider?.display_name, account.alias, key?.alias || key?.label || '已移除'].filter(Boolean).join(' · ');
+    }
+    if (entry.account_id) return '原账号已移除';
+    if (entry.provider_id === '' && !entry.key_ref) return '未分配';
+    return '';
   }
 
   function formatLocalTime(tsSeconds, fallback = '—') {
@@ -440,7 +525,18 @@
   }
 
   function showToast(message, kind = '') {
-    if (!dom.toast || !dom.toastText || disposed || isAnyDialogOpen()) return;
+    if (disposed) return;
+    if (isAnyDialogOpen()) {
+      const feedback = ['key-add', 'routing', 'input', 'account', 'group'].map((name) => $(name + '-feedback'))
+        .find((node) => node?.closest?.('dialog')?.open);
+      if (feedback) {
+        text(feedback, message);
+        feedback.hidden = false;
+        feedback.className = kind === 'success' ? 'cloud-feedback success' : 'cloud-feedback';
+      }
+      return;
+    }
+    if (!dom.toast || !dom.toastText) return;
     window.clearTimeout(toastTimer);
     text(dom.toastText, message);
     dom.toast.className = kind ? `toast toast--${kind}` : 'toast';
@@ -466,6 +562,7 @@
     if (name === 'monitor') return {tab: dom.tabMonitor, panel: dom.panelMonitor};
     if (name === 'sessions') return {tab: dom.tabSessions, panel: dom.panelSessions};
     if (name === 'groups') return {tab: dom.tabGroups, panel: dom.panelGroups};
+    if (name === 'settings') return {tab: dom.tabSettings, panel: dom.panelSettings};
     return {tab: dom.tabKeys, panel: dom.panelKeys};
   }
 
@@ -491,6 +588,7 @@
       }
     }
     if (resolved === 'groups' && snapshot) renderGroupRules();
+    if (resolved === 'keys') providerController?.simulate();
   }
 
   function setViewMode(nextMode) {
@@ -515,12 +613,13 @@
 
   function syncStatusPills(filterValue) {
     if (!dom.statusPills || !dom.statusPills.querySelectorAll) return;
-    const pills = dom.statusPills.querySelectorAll('.filter-pill');
+    const pills = dom.statusPills.querySelectorAll('.seg-btn, .filter-pill');
     for (let i = 0; i < pills.length; i += 1) {
       const btn = pills[i];
       const val = btn.getAttribute('data-filter');
       const active = val === filterValue || ((filterValue === 'starting' || filterValue === 'unknown') && val === 'pending');
-      btn.className = active ? 'filter-pill is-active' : 'filter-pill';
+      const base = btn.classList && btn.classList.contains('filter-pill') ? 'filter-pill' : 'seg-btn';
+      btn.className = active ? `${base} is-active` : base;
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
   }
@@ -665,8 +764,8 @@
     return value;
   }
 
-  async function refresh(manual, announce = false) {
-    if (!client || disposed || document.hidden || actionBusy || isAnyDialogOpen()) return false;
+  async function refresh(manual, announce = false, afterWrite = false) {
+    if (!client || disposed || document.hidden || actionBusy || (isAnyDialogOpen() && !afterWrite)) return false;
     if (manual) failures = 0;
     stopPolling();
     cancelRead();
@@ -819,6 +918,8 @@
   /* ==================== 渲染运行监控（Tab 1） ==================== */
   function renderMonitor() {
     if (!snapshot) return;
+    if (window.E2BPageOverview?.render({snapshot, trendMetric, renderTrendChart, renderLatencyChart,
+      renderSplitBar, renderKeyLoadGrid, formatDuration, formatUsd, formatLocalTime, formatKeyDisplay, historyKey})) return;
     const usage = snapshot.usage && typeof snapshot.usage === 'object' ? snapshot.usage : null;
     const counts = snapshot.counts;
     const cap = snapshot.capacity;
@@ -1408,7 +1509,6 @@
       row.appendChild(element('dt', '', '日调用 / 时长 / 冷却'));
       row.appendChild(element('dd', 'muted', '未限制'));
       nodes.push(row);
-      nodes.push(element('p', 'policy-source', '在插件配置「用量限制与预算」分组中即可设置'));
     }
     box.replaceChildren(...nodes);
   }
@@ -1420,8 +1520,10 @@
     text(dom.version, typeof pluginInfo.version === 'string' && pluginInfo.version.trim()
       ? `v${pluginInfo.version.trim()}` : 'v—');
     text(dom.lastUpdated, formatClockTime(snapshot.generated_at, '—'));
-    if (dom.lastUpdated && isFiniteNum(snapshot.generated_at)) {
-      dom.lastUpdated.setAttribute('title', formatLocalTime(snapshot.generated_at));
+    if (isFiniteNum(snapshot.generated_at)) {
+      const fullTs = formatLocalTime(snapshot.generated_at);
+      if (dom.lastUpdated) dom.lastUpdated.setAttribute('title', fullTs);
+      if (dom.refresh) dom.refresh.setAttribute('title', `上次同步 ${fullTs}`);
     }
 
     const counts = snapshot.counts;
@@ -1470,8 +1572,38 @@
     renderHealth(limitMismatch);
     renderSessions();
     renderKeys(limitMismatch);
-    renderQuotaUsageBox();
+    if (!settingsController && window.E2BPanelConfig && $('panel-config-dialog')) {
+      settingsController = window.E2BPanelConfig.create({
+        $, element, text, manage, stopPolling, schedulePoll, showToast, formatDuration,
+        closeDialog: closeTopLayer,
+        canOpen: () => !disposed && !actionBusy && !isAnyDialogOpen(),
+      });
+    }
+    if (settingsController) settingsController.render(snapshot);
+    else renderQuotaUsageBox();
     renderGroupRules();
+    if (!providerController && window.E2BPanelProviders && typeof window.E2BPanelProviders.createController === 'function') {
+      providerController = window.E2BPanelProviders.createController({
+        manage,
+        showToast,
+        switchTab,
+        openGroupDialog,
+        showInstances(account, runningOnly) {
+          accountFilter = account.account_id;
+          if (dom.search) dom.search.value = '';
+          if (dom.providerFilter) dom.providerFilter.value = 'all';
+          setStatusFilter(runningOnly ? 'running' : 'all');
+          switchTab('sessions', true);
+        },
+        confirmManagement,
+        cancelRead,
+        refresh: () => refresh(true, false, true),
+        stopPolling,
+        schedulePoll,
+        closeDialog: closeTopLayer,
+      });
+    }
+    if (providerController) providerController.render(snapshot);
     startTicker();
   }
 
@@ -1486,7 +1618,7 @@
   function confirmManagement(config, callback) {
     const options = typeof config === 'string' ? {message: config} : (config || {});
     const dialog = dom.managementDialog || $('management-confirm');
-    if (disposed || actionBusy || busyScopes.write || busyScopes.cloud || isAnyDialogOpen()) return;
+    if (disposed || actionBusy || busyScopes.write || busyScopes.cloud || (isAnyDialogOpen() && !options.parent?.open)) return;
     if (!dialog || typeof dialog.showModal !== 'function') {
       showToast('当前浏览器不支持原生确认框，已禁用该操作。', 'error');
       return;
@@ -1538,8 +1670,8 @@
     try {
       const value = await client.act(body);
       if (disposed) return false;
-      apply(value);
-      if (updateSnapshot) await refresh(true, false);
+      await apply(value);
+      if (updateSnapshot) await refresh(true, false, true);
       return true;
     } catch (error) {
       if (!disposed) {
@@ -1607,6 +1739,11 @@
       (data) => {
         historyPage = page;
         const labels = new Map(snapshot.keys.map((key) => [key.key_ref, formatKeyDisplay(key.label, key.alias)]));
+        for (const a of snapshot.accounts || []) {
+          for (const c of a.credentials || []) {
+            if (!labels.has(c.key_ref)) labels.set(c.key_ref, [a.alias, c.alias || c.label].join(' · '));
+          }
+        }
         const keyLabel = (key) => labels.get(key) || (key ? `已移除 · ${key.slice(0, 8)}` : '—');
         if (select) {
           const selected = select.value;
@@ -1643,7 +1780,7 @@
           tdSess.appendChild(pickBtn);
           tr.appendChild(tdSess);
 
-          tr.appendChild(element('td', 'small', keyLabel(row.key_ref)));
+          tr.appendChild(element('td', 'small', historyKey(row) || keyLabel(row.key_ref)));
           tr.appendChild(element('td', 'mono col-num', isFiniteNum(row.seconds) ? `${row.seconds.toFixed(1)} s` : '—'));
           return tr;
         });
@@ -1668,13 +1805,39 @@
   }
 
   /* ==================== 群聊例外规则（独立 Tab + 模态框） ==================== */
+  function syncGroupSegs() {
+    const scopeVal = $('group-scope')?.value || 'inherit';
+    const admVal = $('group-admission')?.value || 'inherit';
+    $('group-scope-seg')?.querySelectorAll?.('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-val') === scopeVal;
+      btn.className = active ? 'seg-btn is-active' : 'seg-btn';
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    $('group-admission-seg')?.querySelectorAll?.('.seg-btn').forEach((btn) => {
+      const active = btn.getAttribute('data-val') === admVal;
+      btn.className = active ? 'seg-btn is-active' : 'seg-btn';
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  }
+
+  function updateGroupCostWarning() {
+    const warning = $('group-paid-warning');
+    if (!warning) return;
+    const policy = $('group-provider-policy')?.value;
+    warning.hidden = !snapshot?.accounts?.some((a) => a.lane === 'paid' && policy === 'account:' + a.account_id);
+  }
+
   function syncGroupAdmissionVisibility() {
+    updateGroupCostWarning();
     const scopeSelect = $('group-scope');
     const admissionSelect = $('group-admission');
     const admissionField = $('group-admission-field');
+    const policyField = $('group-policy-field');
     const hidden = Boolean(scopeSelect && scopeSelect.value === 'disabled');
     if (admissionSelect) admissionSelect.hidden = hidden;
     if (admissionField) admissionField.hidden = hidden;
+    if (policyField) policyField.hidden = hidden;
+    syncGroupSegs();
   }
 
   function updateGroupEffectPreview() {
@@ -1692,7 +1855,22 @@
       admission: admissionEl && typeof admissionEl.value === 'string' && admissionEl.value ? admissionEl.value : 'inherit',
     };
     preview.hidden = false;
-    text(preview, `实际效果：${insights.describeGroupEffect(rule, groupEffectContext())}`);
+    const ctx = groupEffectContext();
+    const selected = $('group-provider-policy')?.selectedOptions?.[0]?.textContent || '自动选择';
+    const group = [$('group-platform').value.trim(), $('group-name').value.trim()].join(':GroupMessage:');
+    const prior = snapshot?.group_rules?.find((row) => row.group === group)?.scope || 'inherit';
+    const effective = value => value === 'inherit' ? ctx.globalScope : value;
+    const changed = effective(prior) !== effective(rule.scope);
+    const suffix = rule.scope === 'disabled' ? '' : '。新会话按「' + selected + '」分配。'
+      + (changed ? '' : '已有实例继续使用原账号。');
+    text(preview, insights.describeGroupEffect(rule, ctx) + suffix);
+    const warning = $('group-scope-warning');
+    if (warning) {
+      const count = snapshot.sessions.filter(s => !s.legacy_scope &&
+        (s.session_label === group || s.session_label?.startsWith(group + '#'))).length;
+      warning.hidden = !changed || !count;
+      text(warning, '将影响 ' + count + ' 台已有实例。原会话将变为旧模式，文件和变量不会自动迁移。');
+    }
   }
 
   function fillGroupForm(group) {
@@ -1710,8 +1888,19 @@
     }
     const rule = snapshot && Array.isArray(snapshot.group_rules)
       ? snapshot.group_rules.find((row) => row.group === group) : null;
-    if ($('group-scope')) $('group-scope').value = rule ? rule.scope : (group ? 'group_member' : 'inherit');
+    if ($('group-scope')) $('group-scope').value = rule ? rule.scope : 'inherit';
     if ($('group-admission')) $('group-admission').value = rule ? rule.admission : 'inherit';
+    const policySelect = $('group-provider-policy');
+    if (policySelect) {
+      const targetPolicy = rule && typeof rule.provider_policy === 'string' ? rule.provider_policy : '';
+      const opts = Array.from(policySelect.children || []);
+      if (targetPolicy && !opts.some((o) => o.value === targetPolicy)) {
+        const extra = element('option', '', targetPolicy);
+        extra.value = targetPolicy;
+        policySelect.appendChild(extra);
+      }
+      policySelect.value = targetPolicy;
+    }
     if ($('group-known')) $('group-known').value = group || '';
     syncGroupAdmissionVisibility();
     updateGroupEffectPreview();
@@ -1720,6 +1909,9 @@
   function openGroupDialog(group = '') {
     const dlg = dom.groupDialog || $('group-dialog');
     if (disposed || actionBusy || isAnyDialogOpen()) return;
+    if ($('group-feedback')) $('group-feedback').hidden = true;
+    if ($('group-search')) $('group-search').value = '';
+    renderKnownGroups(group);
     fillGroupForm(group);
     text($('group-dialog-title'), group && snapshot && snapshot.group_rules.some((r) => r.group === group) ? '编辑群聊规则' : '添加群聊规则');
     if (dlg && typeof dlg.showModal === 'function') {
@@ -1727,17 +1919,18 @@
       cancelRead();
       dlg.showModal();
       updatePollLabel();
-      if ($('group-name') && !$('group-name').value) $('group-name').focus();
+      if ($('group-search') && !group) $('group-search').focus();
+      else if ($('group-name') && !$('group-name').value) $('group-name').focus();
     }
   }
 
   function closeGroupDialog() {
     const dlg = dom.groupDialog || $('group-dialog');
-    if (dlg && dlg.open && typeof dlg.close === 'function') dlg.close();
+    if (dlg && dlg.open) void closeTopLayer(dlg);
     schedulePoll();
   }
 
-  function saveGroup(group, scope, admission, deleted = false) {
+  function saveGroup(group, scope, admission, deleted = false, providerPolicy = '') {
     if (!group) {
       if ($('group-platform') && !$('group-platform').value.trim()) {
         $('group-platform').setAttribute('aria-invalid', 'true');
@@ -1749,16 +1942,51 @@
       showToast('请填写平台 ID 与群号。', 'error');
       return;
     }
-    const effectiveDeleted = deleted || (scope === 'inherit' && admission === 'inherit');
+    const cleanPolicy = typeof providerPolicy === 'string' ? providerPolicy.trim() : '';
+    const effectiveDeleted = deleted || (scope === 'inherit' && admission === 'inherit' && !cleanPolicy);
+    const body = {action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission};
+    const existingRule = snapshot && Array.isArray(snapshot.group_rules)
+      ? snapshot.group_rules.find((row) => row.group === group) : null;
+    if (cleanPolicy || (existingRule && existingRule.provider_policy)) {
+      body.provider_policy = deleted || scope === 'disabled' ? '' : cleanPolicy;
+    }
     void manage(
       'write',
-      {action: 'set_group', group, scope, admission: scope === 'disabled' ? 'inherit' : admission},
+      body,
       () => {
         closeGroupDialog();
         showToast(effectiveDeleted ? '已恢复全局规则' : '群聊规则已保存', 'success');
       },
       {updateSnapshot: true, button: $('group-save')},
     );
+  }
+
+  function renderKnownGroups(preselected) {
+    if (!snapshot || !Array.isArray(snapshot.group_rules)) return;
+    const known = [...new Set([
+      ...(Array.isArray(snapshot.known_groups) ? snapshot.known_groups : []),
+      ...snapshot.group_rules.map((row) => row.group),
+    ])].sort();
+
+    const select = $('group-known');
+    if (!select) return;
+    const selected = preselected === undefined ? select.value : preselected;
+    const page = window.E2BPageAccess;
+    const matched = page ? page.filterGroups(snapshot, known, $('group-search')?.value) : known;
+    const initial = element('option', '', '选择群聊或手动填写');
+    initial.value = '';
+    select.replaceChildren(initial, ...matched.map((group) => {
+      const label = page ? page.groupLabel(snapshot, group) : {title: parseSessionIdentity(group).title, secondary: group.split(':GroupMessage:', 1)[0]};
+      const option = element('option', '', [label.title, label.secondary].filter(Boolean).join(' · '));
+      option.value = group;
+      return option;
+    }));
+    select.value = matched.includes(selected) ? selected : '';
+    const hint = $('group-known-feedback');
+    if (hint) {
+      hint.hidden = matched.length > 0;
+      text(hint, known.length ? '没有匹配的群聊，可以手动填写' : '暂未记录群聊，可以手动填写');
+    }
   }
 
   function renderGroupRules() {
@@ -1778,42 +2006,38 @@
       platformInput.value = platforms[0].id;
     }
 
-    const known = [...new Set([
-      ...(Array.isArray(snapshot.known_groups) ? snapshot.known_groups : []),
-      ...snapshot.group_rules.map((row) => row.group),
-    ])].sort();
-
-    const select = $('group-known');
-    if (select) {
-      const selected = select.value;
-      const first = element('option', '', '选择已知群聊或手动填写');
-      first.value = '';
-      select.replaceChildren(first, ...known.map((group) => {
-        const label = parseSessionIdentity(group);
-        const rawPlatform = group.split(':GroupMessage:', 1)[0];
-        const option = element('option', '', `${label.title} · ${rawPlatform}`);
-        option.value = group;
-        return option;
-      }));
-      select.value = known.includes(selected) ? selected : '';
+    const accountNames = new Map((snapshot.accounts || []).map((account) => {
+      const provider = snapshot.providers?.find((p) => p.provider_id === account.provider_id);
+      const name = window.E2BPanelProviders?.accountLabel?.(account, provider) || account.alias || account.account_id;
+      return ['account:' + account.account_id, name + (account.lane === 'paid' ? ' · 付费' : '')];
+    }));
+    const policySelect = $('group-provider-policy');
+    if (policySelect) {
+      const cur = policySelect.value;
+      const defaultOpt = element('option', '', '自动选择');
+      defaultOpt.value = '';
+      const opts = [defaultOpt];
+      const hasLegacyE2b = Array.isArray(snapshot.keys) && snapshot.keys.length > 0;
+      (Array.isArray(snapshot.providers) ? snapshot.providers : []).forEach((p) => {
+        const added = Number(p.account_count) > 0 || (p.provider_id === 'e2b' && hasLegacyE2b);
+        if (!added) return;
+        const o = element('option', '', p.display_name || p.provider_id);
+        o.value = `provider:${p.provider_id}`;
+        opts.push(o);
+      });
+      accountNames.forEach((name, policy) => {
+        const item = element('option', '', '账号 · ' + name);
+        item.value = policy;
+        opts.push(item);
+      });
+      policySelect.replaceChildren(...opts);
+      policySelect.value = opts.some((o) => o.value === cur) ? cur : '';
     }
 
-    // 快捷选群条：列出尚未配置例外的已知群聊
-    const quickBar = $('known-groups-bar');
-    const quickChips = $('known-groups-chips');
-    if (quickBar && quickChips) {
-      const existing = new Set(snapshot.group_rules.map((r) => r.group));
-      const candidates = known.filter((g) => !existing.has(g)).slice(0, 8);
-      quickBar.hidden = !candidates.length;
-      quickChips.replaceChildren(...candidates.map((group) => {
-        const label = parseSessionIdentity(group);
-        const rawPlatform = group.split(':GroupMessage:', 1)[0];
-        const btn = element('button', 'filter-pill', `${label.title} (${rawPlatform}) +`);
-        btn.type = 'button';
-        btn.addEventListener('click', () => openGroupDialog(group));
-        return btn;
-      }));
-    }
+    window.E2BPageAccess?.renderDefaults(snapshot, formatDuration);
+    const add = $('group-add-btn');
+    if (add) add.disabled = false;
+    renderKnownGroups();
 
     const list = $('group-rules');
     if (!list) return;
@@ -1821,29 +2045,42 @@
       list.replaceChildren(element('li', 'muted small', '暂无例外规则'));
       return;
     }
+    const provNames = new Map((Array.isArray(snapshot.providers) ? snapshot.providers : [])
+      .map((p) => [p.provider_id, p.display_name || p.provider_id]));
     list.replaceChildren(...snapshot.group_rules.map((rule) => {
       const row = element('li');
       const main = element('div', 'management-row-main');
-      const label = parseSessionIdentity(rule.group);
-      const rawPlatform = rule.group.split(':GroupMessage:', 1)[0];
+      const fallback = parseSessionIdentity(rule.group);
+      const label = window.E2BPageAccess?.groupLabel(snapshot, rule.group)
+        || {title: fallback.title, secondary: rule.group.split(':GroupMessage:', 1)[0]};
       main.appendChild(element('strong', '', label.title));
-      main.appendChild(element('span', 'platform-tag mono', rawPlatform));
-      const scopeChipCls = rule.scope === 'disabled' ? 'chip chip--danger' : 'chip chip--primary';
-      main.appendChild(element('span', scopeChipCls, hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope));
-      if (rule.scope !== 'disabled') {
-        main.appendChild(element('span', 'chip chip--neutral', rule.admission === 'all' ? '允许全群' : '跟随白名单'));
+      if (label.secondary) main.appendChild(element('span', 'rule-detail mono', label.secondary));
+      const badges = element('div', 'rule-badges');
+      if (rule.scope === 'disabled') {
+        badges.appendChild(element('span', 'chip chip--danger', '禁用沙箱'));
+      } else {
+        if (rule.scope && rule.scope !== 'inherit') {
+          badges.appendChild(element('span', 'chip chip--primary', hasOwn(GROUP_SCOPES, rule.scope) ? GROUP_SCOPES[rule.scope] : rule.scope));
+        }
+        if (rule.admission === 'all') {
+          badges.appendChild(element('span', 'chip chip--running', '允许全群'));
+        }
+        if (rule.provider_policy) {
+          const pText = rule.provider_policy.startsWith('provider:')
+            ? (provNames.get(rule.provider_policy.slice(9)) || rule.provider_policy.slice(9))
+            : accountNames.get(rule.provider_policy) || '未找到绑定账号';
+          badges.appendChild(element('span', 'chip chip--neutral', pText));
+        }
+        if (!badges.children.length) badges.appendChild(element('span', 'chip chip--neutral', '默认'));
       }
-      const insights = getInsights();
-      if (insights && typeof insights.describeGroupEffect === 'function') {
-        main.appendChild(element('p', 'rule-effect', insights.describeGroupEffect(rule, groupEffectContext())));
-      }
+      main.appendChild(badges);
       row.appendChild(main);
       const actions = element('div', 'management-row-actions');
       actions.appendChild(managementButton('编辑', () => openGroupDialog(rule.group)));
       actions.appendChild(managementButton('删除', () => {
         confirmManagement({
           title: '删除群聊例外？',
-          message: `删除后 ${label.title} 将恢复沿用全局设置。`,
+          message: `删除后 ${label.title} 将恢复全局默认策略。`,
           confirmLabel: '删除',
           destructive: true,
         }, () => saveGroup(rule.group, 'inherit', 'inherit', true));
@@ -1980,18 +2217,23 @@
     return VALID_PAGE_SIZES.includes(raw) ? raw : 20;
   }
 
-  function matchesFilter(session, query, filter) {
+  function matchesFilter(session, query, filter, providerFilter = 'all') {
+    if (providerFilter && providerFilter !== 'all') {
+      const pid = typeof session.provider_id === 'string' && session.provider_id ? session.provider_id : 'e2b';
+      if (pid !== providerFilter) return false;
+    }
     const labelText = typeof session.session_label === 'string' ? session.session_label : '';
     const parsed = parseSessionIdentity(labelText);
     const sandboxText = typeof session.sandbox_id === 'string' ? session.sandbox_id : '';
     const aliasText = typeof session.key_alias === 'string' ? session.key_alias : '';
     const keyText = typeof session.key_label === 'string' ? session.key_label : '';
-    const haystack = `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}`.toLocaleLowerCase('zh-CN');
+    const provText = typeof session.provider_name === 'string' ? session.provider_name : (session.provider_id || '');
+    const haystack = (session.account_alias || '').toLocaleLowerCase('zh-CN') + '\n' + `${labelText}\n${parsed.title}\n${parsed.platform}\n${sandboxText}\n${keyText}\n${aliasText}\n${provText}`.toLocaleLowerCase('zh-CN');
     if (query && !haystack.includes(query)) return false;
     if (filter === 'busy') return session.busy === true;
-    if (filter === 'pending') return session.status !== 'running' && session.status !== 'paused';
+    if (filter === 'pending') return !['running', 'paused', 'idle'].includes(session.status);
     if (filter === 'starting') return session.status === 'starting';
-    if (filter === 'unknown') return session.status !== 'running' && session.status !== 'paused' && session.status !== 'starting';
+    if (filter === 'unknown') return !['running', 'paused', 'idle'].includes(session.status) && session.status !== 'starting';
     return filter === 'all' || session.status === filter;
   }
 
@@ -2010,17 +2252,74 @@
     return copy;
   }
 
+  let sessionPage = null;
+  function getSessionPage() {
+    if (!sessionPage && window.E2BSessionPage && $('session-detail')) {
+      sessionPage = window.E2BSessionPage.createController({
+        $, element, text, parseSessionIdentity, formatRelativeTime, formatLocalTime, formatDuration,
+        formatKeyDisplay, historyKey, displayNumber, copySandboxId, openConfirmation, safeFailure,
+        closeDialog: closeTopLayer,
+        fetchHistory: (body) => {
+          if (!client || disposed || actionBusy) return Promise.reject(new Error('panel unavailable'));
+          return client.act(body);
+        },
+        statusLabels: STATUS_LABELS, blockedLabels: BLOCKED_LABELS, executionLabels: EXECUTION_LABELS,
+        isActionBusy: () => disposed || actionBusy,
+      });
+    }
+    return sessionPage;
+  }
+
   function renderSessions() {
     if (!snapshot) return;
     relativeTimeNodes.length = 0;
     lifespanNodes.length = 0;
     const query = dom.search ? dom.search.value.trim().toLocaleLowerCase('zh-CN') : '';
     const filter = dom.filter ? dom.filter.value : 'all';
+    const providerFilter = dom.providerFilter ? dom.providerFilter.value : 'all';
     const sortKey = dom.sort ? dom.sort.value : 'last_active_desc';
     const pageSize = getPageSize();
 
     const allSessions = snapshot.sessions.filter((session) => session && typeof session === 'object');
-    const filtered = allSessions.filter((session) => matchesFilter(session, query, filter));
+    if (dom.providerFilter) {
+      const provOpts = [['all', '全部云商']];
+      const seenPids = new Set();
+      const hasLegacy = Array.isArray(snapshot.keys) && snapshot.keys.length > 0;
+      (Array.isArray(snapshot.providers) ? snapshot.providers : []).forEach((p) => {
+        const added = Number(p.account_count) > 0 || (p.provider_id === 'e2b' && hasLegacy);
+        if (p && p.provider_id && added && !seenPids.has(p.provider_id)) {
+          seenPids.add(p.provider_id);
+          provOpts.push([p.provider_id, p.display_name || p.provider_id]);
+        }
+      });
+      allSessions.forEach((s) => {
+        const pid = typeof s.provider_id === 'string' && s.provider_id ? s.provider_id : 'e2b';
+        if (!seenPids.has(pid)) {
+          seenPids.add(pid);
+          provOpts.push([pid, s.provider_name || pid]);
+        }
+      });
+      const prev = dom.providerFilter.value || 'all';
+      dom.providerFilter.replaceChildren(...provOpts.map(([val, lbl]) => {
+        const o = element('option', '', lbl);
+        o.value = val;
+        return o;
+      }));
+      dom.providerFilter.value = provOpts.some(([val]) => val === prev) ? prev : 'all';
+      dom.providerFilter.hidden = seenPids.size <= 1;
+    }
+    const activeProviderFilter = dom.providerFilter ? dom.providerFilter.value : providerFilter;
+    const account = snapshot.accounts?.find(a => a.account_id === accountFilter);
+    if (!account) accountFilter = '';
+    const clearAccount = $('session-account-reset');
+    if (clearAccount) {
+      clearAccount.hidden = !account;
+      clearAccount.textContent = account ? '账号 · ' + account.alias + '  ×' : '';
+    }
+    const filtered = allSessions.filter((session) => {
+      const id = session.account_id || ((session.provider_id || 'e2b') === 'e2b' ? 'e2b_legacy' : '');
+      return (!accountFilter || id === accountFilter) && matchesFilter(session, query, filter, activeProviderFilter);
+    });
     const sorted = sortSessions(filtered, sortKey);
 
     const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
@@ -2032,7 +2331,11 @@
       ? snapshot.capacity.paused_retention_hours * 3600 : 12 * 3600;
 
     const fragment = document.createDocumentFragment();
-    visible.forEach((session) => fragment.appendChild(sessionRow(session, retentionSeconds)));
+    const page = getSessionPage();
+    visible.forEach((session) => fragment.appendChild(page
+      ? page.row(session, (node, ts) => relativeTimeNodes.push({node, ts}))
+      : sessionRow(session, retentionSeconds)));
+    page?.sync(snapshot, retentionSeconds);
     if (dom.list) dom.list.replaceChildren(fragment);
 
     const hasRows = visible.length > 0;
@@ -2040,7 +2343,7 @@
     if (dom.empty) {
       dom.empty.hidden = hasRows;
       if (!hasRows) {
-        const hasFilters = Boolean(query || filter !== 'all');
+        const hasFilters = Boolean(query || accountFilter || filter !== 'all' || activeProviderFilter !== 'all');
         text(dom.emptyTitle, hasFilters ? '无匹配实例' : '暂无云沙箱实例');
         if (dom.resetFilters) dom.resetFilters.hidden = !hasFilters;
       }
@@ -2118,11 +2421,12 @@
     tdStatus.appendChild(statusWrap);
     tr.appendChild(tdStatus);
 
-    // 列 3：Key 与模板
+    // 列 3：云商、Key 与模板
     const tdKey = element('td', 'col-key');
     const keyStack = element('div', 'cell-meta-stack');
     const keyDisplay = formatKeyDisplay(session.key_label, session.key_alias);
-    keyStack.appendChild(element('span', 'cell-primary', keyDisplay));
+    const providerTag = session.provider_name || session.provider_id || '';
+    keyStack.appendChild(element('span', 'cell-primary', providerTag ? `${providerTag} · ${keyDisplay}` : keyDisplay));
     const rawTemplate = typeof session.template === 'string' ? session.template.trim() : '';
     keyStack.appendChild(element('span', 'cell-secondary mono', rawTemplate || '默认环境'));
     tdKey.appendChild(keyStack);
@@ -2141,7 +2445,8 @@
     const createdNode = element('span', 'cell-secondary mono', `创建 ${formatCompactTime(session.created_at, nowMs)}`);
     timeStack.appendChild(createdNode);
 
-    if (status === 'paused' && isFiniteNum(session.paused_at) && session.paused_at > 0 && retentionSeconds > 0) {
+    const since = status === 'idle' ? session.idle_at : session.paused_at;
+    if ((status === 'paused' || status === 'idle') && isFiniteNum(since) && since > 0 && retentionSeconds > 0) {
       const lifeBox = element('div', 'lifespan-box');
       const lifeLabel = element('span', 'lifespan-label mono');
       const lifeTrack = element('div', 'lifespan-track');
@@ -2149,7 +2454,7 @@
       lifeTrack.appendChild(lifeFill);
       lifeBox.appendChild(lifeLabel);
       lifeBox.appendChild(lifeTrack);
-      lifespanNodes.push({label: lifeLabel, fill: lifeFill, pausedAt: session.paused_at, retentionSeconds});
+      lifespanNodes.push({label: lifeLabel, fill: lifeFill, pausedAt: since, retentionSeconds});
       timeStack.appendChild(lifeBox);
     }
     tdTime.appendChild(timeStack);
@@ -2183,7 +2488,7 @@
     const canPause = session.can_pause === true && !ownerMissing;
     const canKill = session.can_kill === true && !ownerMissing;
 
-    const pauseBtn = element('button', 'btn btn--tonal btn--sm', '休眠');
+    const pauseBtn = element('button', 'btn btn--tonal btn--sm', session.automatic_standby ? '释放名额' : '休眠');
     pauseBtn.type = 'button';
     pauseBtn.disabled = !canPause || actionBusy;
     pauseBtn.addEventListener('click', () => openConfirmation(session, 'pause'));
@@ -2222,9 +2527,11 @@
         : [];
       const hasKeyError = Array.isArray(issues)
         && issues.some((item) => item && (item.id === 'no_keys' || item.id === 'keys_unavailable'));
-      dom.tabKeysDot.hidden = cooldownCount === 0 && !limitMismatch && !(validKeys.length > 0 && availableCount === 0) && !hasKeyError;
+      const cooling = snapshot.accounts?.some((a) => a.effective_status === 'cooldown');
+      dom.tabKeysDot.hidden = !cooling && cooldownCount === 0 && !hasKeyError && (Boolean(snapshot.accounts?.length) || !validKeys.length || availableCount > 0);
     }
 
+    if (!dom.keys) return;
     const activePeakKeys = new Set();
     const fragment = document.createDocumentFragment();
     validKeys.forEach((key) => {
@@ -2324,6 +2631,7 @@
 
   /* ==================== 实时计时更新 ==================== */
   function updateRelativeTimes() {
+    sessionPage?.tick();
     const nowMs = Date.now();
     relativeTimeNodes.forEach((item) => text(item.node, formatRelativeTime(item.ts, nowMs)));
     lifespanNodes.forEach((item) => {
@@ -2406,6 +2714,11 @@
   }
 
   /* ==================== 休眠 / 销毁二次确认 ==================== */
+  function confirmationLabel(session, action) {
+    if (action === 'kill') return '永久销毁';
+    return session.automatic_standby ? '确认释放' : '确认休眠';
+  }
+
   function openConfirmation(session, action) {
     if (disposed || actionBusy || isAnyDialogOpen()) return;
     if (!session || session.owner_known === false) return;
@@ -2428,13 +2741,17 @@
     const parsed = parseSessionIdentity(session.session_label);
     const displayOrigin = parsed.platform ? `${parsed.title}（${parsed.platform}）` : parsed.title;
 
-    text($('confirm-title'), action === 'kill' ? '永久销毁云沙箱？' : '休眠云沙箱？');
+    const managed = session.automatic_standby === true;
+    text($('confirm-title'), action === 'kill' ? '永久销毁云沙箱？' : managed ? '释放本地名额？' : '休眠云沙箱？');
+    text($('pause-ack-text'), managed ? '确认释放' : '确认休眠');
     text($('confirm-description'), action === 'kill'
       ? '销毁后不可恢复，沙箱内文件与变量将清除。'
-      : '暂停后停止计费并释放槽位，状态保留至到期。');
+      : managed ? '释放插件的并发名额。云端自动待机，实际计费以供应商为准。'
+        : '暂停后释放名额，状态保留至到期。');
     text($('confirm-session'), displayOrigin);
     text($('confirm-sandbox'), safeLabel(session.sandbox_id));
-    text($('confirm-key'), formatKeyDisplay(session.key_label, session.key_alias));
+    text($('confirm-key'), [session.provider_name, session.account_alias,
+      formatKeyDisplay(session.key_label, session.key_alias)].filter(Boolean).join(' · '));
 
     if ($('pause-ack-label')) $('pause-ack-label').hidden = action !== 'pause';
     if ($('kill-input-label')) $('kill-input-label').hidden = action !== 'kill';
@@ -2443,7 +2760,7 @@
     if (dom.feedback) dom.feedback.textContent = '';
 
     dom.confirm.className = action === 'kill' ? 'btn btn--flat-danger btn--pill' : 'btn btn--flat btn--pill';
-    text(dom.confirm, action === 'kill' ? '永久销毁' : '确认休眠');
+    text(dom.confirm, confirmationLabel(session, action));
     dom.confirm.disabled = true;
     dom.cancel.disabled = false;
     updateConfirmation();
@@ -2524,11 +2841,12 @@
         confirm: true,
       });
       if (!result || result.action !== action || result.sandbox_id !== session.sandbox_id
-          || !['paused', 'already_missing', 'killed'].includes(result.outcome)) {
+          || !['paused', 'idle', 'already_missing', 'killed'].includes(result.outcome)) {
         throw new Error('invalid result');
       }
       success = true;
       message = result.outcome === 'killed' ? '云沙箱已销毁'
+        : result.outcome === 'idle' ? '已释放本地名额'
         : result.outcome === 'paused' ? '云沙箱已休眠' : '记录已清理';
     } catch (error) {
       message = safeFailure(error);
@@ -2540,7 +2858,7 @@
       if (dom.pauseAck) dom.pauseAck.disabled = false;
       dom.cancel.disabled = false;
       if (dom.refresh) dom.refresh.disabled = false;
-      text(dom.confirm, action === 'kill' ? '永久销毁' : '确认休眠');
+      text(dom.confirm, confirmationLabel(session, action));
       if (dom.dialog && dom.dialog.open && typeof dom.dialog.close === 'function') {
         dom.dialog.close();
         dom.dialog.returnValue = '';
@@ -2612,6 +2930,7 @@
     stopTicker();
     hideToast();
     hideTooltip();
+    sessionPage?.destroy();
     window.clearTimeout(searchTimer);
     searchTimer = null;
     window.clearTimeout(readyTimer);
@@ -2652,7 +2971,7 @@
   }
 
   function setTrendMetric(metric) {
-    trendMetric = metric === 'calls' ? 'calls' : 'time';
+    trendMetric = ['time', 'calls', 'latency'].includes(metric) ? metric : 'time';
     if ($('trend-time')) {
       $('trend-time').className = trendMetric === 'time' ? 'seg-btn is-active' : 'seg-btn';
       $('trend-time').setAttribute('aria-pressed', trendMetric === 'time' ? 'true' : 'false');
@@ -2669,6 +2988,13 @@
   $('usage-window')?.addEventListener('change', () => setUsageWindow($('usage-window').value));
   $('trend-time')?.addEventListener('click', () => setTrendMetric('time'));
   $('trend-calls')?.addEventListener('click', () => setTrendMetric('calls'));
+  $('trend-latency')?.addEventListener('click', () => setTrendMetric('latency'));
+  $('setup-add')?.addEventListener('click', () => {
+    switchTab('keys');
+    $('provider-add-btn')?.click();
+  });
+  $('setup-groups')?.addEventListener('click', () => switchTab('groups', true));
+  $('overview-open-services')?.addEventListener('click', () => switchTab('keys'));
   $('goto-sessions')?.addEventListener('click', () => switchTab('sessions'));
   $('goto-keys')?.addEventListener('click', () => switchTab('keys'));
 
@@ -2714,19 +3040,49 @@
   $('group-dialog-close')?.addEventListener('click', closeGroupDialog);
   $('group-cancel')?.addEventListener('click', closeGroupDialog);
   $('group-dialog')?.addEventListener('cancel', (event) => { event.preventDefault(); closeGroupDialog(); });
+  $('group-search')?.addEventListener('input', () => renderKnownGroups());
   $('group-known')?.addEventListener('change', () => { if (snapshot) fillGroupForm($('group-known').value); });
   $('group-platform')?.addEventListener('input', () => $('group-platform').removeAttribute('aria-invalid'));
   $('group-name')?.addEventListener('input', () => $('group-name').removeAttribute('aria-invalid'));
+  $('group-scope-seg')?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('.seg-btn');
+    if (!btn) return;
+    const val = btn.getAttribute('data-val');
+    if (val && $('group-scope')) {
+      $('group-scope').value = val;
+      syncGroupAdmissionVisibility();
+      updateGroupEffectPreview();
+    }
+  });
+  $('group-admission-seg')?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('.seg-btn');
+    if (!btn) return;
+    const val = btn.getAttribute('data-val');
+    if (val && $('group-admission')) {
+      $('group-admission').value = val;
+      syncGroupSegs();
+      updateGroupEffectPreview();
+    }
+  });
   $('group-scope')?.addEventListener('change', () => {
     syncGroupAdmissionVisibility();
     updateGroupEffectPreview();
   });
-  $('group-admission')?.addEventListener('change', updateGroupEffectPreview);
+  $('group-admission')?.addEventListener('change', () => {
+    syncGroupSegs();
+    updateGroupEffectPreview();
+  });
+  $('group-provider-policy')?.addEventListener('change', () => {
+    updateGroupCostWarning();
+    updateGroupEffectPreview();
+  });
+  for (const id of ['group-name', 'group-platform']) $(id)?.addEventListener('input', updateGroupEffectPreview);
   $('group-form')?.addEventListener('submit', (event) => {
     event.preventDefault();
     const platform = $('group-platform') ? $('group-platform').value.trim() : '';
     const name = $('group-name') ? $('group-name').value.trim() : '';
-    saveGroup(platform && name ? `${platform}:GroupMessage:${name}` : '', $('group-scope').value, $('group-admission').value);
+    const policy = $('group-provider-policy') ? $('group-provider-policy').value : '';
+    saveGroup(platform && name ? `${platform}:GroupMessage:${name}` : '', $('group-scope').value, $('group-admission').value, false, policy);
   });
 
   $('export-diagnostics')?.addEventListener('click', () => {
@@ -2777,7 +3133,7 @@
   });
 
   dom.statusPills?.addEventListener('click', (event) => {
-    const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('.filter-pill') : null;
+    const target = event.target && typeof event.target.closest === 'function' ? event.target.closest('.seg-btn, .filter-pill') : null;
     if (!target) return;
     const filterVal = target.getAttribute('data-filter');
     if (filterVal) setStatusFilter(filterVal);
@@ -2799,9 +3155,20 @@
     });
   }
   dom.filter?.addEventListener('change', () => { syncStatusPills(dom.filter.value); pageIndex = 0; renderSessions(); });
+  dom.providerFilter?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
   dom.sort?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
   dom.pageSize?.addEventListener('change', () => { pageIndex = 0; renderSessions(); });
-  dom.resetFilters?.addEventListener('click', () => { if (dom.search) dom.search.value = ''; setStatusFilter('all'); });
+  $('session-account-reset')?.addEventListener('click', () => {
+    accountFilter = '';
+    pageIndex = 0;
+    renderSessions();
+  });
+  dom.resetFilters?.addEventListener('click', () => {
+    accountFilter = '';
+    if (dom.search) dom.search.value = '';
+    if (dom.providerFilter) dom.providerFilter.value = 'all';
+    setStatusFilter('all');
+  });
   dom.previous?.addEventListener('click', () => { pageIndex = Math.max(0, pageIndex - 1); renderSessions(); });
   dom.next?.addEventListener('click', () => { pageIndex += 1; renderSessions(); });
   dom.pauseAck?.addEventListener('change', updateConfirmation);
@@ -2848,6 +3215,7 @@
   });
 
   window.addEventListener('pagehide', destroy, {once: true});
+  initDialogEnhancements();
   switchTab(activeTab);
   void initialize();
 })();
